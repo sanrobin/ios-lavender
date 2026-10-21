@@ -8,6 +8,8 @@
 - **Commits**:
   - `0de428c`: `lavender: update .gitignore to exclude device dumps, IPSWs, and live hardware artifacts`
   - `01f9dd1`: `docs/lavender: add sweet vs topaz diff, porting map, gap analysis, EDL recovery, and eMMC design prep`
+  - `48fb7a3`: `docs/lavender: update EDL recovery analysis and add exhaustive 1080/2400 audit table`
+  - `f9c8474`: `docs/lavender: add partition backup and Windows extraction runbook with SHA-256 verification`
 - **Phase 0 Milestones Delivered**:
   1. `.gitignore` updated for legal, device safety, and personal data protection.
   2. Full sweet-vs-topaz diff analysis (`347e190` to `HEAD`, 70 files, 60 patches) categorized into Board Constants, Driver Rewrites, and Bring-up Fixes (`docs/lavender/DIFF_SWEET_TOPAZ.md`).
