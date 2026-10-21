@@ -2,9 +2,24 @@
 backup/
 dtb/
 recovery/
+dumps/
+logs/
+
+# Device-specific and hardware extracted files
+live.dtb
+live.dts
+iomem.txt
+boot.img
+*.img
+*.simg
+*.ipsw
+*.sha256
+
 # third-party/Apple sources fetched for reading
 research/
 shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+*.pyc
+.DS_Store
