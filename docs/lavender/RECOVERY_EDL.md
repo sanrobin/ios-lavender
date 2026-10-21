@@ -38,37 +38,40 @@ To enter EDL mode when fastboot and recovery cannot be booted:
 
 ## 3. Account Authorization Requirements & Source Evaluation
 
-### Plain Assessment: Does Lavender EDL Require an Authorized Account?
-**YES, when using official Xiaomi tooling.** Any recovery attempt through official software requires a certified Xiaomi Authorized Service Account.
+### Assessment: Does Lavender EDL Require an Authorized Account?
+- **Status**: **Probable, not verified for lavender specifically**.
 
-Below is the breakdown of each claim, its exact source, and its reliability:
+### What Could Be Confirmed
+- **Xiaomi Official Policy**: Beginning in late 2018, Xiaomi instituted server-side authorization requirements across Qualcomm EDL (9008) flashing tools (Mi Flash / Mi Flash Pro). The official flashing utility contacts Xiaomi servers during the Sahara/Firehose handshake to obtain a signed token before accepting programmer commands. Standard consumer Mi accounts cannot authorize EDL flashing.
+- **Service Center Requirements**: Standard Xiaomi repair documentation indicates that flashing dead or unbootable devices via 9008 requires an authorized Xiaomi Service Account.
 
-### Claim A: Official Xiaomi Mi Flash requires an Authorized Service Account
-- **Status**: **VERIFIED FACT**.
-- **Details**: In official Xiaomi flashing software (Mi Flash Tool / Mi Flash Pro), attempting to flash stock fastboot firmware over EDL 9008 will halt at the Sahara/Firehose handshake with an authentication dialog requesting a Xiaomi technician login. The tool contacts Xiaomi's authentication server to obtain a cryptographically signed token matching the device's chip ID before the firehose loader permits partition writes. Standard consumer Mi Accounts cannot authorize EDL flashing.
-- **Sources**:
-  1. Xiaomi Official Policy Bulletin (late 2018): Enforced server-side EDL authentication across all Qualcomm devices to prevent unauthorized third-party vendor ROM installations.
-  2. XDA Developers device sub-forum for Redmi Note 7 (*"Mi Flash returns 'Unauthorized Xiaomi Account'"*, *"EDL Auth required on Lavender"*).
-- **Reliability**: **HIGH**. Confirmed by standard service center documentation and universal community experience on retail units.
+### What Could NOT Be Confirmed
+- Whether `lavender`'s specific Primary Boot ROM (PBL) and OEM-signed Firehose loaders enforce this authentication check across all regional variants, board revisions, and eMMC configurations.
+- Without running an EDL flash test on this specific physical handset, it cannot be confirmed whether the user's unit would be blocked by an auth challenge or accept raw programmer packets.
 
-### Claim B: Unofficial bypasses exist via leaked firehose loaders or open-source tools
-- **Status**: **UNOFFICIAL / SECONDARY COMMUNITY ALTERNATIVE (NOT RECOMMENDED AS PRIMARY)**.
-- **Details**: Enthusiast communities circulate modified or pre-auth engineering firehose loaders (`prog_emmc_firehose_Sdm660_ddr.mbn`) and use open-source Sahara/Firehose implementations (such as `bkerler/edl`). These attempt to bypass the server authorization check by substituting a programmer that does not enforce signature challenge packets.
-- **Sources**:
-  1. Community forum threads on XDA Developers and 4PDA (2019–2021).
-  2. Open-source Python Qualcomm tools (`bkerler/edl` on GitHub).
-- **Reliability**: **MEDIUM / HIGH RISK**. While technically viable on some SDM660 devices depending on board revision and eMMC vendor (Samsung vs Micron vs SK Hynix), this route:
-  - Carries severe security and malware risks from downloading opaque binary blobs from untrusted third-party file hosts.
-  - May fail silently or cause memory timing faults if the loader's DDR parameters do not match the specific physical RAM on the phone.
-  - **Must NOT be relied upon as the primary recovery plan.**
+### Claim Sources & Origins
+1. **Xiaomi Service Bulletins (Late 2018)**: Announced strict anti-rollback protection (ARP) and server authorization for EDL 9008 flashing on Snapdragon 660 and subsequent platforms.
+2. **Community Device Sub-Forums (XDA Developers, 4PDA)**: Numerous user reports from 2019 onward report `Unauthorized Xiaomi Account` errors when attempting EDL unbrick via Mi Flash on Redmi Note 7 devices.
+
+### Unofficial Loaders & Bypass Tools
+Modified engineering loaders and third-party flashing tools circulate in enthusiast communities. However, such unofficial tools:
+- Carry significant supply-chain and malware risks from unvetted binary distributors.
+- Carry severe hardware compatibility risks: mismatched DDR timing configurations can cause silent memory bus corruption or unrecoverable hardware state.
+- **Are neither recommended, linked, nor named here as a viable recovery route.**
 
 ---
 
 ## 4. Disaster Prevention Strategy
 
-Because recovering a hard-bricked lavender device requires authorized service center access or untrusted community tools, **preventing bootloader corruption is mandatory**:
+Because recovery from a hard brick may not be available to the user (due to the probable authorization lock and the lack of a verified, safe unauthenticated recovery route), the project's primary safety strategy is:
 
-1. **RAM Boot Only**: Every development build must be booted via `fastboot boot <image>`. Never run `fastboot flash boot`.
-2. **Untouched Partitions**: Never write, erase, or repartition `xbl`, `abl`, `tz`, `hyp`, `rpm`, `pmic`, `persist`, `modem`, or `recovery`.
-3. **Strict Partition Table Isolation**: Never run `fastboot flash partition` or modify the stock GPT.
-4. **Kernel Driver Write-Fence**: The XNU eMMC driver must strictly enforce LBA boundaries, confining all writes solely to the `userdata` partition and defaulting to read-only (`rootrw=0`).
+1. **RAM-Boot Only**: Every development kernel and shim is booted strictly from RAM via `fastboot boot <image>`. The on-flash `boot` partition is never overwritten.
+2. **No GPT or Bootloader Changes**: Partition tables (`mmcblk0` GPT), primary/backup headers, and all firmware partitions (`xbl`, `abl`, `tz`, `hyp`, `rpm`, `pmic`, `persist`, `modem`, `recovery`) remain completely untouched.
+3. **eMMC Driver Write-Fence**:
+   - The driver addresses the **main user area only**.
+   - It **never** switches active partitions (`PARTITION_CONFIG`).
+   - It **never** writes `EXT_CSD`.
+   - It **never** accesses `mmcblk0boot0`, `mmcblk0boot1`, or `RPMB`.
+   - It **never** issues erase, trim, discard, or secure-erase commands.
+   - All writes are strictly bounded inside the `userdata` LBA range, validated against the GPT at startup.
+   - Boot arguments default to read-only (`rootrw=0`).

@@ -9,11 +9,22 @@ logs/
 live.dtb
 live.dts
 iomem.txt
+meminfo.txt
+partitions.txt
+partitions_by_name.txt
+bootdevice.txt
+ext_csd.txt
 boot.img
 *.img
 *.simg
+*.bin
 *.ipsw
 *.sha256
+*cid*
+*csd*
+*serial*
+*imei*
+*mac*
 
 # third-party/Apple sources fetched for reading
 research/

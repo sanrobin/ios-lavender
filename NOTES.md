@@ -2,7 +2,7 @@
 
 ## Agent handoff / active work (2026-10-21, latest)
 
-### >>> UPDATE 2026-10-21: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 0 Complete <<<
+### >>> UPDATE 2026-10-21: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 0 Complete & Verified <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
 - **Commits**:
@@ -10,19 +10,21 @@
   - `01f9dd1`: `docs/lavender: add sweet vs topaz diff, porting map, gap analysis, EDL recovery, and eMMC design prep`
   - `48fb7a3`: `docs/lavender: update EDL recovery analysis and add exhaustive 1080/2400 audit table`
   - `f9c8474`: `docs/lavender: add partition backup and Windows extraction runbook with SHA-256 verification`
-- **Phase 0 Milestones Delivered**:
-  1. `.gitignore` updated for legal, device safety, and personal data protection.
+  - `9c6de3c`: `docs/lavender: update dimension audit, correct EDL assessment, refine backup runbook and harmless RAM boot test`
+- **Phase 0 Deliverables & Adjustments**:
+  1. `.gitignore` updated with privacy rules for device serials, CSD, CID, MAC, IMEI, binary dumps, and partition artifacts.
   2. Full sweet-vs-topaz diff analysis (`347e190` to `HEAD`, 70 files, 60 patches) categorized into Board Constants, Driver Rewrites, and Bring-up Fixes (`docs/lavender/DIFF_SWEET_TOPAZ.md`).
-  3. Comprehensive porting map produced (`docs/lavender/PORTING_MAP.md`) mapping all hardcoded symbols across `tools/mkadt.py`, `shim/`, and early framebuffer patches (`0010`, `0012`, `0046`, `0061`, `0114`).
+  3. Comprehensive porting map and exhaustive dimension audit (`docs/lavender/PORTING_MAP.md`) searching decimal (1080, 2400, 2436, 1125, 4320), hex (0x438, 0x960, 0x924, 0x10e0, 0x465, 0x984), and geometry symbols (`FB_STRIDE`, `FB_W`, `FB_H`, `EARLY_HEIGHT`, `fLogicalH`, `fOffY`, dot pitch, stride).
   4. Gap analysis versus SDM660 completed (`docs/lavender/GAP_ANALYSIS.md`): storage (eMMC vs UFS), power (Legacy RPM vs RPMh), I2C (BLSP QUP vs GENI), PMIC (PM660 over SPMI), 1080x2340 panel, boot header format.
-  5. EDL 9008 hard-brick recovery path documented (`docs/lavender/RECOVERY_EDL.md`): test point locations, firehose programmer availability, and Xiaomi auth bypass methods.
-  6. Parallel storage study completed (`docs/lavender/EMMC_DESIGN_PREP.md`): deep-dive into `bsd/dev/sweet_ufs.c`, `shim/ufs.c`, patch `0047` (console ring), patch `0088` (GPT watchdog), and the XNU BSD root mount path (`rd=emmcroot0`). Strict eMMC write-fence rules established.
+  5. EDL 9008 recovery analysis (`docs/lavender/RECOVERY_EDL.md`) corrected: authorization requirement marked "probable, not verified for lavender specifically", unofficial loaders flagged for supply-chain and timing risks (not recommended), and disaster prevention centered on RAM-boot only and eMMC write-fence.
+  6. Parallel storage study completed (`docs/lavender/EMMC_DESIGN_PREP.md`): deep-dive into `bsd/dev/sweet_ufs.c`, `shim/ufs.c`, patch `0047`, and XNU BSD root mount path (`rd=emmcroot0`). Strict eMMC write-fence rules established.
+  7. Partition backup runbook (`docs/lavender/BACKUP_CHECKLIST.md`): PowerShell script with SHA-256 hash checks, primary and backup GPT dumps (single-quoted shell commands), controller path listing (`bootdevice.txt`), optional EXT_CSD dump, read-only `mmcblk0boot0/1` dumps, WSL `dtc`, file size / zero-byte validation against `partitions.txt`, userdata wipe notification, and harmless RAM-boot test (`fastboot boot backup\boot.img`).
 - **Observations vs Hypotheses**:
   - *CONFIRMED Facts*: SoC is SDM660; CPU cluster is Kryo 260 (4x Cortex-A53 Silver + 4x Cortex-A73 Gold); panel resolution is 1080x2340 (stride 4320); power controller is Legacy RPM; I2C block is BLSP QUP; PMIC is PM660 + PM660L.
   - *UNVERIFIED / SINGLE-SOURCE Hypotheses*: GICD (`0x17a00000`), GICR (`0x17b00000`), timer PPI (19), splash base (`0x9d400000`), eMMC controller base (`0x0c0c4000`), PSHOLD (`0x010ac000`), IMEM restart reason (`0x146bf65c`, matches sweet). All remain strictly unverified until confirmed against `live.dts` and `iomem.txt`.
 - **Current Blocker / Next Action**:
-  - Awaiting user-provided device artifacts: `live.dtb`/`live.dts`, `iomem.txt`, stock `boot.img`, `/proc/meminfo`, `lsblk`, RAM/storage variant, and `fastboot boot` confirmation.
-  - Once received, proceed immediately to Phase 1: parse `live.dts`, author `docs/lavender/HARDWARE_MAP.md`, determine contiguous RAM window, and request user approval.
+  - Phase 0 complete and accepted. Awaiting user-provided device artifacts: `live.dts`, `iomem.txt`, `meminfo.txt`, `partitions.txt`, `bootdevice.txt`, optional `ext_csd.txt`, stock and custom `boot.img` headers, RAM and storage size, and `fastboot boot backup\boot.img` test result.
+  - DO NOT start Phase 1 or modify hardware code until these artifacts are provided and `HARDWARE_MAP.md` is approved.
 
 ### >>> UPDATE 2026-10-18 (sweet / topaz archive) <<<
 
