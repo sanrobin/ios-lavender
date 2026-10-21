@@ -1,8 +1,28 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Agent handoff / active work (2026-10-15, latest)
+## Agent handoff / active work (2026-10-21, latest)
 
-### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
+### >>> UPDATE 2026-10-21: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 0 Complete <<<
+
+- **Branch**: `lavender` (local branch, local commits only, NO pushes).
+- **Commits**:
+  - `0de428c`: `lavender: update .gitignore to exclude device dumps, IPSWs, and live hardware artifacts`
+  - `01f9dd1`: `docs/lavender: add sweet vs topaz diff, porting map, gap analysis, EDL recovery, and eMMC design prep`
+- **Phase 0 Milestones Delivered**:
+  1. `.gitignore` updated for legal, device safety, and personal data protection.
+  2. Full sweet-vs-topaz diff analysis (`347e190` to `HEAD`, 70 files, 60 patches) categorized into Board Constants, Driver Rewrites, and Bring-up Fixes (`docs/lavender/DIFF_SWEET_TOPAZ.md`).
+  3. Comprehensive porting map produced (`docs/lavender/PORTING_MAP.md`) mapping all hardcoded symbols across `tools/mkadt.py`, `shim/`, and early framebuffer patches (`0010`, `0012`, `0046`, `0061`, `0114`).
+  4. Gap analysis versus SDM660 completed (`docs/lavender/GAP_ANALYSIS.md`): storage (eMMC vs UFS), power (Legacy RPM vs RPMh), I2C (BLSP QUP vs GENI), PMIC (PM660 over SPMI), 1080x2340 panel, boot header format.
+  5. EDL 9008 hard-brick recovery path documented (`docs/lavender/RECOVERY_EDL.md`): test point locations, firehose programmer availability, and Xiaomi auth bypass methods.
+  6. Parallel storage study completed (`docs/lavender/EMMC_DESIGN_PREP.md`): deep-dive into `bsd/dev/sweet_ufs.c`, `shim/ufs.c`, patch `0047` (console ring), patch `0088` (GPT watchdog), and the XNU BSD root mount path (`rd=emmcroot0`). Strict eMMC write-fence rules established.
+- **Observations vs Hypotheses**:
+  - *CONFIRMED Facts*: SoC is SDM660; CPU cluster is Kryo 260 (4x Cortex-A53 Silver + 4x Cortex-A73 Gold); panel resolution is 1080x2340 (stride 4320); power controller is Legacy RPM; I2C block is BLSP QUP; PMIC is PM660 + PM660L.
+  - *UNVERIFIED / SINGLE-SOURCE Hypotheses*: GICD (`0x17a00000`), GICR (`0x17b00000`), timer PPI (19), splash base (`0x9d400000`), eMMC controller base (`0x0c0c4000`), PSHOLD (`0x010ac000`), IMEM restart reason (`0x146bf65c`, matches sweet). All remain strictly unverified until confirmed against `live.dts` and `iomem.txt`.
+- **Current Blocker / Next Action**:
+  - Awaiting user-provided device artifacts: `live.dtb`/`live.dts`, `iomem.txt`, stock `boot.img`, `/proc/meminfo`, `lsblk`, RAM/storage variant, and `fastboot boot` confirmation.
+  - Once received, proceed immediately to Phase 1: parse `live.dts`, author `docs/lavender/HARDWARE_MAP.md`, determine contiguous RAM window, and request user approval.
+
+### >>> UPDATE 2026-10-18 (sweet / topaz archive) <<<
 
 **LIVE LOG over USB (0077, boot 0077s): no more recovery round-trips.** Boot an image with `sweetusb=2`, run `tools/sweet-usbnet.sh logs/live-NAME.txt` on the PC: it waits for the phone's CDC-ECM interface, sets 192.168.7.1/24 (sudo) and prints/saves the kernel console the phone streams every 100 ms as UDP to 192.168.7.1:5140 (starts with the last 64 KiB). `ping 192.168.7.2` checks the link. Current image: `shim/out/shim-boot-0077s.img` (kernel 0077, ADT sweet-0069hi, cpus=6, sweetfb_noconsole=1, sweetfb_hz=30, sweetusb=2). The recovery pull (`tools/sweet-log-pull.sh`) is still the way after a panic/hang before USB comes up.
 
