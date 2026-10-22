@@ -9,22 +9,25 @@
   - `0de428c`: `lavender: update .gitignore to exclude device dumps, IPSWs, and live hardware artifacts`
   - `01f9dd1`: `docs/lavender: add sweet vs topaz diff, porting map, gap analysis, EDL recovery, and eMMC design prep`
   - `48fb7a3`: `docs/lavender: update EDL recovery analysis and add exhaustive 1080/2400 audit table`
-  - `f9c8474`: `docs/lavender: add partition backup and Windows extraction runbook with SHA-256 verification`
-  - `9c6de3c`: `docs/lavender: update dimension audit, correct EDL assessment, refine backup runbook and harmless RAM boot test`
+  - `3d7489e`: `docs/lavender: update dimension audit, correct EDL assessment, refine backup runbook and harmless RAM boot test`
+  - `1dfb2c1`: `docs/lavender: add display gap analysis, 0x9c/0x5c audit, root & GPT checks in backup runbook`
 - **Phase 0 Deliverables & Adjustments**:
   1. `.gitignore` updated with privacy rules for device serials, CSD, CID, MAC, IMEI, binary dumps, and partition artifacts.
   2. Full sweet-vs-topaz diff analysis (`347e190` to `HEAD`, 70 files, 60 patches) categorized into Board Constants, Driver Rewrites, and Bring-up Fixes (`docs/lavender/DIFF_SWEET_TOPAZ.md`).
-  3. Comprehensive porting map and exhaustive dimension audit (`docs/lavender/PORTING_MAP.md`) searching decimal (1080, 2400, 2436, 1125, 4320), hex (0x438, 0x960, 0x924, 0x10e0, 0x465, 0x984), and geometry symbols (`FB_STRIDE`, `FB_W`, `FB_H`, `EARLY_HEIGHT`, `fLogicalH`, `fOffY`, dot pitch, stride).
+  3. Comprehensive porting map and exhaustive dimension audit (`docs/lavender/PORTING_MAP.md`) searching decimal, hex, symbols, and framebuffer base addresses (`0x9c000000`, `0x5c000000`).
   4. Gap analysis versus SDM660 completed (`docs/lavender/GAP_ANALYSIS.md`): storage (eMMC vs UFS), power (Legacy RPM vs RPMh), I2C (BLSP QUP vs GENI), PMIC (PM660 over SPMI), 1080x2340 panel, boot header format.
-  5. EDL 9008 recovery analysis (`docs/lavender/RECOVERY_EDL.md`) corrected: authorization requirement marked "probable, not verified for lavender specifically", unofficial loaders flagged for supply-chain and timing risks (not recommended), and disaster prevention centered on RAM-boot only and eMMC write-fence.
-  6. Parallel storage study completed (`docs/lavender/EMMC_DESIGN_PREP.md`): deep-dive into `bsd/dev/sweet_ufs.c`, `shim/ufs.c`, patch `0047`, and XNU BSD root mount path (`rd=emmcroot0`). Strict eMMC write-fence rules established.
-  7. Partition backup runbook (`docs/lavender/BACKUP_CHECKLIST.md`): PowerShell script with SHA-256 hash checks, primary and backup GPT dumps (single-quoted shell commands), controller path listing (`bootdevice.txt`), optional EXT_CSD dump, read-only `mmcblk0boot0/1` dumps, WSL `dtc`, file size / zero-byte validation against `partitions.txt`, userdata wipe notification, and harmless RAM-boot test (`fastboot boot backup\boot.img`).
+  5. Display hardware analysis & patch classification (`docs/lavender/GAP_ANALYSIS.md`): detailed MDP5 (SDM660) vs DPU/SDE (SM7150/SM6225); classified all 17 display patches as REQUIRED FOR FIRST BOOT vs OPTIONAL with code evidence; disabled direct DPU/DSI scanout (0092, 0096-0103, 0098, 0104) in favor of pure simplefb copy path.
+  6. EDL 9008 recovery analysis (`docs/lavender/RECOVERY_EDL.md`) corrected: authorization requirement marked "probable, not verified for lavender specifically", unofficial loaders flagged for supply-chain and timing risks (not recommended), and disaster prevention centered on RAM-boot only and eMMC write-fence.
+  7. Parallel storage study completed (`docs/lavender/EMMC_DESIGN_PREP.md`): deep-dive into `bsd/dev/sweet_ufs.c`, `shim/ufs.c`, patch `0047`, and XNU BSD root mount path (`rd=emmcroot0`). Strict eMMC write-fence rules established.
+  8. Partition backup runbook (`docs/lavender/BACKUP_CHECKLIST.md`): PowerShell script with active root verification (`adb shell id` / `su -c`), primary and backup GPT dumps (double-quoted with backtick-escaped `$`), host-side `"EFI PART"` magic validation (offset 512 and 16384), controller path listing (`bootdevice.txt`), optional EXT_CSD dump, read-only `mmcblk0boot0/1` dumps, WSL `dtc`, file size validation, userdata wipe notice, and harmless RAM-boot test (`fastboot boot backup\boot.img`).
 - **Observations vs Hypotheses**:
-  - *CONFIRMED Facts*: SoC is SDM660; CPU cluster is Kryo 260 (4x Cortex-A53 Silver + 4x Cortex-A73 Gold); panel resolution is 1080x2340 (stride 4320); power controller is Legacy RPM; I2C block is BLSP QUP; PMIC is PM660 + PM660L.
+  - *CONFIRMED Facts*: SoC is SDM660; CPU cluster is Kryo 260 (4x Cortex-A53 Silver + 4x Cortex-A73 Gold); panel resolution is 1080x2340 (stride 4320); display processor is MDP5; power controller is Legacy RPM; I2C block is BLSP QUP; PMIC is PM660 + PM660L.
   - *UNVERIFIED / SINGLE-SOURCE Hypotheses*: GICD (`0x17a00000`), GICR (`0x17b00000`), timer PPI (19), splash base (`0x9d400000`), eMMC controller base (`0x0c0c4000`), PSHOLD (`0x010ac000`), IMEM restart reason (`0x146bf65c`, matches sweet). All remain strictly unverified until confirmed against `live.dts` and `iomem.txt`.
+- **Phase 1 Hard Gate & Rule**:
+  - `docs/lavender/HARDWARE_MAP.md` will be derived STRICTLY from user-provided files (`live.dts`, `iomem.txt`, `bootdevice.txt`, `meminfo.txt`, `partitions.txt`, and boot header values). Missing items will be marked `UNKNOWN`.
+  - Phase 2 will NOT start until user reviews and approves `HARDWARE_MAP.md`.
 - **Current Blocker / Next Action**:
-  - Phase 0 complete and accepted. Awaiting user-provided device artifacts: `live.dts`, `iomem.txt`, `meminfo.txt`, `partitions.txt`, `bootdevice.txt`, optional `ext_csd.txt`, stock and custom `boot.img` headers, RAM and storage size, and `fastboot boot backup\boot.img` test result.
-  - DO NOT start Phase 1 or modify hardware code until these artifacts are provided and `HARDWARE_MAP.md` is approved.
+  - Standing by for user files: `live.dts`, `iomem.txt`, `meminfo.txt`, `partitions.txt`, `bootdevice.txt`, optional `ext_csd.txt`, stock and custom `boot.img` headers, RAM and storage size, and `fastboot boot backup\boot.img` test result.
 
 ### >>> UPDATE 2026-10-18 (sweet / topaz archive) <<<
 

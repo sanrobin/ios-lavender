@@ -58,3 +58,45 @@ This document details the architectural and peripheral differences between `lave
 - **Topaz**: Shipped with Android 13/HyperOS -> uses boot image header **v4** with `vendor_boot`. Topaz ABL dropped the v4 ramdisk, requiring payload appending directly to the kernel Image after `_end`.
 - **Lavender**: Shipped originally with Android 9 (Pie) / Android 10 (Q) -> uses boot image header **v0** or **v1** (or **v2** on later MIUI builds) with 4096-byte page size.
 - **Lavender Strategy**: Unpack stock `boot.img` with `tools/unpack_bootv2.py` to confirm exact header version and payload loading behavior.
+
+---
+
+## 2. Display Hardware Architecture & Patch Classification
+
+### Hardware Differences: Qualcomm MDP5 vs DPU / SDE
+A fundamental hardware gap between SDM660 (`lavender`) and the reference platforms (`sweet` / `topaz`) is the display controller architecture:
+
+- **Redmi Note 7 (`lavender`, SDM660)**: Features Qualcomm **MDP5** (Mobile Display Processor v5, specifically MDP5 v1.16/v1.17; Linux driver `drivers/gpu/drm/msm/disp/mdp5/`). The MDSS top-level block is at `0x0c900000`, the MDP core at `0x0c901000`, and DSI_0 at `0x0c994000`. MDP5 uses a Shared Memory Pool (SMP) architecture for pipe buffer allocation and distinct register layouts for source formatting, stride, and control flushes.
+- **Redmi Note 10 Pro (`sweet`, SM7150)**: Features Qualcomm **DPU 5.x** (Display Processing Unit / Snapdragon Display Engine; Linux driver `drivers/gpu/drm/msm/disp/dpu1/`) at `0x0ae00000`.
+- **Redmi Note 12 4G (`topaz`, SM6225)**: Features Qualcomm **DPU 6.x** (`qcom,sm6115-dpu`) at `0x05e00000`, with SSPP `VIG0` at `0x05e05000`, `CTL0` at `0x05e02000`, `INTF1` at `0x05e6b000`, and `DSI0` at `0x05e94000`.
+
+Later Topaz patches (`0092`, `0096`–`0103`, `0104`) directly programmed the SM6225 DPU and DSI controller MMIO registers to eliminate memory copying by flipping the hardware scanout address (`fVig0[0x14 / 4] = pa`). **These DPU register offsets and MMIO physical addresses are completely invalid on SDM660 MDP5 and will trigger immediate bus faults.**
+
+### Lavender First Boot Strategy: SimpleFB Linear Memory Copy Only
+For lavender first boot:
+1. **Bootloader Handoff**: The Xiaomi ABL bootloader fully initializes the display hardware, programs the DSI clock and video mode timing, powers the panel and backlight, and leaves a linear RGB framebuffer in memory (`cont_splash_region`, typically at `0x9d400000`).
+2. **Pure SimpleFB Copy Path**: The kernel will rely solely on the bootloader-initialized linear memory buffer via `ba->Video.v_baseAddr`. Userland frame swaps will be handled by software copy in `SweetFramebuffer.cpp` throttled to 10 Hz by the vsync timer (`0046`, `0056`, `0061`).
+3. **Hardware Direct Scanout Disabled**: All direct-scanout DPU and DSI register manipulation patches are marked **DISABLED** for lavender first boot.
+
+### Display Patch Classification
+
+| Patch | Name / Subject | Classification | Code Evidence & Mechanism | Status for Lavender First Boot |
+| :--- | :--- | :--- | :--- | :--- |
+| **`0010`** | `sweet-early-framebuffer-debug` | **REQUIRED FOR FIRST BOOT** | Contains MMU-less assembly (`MOV64 x0, FB_BASE`) and early C font rendering directly into the physical splash buffer. Prints early boot characters before XNU VM initialization. | **ENABLED** (update `FB_BASE` & height to 2340) |
+| **`0012`** | `sweet-keep-debug-console-after-ttbr0` | **REQUIRED FOR FIRST BOOT** | Creates an early 1:1 page table mapping for `FB_BASE` so kernel text output continues after switching to `TTBR0`. | **ENABLED** (update `FB_BASE` to `HARDWARE_MAP.md`) |
+| **`0046`** | `sweet-iosurface-iomfb` | **REQUIRED FOR FIRST BOOT** | Instantiates `AppleCLCD` (IOMobileFramebuffer) and `IOCoreSurfaceRoot` (IOSurface) in IOKit. Matches boot-args video parameters (`v_baseAddr`, `v_width`, `v_height`, `v_rowBytes`) and performs software memcpy on frame swaps. Required for backboardd display detection. | **ENABLED** (pure simplefb copy mode) |
+| **`0056`** | `sweet-10hz-panel-copy` | **REQUIRED FOR FIRST BOOT** | Throttles full-frame memory copies from 60 Hz to vsync timer intervals (default 10 Hz via `sweetfb_hz`). Without this, backboardd's 60 Hz swaps saturate single-core memory bandwidth (~600 MB/s memcpy) and starve CPU0 during data migration. | **ENABLED** |
+| **`0061`** | `sweet-iphone-x-display-size` | **REQUIRED FOR FIRST BOOT** | Presents the display to userland as iPhone X (1125x2436 @3x, 375x812 pt) and centers the physical panel with offsets `fOffX`, `fOffY`. Without this, SpringBoard crashes immediately with `FBSDisplayMode cannot be configured as requested : infxinf@0x` and UIKit status bar crashes. | **ENABLED** (adjusted to `fOffY = 48` for 2340 height) |
+| **`0079`** | `sweet-display-power` | **OPTIONAL** | Hooks `AppleCLCD::RequestPowerChange` to clear the framebuffer memory to black when display turns off. Not required for initial boot or console verification. | **OPTIONAL** |
+| **`0092`** | `topaz-direct-mdp-scanout` | **OPTIONAL** | Maps SM6225 DPU registers `fVig0` (`0x05e05000`) and `fCtl0` (`0x05e02000`) to re-point hardware scanout to IOSurface buffers (`directPresent`). SDM660 lacks DPU; these MMIO addresses are invalid. | **DISABLED** (fallback simplefb copy path active) |
+| **`0096`** | `topaz-smooth-fade` | **OPTIONAL** | Implements software fade-out by scanning out from temporary fade buffers via `fVig0`. Requires DPU scanout pointer. | **DISABLED** |
+| **`0097`** | `topaz-unified-console-scanout` | **OPTIONAL** | Re-points `VIG0` hardware scanout directly to the kernel console buffer `fConsPhys`. Dependent on DPU `fVig0`. | **DISABLED** |
+| **`0098`** | `topaz-intf1-refresh-diag` | **OPTIONAL** | Maps SM6225 INTF1 registers at `0x05e6b000` to poll hardware vsync counters. Diagnostic only; invalid on SDM660. | **DISABLED** |
+| **`0099`** | `topaz-surface-inuse-console-batch` | **OPTIONAL** | Surface in-use tracking and console batching tied to DPU scanout state. | **DISABLED** |
+| **`0100`** | `topaz-double-buffer-kernel-frames` | **OPTIONAL** | Double-buffered kernel frame flip via `fVig0` (`fFlipPhys`). Dependent on DPU direct scanout. | **DISABLED** |
+| **`0102`** | `topaz-copy-and-flip` | **OPTIONAL** | Copy-and-flip engine managing front/back buffer flipping through `fVig0`. Dependent on DPU direct scanout. | **DISABLED** |
+| **`0103`** | `topaz-copy-path-back-buffer` | **OPTIONAL** | Back-buffer tracking for copy path when direct scanout is active. Dependent on DPU scanout state. | **DISABLED** |
+| **`0104`** | `topaz-dsi-brightness` | **OPTIONAL** | Directly programs SM6225 DSI_0 controller registers at `0x05e94000` with DCS 0x51 commands. Lavender DSI controller is at `0x0c994000` and backlight is already powered on by bootloader. | **DISABLED** |
+| **`0114`** | `topaz-iphonex-canvas-aligned` | **REQUIRED FOR FIRST BOOT** (Geometry & Alignment) | 4-byte aligns `fOffX = ((fLogicalW - fWidth) / 2) & ~3 = 20` for 32-bit pixel stride alignment on centered iPhone X canvas. The centering and alignment logic is required for clean rendering, while the internal `directPresent` branches remain inactive when `fVig0 == NULL`. | **ENABLED** (geometry and stride alignment only) |
+| **`0138`** | `topaz-empty-ioacceleratores` | **REQUIRED FOR FIRST BOOT** (Service Only) | Publishes a dummy `IOAcceleratorES` service so QuartzCore does not stall for 30 seconds at every `backboardd` start waiting for a GPU accelerator. Also contains an SM6225 `fIntf1` map at line 51 which must be disabled or guarded for SDM660. | **ENABLED** (`IOAcceleratorES` dummy service enabled; `fIntf1` MMIO map disabled) |
+

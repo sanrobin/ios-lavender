@@ -91,14 +91,20 @@ The audit searched across `tools/`, `shim/`, and `xnu/patches/` using the follow
    git grep -n -i "dot_pitch" -- tools/ shim/ xnu/patches/
    git grep -n -i -E "stride|rowbytes" -- tools/ shim/ xnu/patches/
    ```
+4. **Framebuffer & splash base addresses** (`0x9c000000`, `0x5c000000`):
+   ```sh
+   git grep -n -i -E "0x9c000000|0x5c000000" -- tools/ shim/ xnu/patches/
+   ```
 
 ### Audit Results
 
 | File | Line | Symbol / Literal Match | Old Context & Value | Lavender Replacement / Action |
 | :--- | :--- | :--- | :--- | :--- |
+| `shim/console.h` | 4 | `FB_BASE`, `0x5c000000` | `#define FB_BASE 0x5c000000UL /* cont_splash_region */` | **Change to `0x9d400000UL`** (or from `HARDWARE_MAP.md`) |
 | `shim/console.h` | 5 | `FB_W`, `1080` | `#define FB_W 1080` | Keep `1080` (panel width from `HARDWARE_MAP.md`) |
 | `shim/console.h` | 6 | `FB_H`, `2400` | `#define FB_H 2400` | **Change to `2340`** (from `HARDWARE_MAP.md`) |
 | `shim/console.h` | 7 | `FB_STRIDE`, `4320` | `#define FB_STRIDE (FB_W * 4)` (4320) | Keep `(FB_W * 4)` (`4320` stride from `HARDWARE_MAP.md`) |
+| `shim/mmu.h` | 4 | `FB_PHYS`, `0x5c000000` | `#define FB_PHYS 0x5c000000UL` | **Change to `0x9d400000UL`** (or from `HARDWARE_MAP.md`) |
 | `shim/console.c` | 20 | `FB_H` | `for (int y = 0; y < FB_H; y++)` | Inherits `FB_H` (`2340`) |
 | `shim/console.c` | 21 | `FB_STRIDE` | `con_fb + y * (FB_STRIDE / 4)` | Inherits `FB_STRIDE` (`4320`) |
 | `shim/console.c` | 22 | `FB_W` | `for (int x = 0; x < FB_W; x++)` | Inherits `FB_W` (`1080`) |
@@ -110,6 +116,7 @@ The audit searched across `tools/`, `shim/`, and `xnu/patches/` using the follow
 | `shim/loader.c` | 167 | `FB_STRIDE` | `ba->Video.v_rowBytes = FB_STRIDE;` | Inherits `FB_STRIDE` (`4320` from `HARDWARE_MAP.md`) |
 | `shim/loader.c` | 168 | `FB_W` | `ba->Video.v_width = FB_W;` | Inherits `FB_W` (`1080` from `HARDWARE_MAP.md`) |
 | `shim/loader.c` | 169 | `FB_H` | `ba->Video.v_height = FB_H;` | Inherits `FB_H` (`2340` from `HARDWARE_MAP.md`) |
+| `tools/mkadt.py` | 33 | `FB`, `FB_SIZE`, `0x5c000000` | `FB, FB_SIZE = 0x5c000000, 0xf00000` | **Change to `0x9d400000, 0x2400000`** (or from `HARDWARE_MAP.md`) |
 | `tools/mkadt.py` | 35 | `FB_W`, `FB_H`, `FB_STRIDE` | `FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4` | **Change to `1080, 2340, 1080 * 4`** (from `HARDWARE_MAP.md`) |
 | `tools/mkadt.py` | 105 | `1080`, `2400` | `# 1080x2400 @3x = 360x800 points` | Documentation comment: update to `1080x2340 @3x = 360x780 points` |
 | `tools/mkadt.py` | 195 | `1080`, `2400` | `# --native: present the real 1080x2400 panel` | Documentation comment: update to `1080x2340` panel |
@@ -119,11 +126,14 @@ The audit searched across `tools/`, `shim/`, and `xnu/patches/` using the follow
 | `tools/mkadt.py` | 205 | `FB_W` | `('width', u32(FB_W))` | Inherits `FB_W` (`1080` from `HARDWARE_MAP.md`) |
 | `tools/mkadt.py` | 206 | `FB_H` | `('height', u32(FB_H))` | Inherits `FB_H` (`2340` from `HARDWARE_MAP.md`) |
 | `tools/mkadt.py` | 207 | `FB_STRIDE` | `('stride', u32(FB_STRIDE))` | Inherits `FB_STRIDE` (`4320` from `HARDWARE_MAP.md`) |
+| `tools/qemu-sweet.py` | 10 | `0x9c000000` | `# ...maps the splash (0x9c000000)...` | Retain (QEMU sweet regression model) |
 | `tools/qemu-sweet.py` | 13 | `1080`, `2400` | `# the 1080x2400 framebuffer` | Retain (QEMU sweet regression model) |
-| `tools/qemu-sweet.py` | 25, 26 | `1080`, `2400`, `FB_STRIDE` | `FB_BASE, FB_W, FB_H = 0x9c000000, 1080, 2400` | Retain (QEMU sweet regression model) |
+| `tools/qemu-sweet.py` | 25, 26 | `0x9c000000`, `1080`, `2400` | `FB_BASE, FB_W, FB_H = 0x9c000000, 1080, 2400` | Retain (QEMU sweet regression model) |
 | `tools/qemu-sweet.py` | 50, 64-66, 70, 90-95, 202 | `FB_W`, `FB_H`, `FB_STRIDE` | Framebuffer memory dump, raw slice, and PNG export | Retain (QEMU sweet regression model) |
-| `0010-early-fb` | 99 | `2368`, `4320` | `MOV64 x0, (0x9c000000 + 2368 * 4320)` | **Change to `(FB_BASE + (2340 - 32) * 4320)`** = `(FB_BASE + 2308 * 4320)` (from `HARDWARE_MAP.md`) |
+| `0010-early-fb` | 99 | `0x9c000000`, `2368`, `4320` | `MOV64 x0, (0x9c000000 + 2368 * 4320)` | **Change to `(FB_BASE + (2340 - 32) * 4320)`** = `(FB_BASE + 2308 * 4320)` (from `HARDWARE_MAP.md`) |
 | `0010-early-fb` | 102 | `4320` | `mov x4, #4320` | Stride `4320` (`1080 * 4` from `HARDWARE_MAP.md`) |
+| `0010-early-fb` | 131 | `0x9c000000` | `MOV64 x10, 0x9c000000` | **Change to `FB_BASE`** (from `HARDWARE_MAP.md`) |
+| `0010-early-fb` | 161 | `0x9c000000` | `#define EARLY_FB ((volatile uint32_t *)(uintptr_t)0x9c000000)` | **Change to `FB_BASE`** (from `HARDWARE_MAP.md`) |
 | `0010-early-fb` | 162 | `EARLY_WIDTH`, `1080` | `#define EARLY_WIDTH 1080u` | Keep `1080u` (from `HARDWARE_MAP.md`) |
 | `0010-early-fb` | 163 | `EARLY_HEIGHT`, `2400` | `#define EARLY_HEIGHT 2400u` | **Change to `2340u`** (from `HARDWARE_MAP.md`) |
 | `0010-early-fb` | 164 | `EARLY_STRIDE`, `4320` | `#define EARLY_STRIDE (4320u / 4)` | Keep `(4320u / 4)` (from `HARDWARE_MAP.md`) |
@@ -131,6 +141,8 @@ The audit searched across `tools/`, `shim/`, and `xnu/patches/` using the follow
 | `0010-early-fb` | 169 | `EARLY_WIDTH` | `#define EARLY_COLS (EARLY_WIDTH / EARLY_CELL_W)` | Inherits `EARLY_WIDTH` (`1080 / 8 = 135` cols) |
 | `0010-early-fb` | 181, 182, 214 | `EARLY_STRIDE`, `EARLY_WIDTH` | Buffer indexing lines | Inherits symbols |
 | `0010-early-fb` | 242 | `EARLY_HEIGHT` | `for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++)` | Inherits `EARLY_HEIGHT` (`2340u`) |
+| `0012-keep-debug` | 26 | `0x9c000000` | `*slot = 0x9c000000ULL \| ARM_TTE_VALID \| ...` | **Change to `FB_BASE`** (from `HARDWARE_MAP.md`) |
+| `0012-keep-debug` | 104 | `0x9c000000` | `static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;` | **Change to `FB_BASE`** (from `HARDWARE_MAP.md`) |
 | `0012-keep-debug` | 106 | `EARLY_WIDTH`, `1080` | `#define EARLY_WIDTH 1080u` | Keep `1080u` (from `HARDWARE_MAP.md`) |
 | `0012-keep-debug` | 107 | `EARLY_HEIGHT`, `2400` | `#define EARLY_HEIGHT 2400u` | **Change to `2340u`** (from `HARDWARE_MAP.md`) |
 | `0012-keep-debug` | 108 | `EARLY_STRIDE`, `4320` | `#define EARLY_STRIDE (4320u / 4)` | Keep `(4320u / 4)` (from `HARDWARE_MAP.md`) |
