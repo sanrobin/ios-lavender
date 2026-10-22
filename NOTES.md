@@ -2,10 +2,10 @@
 
 ## Agent handoff / active work (2026-10-21, latest)
 
-### >>> UPDATE 2026-10-22: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 1 Complete (HARDWARE_MAP.md) <<<
+### >>> UPDATE 2026-10-22: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 1 Revision & Review Refinements <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
-- **Milestone Completed**: Phase 1 — Hardware Map & Memory Verification (`docs/lavender/HARDWARE_MAP.md`).
+- **Status**: Phase 1 reviewed by user; revisions incorporated in `docs/lavender/HARDWARE_MAP.md`, `docs/lavender/RECOVERY.md`, and `docs/lavender/RECOVERY_EDL.md`. Phase 2 NOT started.
 - **Ground Truth Sources Examined**:
   - `live.dts` (Qualcomm downstream FDT, 17,878 lines).
   - `iomem.txt` (/proc/iomem active resource map).
@@ -13,35 +13,47 @@
   - `meminfo.txt` (`MemTotal: 3824080 kB` ~3.65 GB OS-visible RAM out of 4 GB physical).
   - `partitions.txt` & `partitions_by_name.txt` (`mmcblk0` 64 GB eMMC, `p66` userdata 58.57 GB).
   - `ext_csd.txt` (0 bytes -> EXT_CSD registers marked UNKNOWN).
-  - Boot Image: header version 1, page size 4096, `kernel_addr 0x8000`, `ramdisk_addr 0x1000000`, `tags_addr 0x100`.
-- **Key Hardware Findings & Mainline Disagreements**:
-  - **SPMI Arbiter Disagreement**: Mainline SDM660 DTS erroneously cited `0x0200f000`. `live.dts` (`/soc/qcom,spmi@800f000`) and `iomem.txt` confirm core at **`0x0800f000`**, cnfg at `0x0800a000`, chnls at `0x08400000`, obsrvr at `0x09400000`, and intr at `0x0a400000` (**CONFIRMED**).
-  - **Storage Controller**: eMMC SDHCI at **`0x0c0c4000`** (`hc_mem 0x0c0c4000`, `cmdq_mem 0x0c0c5000`), IRQ 110/112 (**CONFIRMED** by `bootdevice.txt`, `iomem.txt` `mmc0`, and `live.dts`).
-  - **Power / Reset**: PSHOLD at **`0x010ac000`** (**CONFIRMED** by `iomem.txt`). TLMM pinctrl at **`0x03000000`** (**CONFIRMED** by `iomem.txt`). IMEM restart reason at **`0x146bf65c`** (offset `0x65c` on `qcom,msm-imem@146bf000`, SINGLE-SOURCE).
-  - **Power Controller**: Legacy `qcom,rpm-smd` (no RPMh MMIO) communicating via message RAM at `0x00200000` and `0x00778000`.
-  - **Display Subsystem**: MDSS MDP5 at `0x0c900000`, DSI at `0x0c994000`. Continuous splash framebuffer at **`0x9d400000`** (size 35 MB = `0x2300000`, label `cont_splash_mem`, referenced by `qcom,mdss_fb_primary`). Panel is Shenchao NT36672A FHD+ video mode: **1080x2340** (stride 4320, 24 bpp, 60 Hz).
-  - **Touch Subsystem**: Novatek at `/soc/i2c@c175000/novatek@62` (compatible `"novatek,NVT-ts"`, I2C address `0x62`, TLMM GPIO 67 IRQ, TLMM GPIO 66 Reset) on BLSP1 QUP I2C at `0x0c175000` (**CONFIRMED** bus).
-  - **CPU Clusters & MPIDRs**: Silver cluster 0 (`cpu@0..3`, efficiency `0x400`, clock 1.84 GHz) has MPIDRs `0x000`, `0x001`, `0x002`, `0x003`. Gold cluster 1 (`cpu@100..103`, efficiency `0x666`, clock 2.20 GHz) has MPIDRs `0x100`, `0x101`, `0x102`, `0x103`.
-  - **GIC & Timer**: GICv3 distributor at `0x17a00000` (64 KB), redistributor at `0x17b00000` (1 MB, stride 128 KB per core). Architected timer Virtual PPI 3 (INTID 19), 19.2 MHz clock.
-  - **Physical Memory Layout & Contiguous RAM**:
-    - Physical RAM: `0x80000000 - 0x17e4bffff` (4,266,393,600 bytes = ~4.068 GB).
-    - Fixed carveouts: WLAN MSA guard/mem (`0x85600000-0x857fffff`), TZ (`0x85800000-0x88efffff`), Modem FW (`0x8ac00000-0x929fffff`), ADSP FW (`0x92a00000-0x947fffff`), MBA (`0x94800000-0x949fffff`), CDSP FW (`0x94a00000-0x94ffffff`), Splash FB (`0x9d400000-0x9f6fffff`), DFPS mem (`0x9f8ff000`), PStore (`0xa0000000-0xa03fffff`).
-    - **Contiguous Unbroken Usable Range**: `0xa0400000` to `0x17e4bffff` (**3,552.75 MB = ~3.47 GB**). Proposed `PHYS_BASE = 0xa0400000` (or aligned `0xa4000000`), `MEM_SIZE = 0xd8000000` (3.375 GB).
-  - **Boot Image Specification**:
-    - Header Version 1, page size 4096, base `0x80000000`, `kernel_addr 0x8000`, `ramdisk_addr 0x1000000`, `tags_addr 0x100`.
-    - DTB Supply Protocol: ABL `x0` handoff vs appended DTB (`qcom,msm-id = <0x13d 0x00>`, `qcom,board-id = <0x20008 0x00>`), flagged as `UNVERIFIED`.
-  - **Stage 0 Register Diagnostic Requirement**:
-    - Must print **`MPIDR_EL1`** at entry to discover which core (Silver 0 vs Gold 4) the bootloader starts on, alongside `MIDR_EL1`, `ID_AA64MMFR0_EL1` (TGran16), `ID_AA64ISAR0/1_EL1`, and handoff registers (`x0`..`x3`).
+  - `backup/boot.img` (Stock Android boot image parsed directly: header v1, page size 4096, `Image.gz-dtb` format with 35 appended DTBs).
+  - `inputs/recovery_test.img` (Missing from workspace; flagged to user).
+- **Key Findings & Architectural Determinations**:
+  - **Boot Image & Payload Placement**:
+    - Stock `boot.img`: Header v1, page size 4096, base `0x80000000`, `kernel_addr 0x8000` (`0x80008000`), `ramdisk_addr 0x01000000` (`0x81000000`), `tags_addr 0x00000100` (`0x80000100`).
+    - Delta between kernel and ramdisk slot is only ~16 MB (`16,744,448` bytes). Putting ~16.4 MB XNU payload in the kernel slot causes overflow and collision with ramdisk!
+    - **Solution**: Shim `Image` (~64-128 KB) in kernel slot (`0x80008000`), XNU payload (~16.5 MB) in ramdisk slot (`0x81000000`). Low-RAM gap is 86 MB (`0x80000000 - 0x855fffff`), leaving **53.5 MB of free margin** before `0x85600000` (`wlan_msa_guard` no-map carveout).
+    - Kernel format: `Image.gz` (13,076,363 bytes, decompresses to 40.6 MB raw Image with `"ARM\x64"` at 0x38, `text_offset = 0x80000`) + 35 appended DTBs. DTB #18 at `0x127b077` (614,667 bytes) matches lavender (`0x13d`, `0x20008`, PM660+PM660L).
+    - Bootloader Type: Early UEFI ABL with LK-style legacy image parsing.
+  - **Framebuffer Format (Stride 4320 vs 24 bpp)**:
+    - `bpp = 24` (`0x18`) in DTS is the physical MIPI-DSI bus depth (8bpc RGB).
+    - DRAM scanout stride is 4320 (`1080 * 4`), indicating a **32-bit pixel container (`XRGB8888`)**.
+    - Bytes-per-pixel made configurable in shim console (`con_bpp = 4` default). Stage 0 will draw an RGBW visual test pattern to verify pixel packing.
+    - 35 MB splash region (`0x9d400000`, size `0x2300000`) is the Qualcomm memory carveout (allowing triple buffering plus alignment), NOT single frame size (~9.64 MB).
+  - **Memory Window Selection**:
+    - Chosen single window: **`PHYS_BASE = 0xa4000000`**, **`MEM_SIZE = 0xd8000000` (3,456 MB = 3.375 GB)**.
+    - Strictly aligned to 64 MB and 32 MB L2 translation block granule. Sits above `pstore` (`0xa0000000 - 0xa03fffff`) and ends at `0x17bffffff`, leaving 36.75 MB headroom before physical ceiling `0x17e4bffff`.
+  - **Reserved Memory Raw Cells & Discrepancies**:
+    - All 10 fixed nodes tabulated with raw `reg` cells.
+    - `dfps_data_mem@0x9f7ff000` discrepancy confirmed: node name specifies `@0x9f7ff000`, but raw `reg` specifies `<0x00 0x9f8ff000 0x00 0x1000>`.
+    - `iomem.txt` cross-check confirms exact alignment of carve-outs with System RAM chunks (`80000000-855fffff`, `88f00000-8abfffff`, `95000000-17e4bffff`).
+  - **CPUs & Stage 0 / 0b**:
+    - Lavender expected to run XNU exclusively on 4 Gold cores (`0x100..0x103`, `cpus=4`) due to Cortex-A53 lacking 16KB granule.
+    - Stage 0 prints `MIDR_EL1`, `MPIDR_EL1`, `ID_AA64MMFR0_EL1` (TGran16), `ID_AA64ISAR0/1_EL1`, and handoff registers (`x0`..`x3`, CurrentEL, DAIF, SCTLR).
+    - Stage 0b wakes Gold core `0x100` via PSCI `CPU_ON` and prints the same register set before kernel boot.
+  - **Debug Channel**:
+    - Propose in-memory log buffer in `pstore` RAM region at `0xa0000000` (4 MB) surviving warm reset. Readout via recovery `/sys/fs/pstore` or `/dev/mem` (`UNVERIFIED`).
+  - **Recovery Documentation**:
+    - `docs/lavender/RECOVERY.md`: Official Xiaomi fastboot ROM (V12.5.3.0 Global) recovery runbook (`flash_all_except_storage.bat` keeps userdata; `flash_all.bat` wipes userdata; `flash_all_lock.bat` FORBIDDEN; Anti-Rollback ARB 4 warning).
+    - `docs/lavender/RECOVERY_EDL.md`: Last-resort EDL 9008 guide for completely dead bootloader, marked unverified.
 - **Inventory of UNKNOWN / UNVERIFIED**:
-  1. `EXT_CSD` register values (`UNKNOWN`, `ext_csd.txt` was 0 bytes).
-  2. Bootloader eMMC clock/power state at entry (`UNKNOWN`, Risk R7).
-  3. ABL entry core (`UNKNOWN`, Silver 0 vs Gold 4).
-  4. Bootloader DTB delivery mechanism (`UNVERIFIED`, `x0` vs appended DTB).
-  5. Direct MDP5 layer mixer register sequencing (`UNKNOWN`, bypassed via simplefb).
-  6. PMIC default regulator voltages for touch (`UNKNOWN`).
+  1. `inputs/recovery_test.img` (missing in workspace, flagged to user).
+  2. `EXT_CSD` register values (`UNKNOWN`, `ext_csd.txt` was 0 bytes).
+  3. Bootloader eMMC clock/power state at entry (`UNKNOWN`, Risk R7).
+  4. ABL entry core (`UNKNOWN`, Silver 0 vs Gold 4; resolved by Stage 0 `MPIDR_EL1`).
+  5. `pstore` DRAM preservation across warm reset (`UNVERIFIED`).
+  6. Direct MDP5 layer mixer register sequencing (`UNKNOWN`, bypassed via simplefb).
+  7. PMIC default regulator voltages for touch (`UNKNOWN`).
 - **Phase Gate Status**:
-  - `docs/lavender/HARDWARE_MAP.md` authored.
-  - Phase 2 will NOT start until user reviews and approves `HARDWARE_MAP.md`.
+  - `docs/lavender/HARDWARE_MAP.md`, `docs/lavender/RECOVERY.md`, `docs/lavender/RECOVERY_EDL.md` updated.
+  - Standing by for user review and approval before Phase 2.
 
 ### >>> UPDATE 2026-10-21: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 0 Complete & Verified <<<
 

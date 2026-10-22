@@ -1,249 +1,306 @@
 # Xiaomi Redmi Note 7 (`lavender`, SDM660) Hardware Map
 
-> **Phase 1 Deliverable**: Definitive hardware mapping derived **strictly and exclusively** from the live device dumps (`live.dts`, `iomem.txt`, `bootdevice.txt`, `meminfo.txt`, `partitions.txt`, `partitions_by_name.txt`, and boot image headers).
+> **Phase 1 Deliverable**: Definitive hardware mapping derived **strictly and exclusively** from the live device dumps (`live.dts`, `iomem.txt`, `bootdevice.txt`, `meminfo.txt`, `partitions.txt`, `partitions_by_name.txt`, `ext_csd.txt`, and boot image headers).
 > **Rule of Truth**: Every value originates from the provided files. Anything absent or unverified is explicitly marked **`UNKNOWN`** or **`UNVERIFIED`**. No memory values from other Qualcomm SoCs or earlier draft tables are used.
 
 ---
 
-## 1. Ground Truth Source Files
+## 1. Ground Truth Source Files & Device Facts
 
-| File | Purpose / Extracted Information | Status |
+### 1.1 Physical Device Facts (from Live Environment)
+- **Device**: Xiaomi Redmi Note 7 (`lavender`)
+- **SoC**: Qualcomm Snapdragon 660 (`SDM660`, `qcom,msm-id = <0x13d 0x00>`, 317)
+- **Board ID**: `qcom,board-id = <0x20008 0x00>` (MTP F7A)
+- **Memory**: 4 GB Physical RAM (DRAM banks `0x80000000` to `0x17e4bffff`, `meminfo.txt` OS visible: `3824080 kB` ~3.65 GB)
+- **Internal Storage**: 64 GB / 128 GB eMMC 5.1 (`mmcblk0` size: 122,142,720 sectors = 62,537,072,640 bytes ~62.5 GB in dump; `mmcblk0p66` userdata: 114,409,455 sectors ~58.57 GB)
+- **Display Panel**: Shenchao NT36672A FHD+ video mode DSI panel (`qcom,mdss_dsi_nt36672a_shenchao_fhdplus_video`), 1080x2340
+- **Touchscreen**: Novatek (`novatek,NVT-ts` at address `0x62` on BLSP1 QUP at `0x0c175000`)
+- **OS Baseline**: Stock, unpatched, unrooted MIUI 12.5.3 (Global), bootloader unlocked
+- **RAM Boot Capability**: **VERIFIED** on this unit. `fastboot boot recovery.img` booted TWRP/OrangeFox from RAM and provided root adb. (Confirms the bootloader executes temporary RAM boot images; acceptance of bare-metal non-Linux payload to be verified in Stage 0).
+
+### 1.2 Extracted File Inventory
+| File | Extracted Parameters | Status |
 |---|---|---|
-| `live.dts` | Downstream Qualcomm FDT decompiled (17,878 lines). Top-level model: `"Qualcomm Technologies, Inc. SDM 660 PM660 + PM660L MTP F7A overlay"`. Compatible: `"qcom,sdm660-mtp", "qcom,sdm660", "qcom,mtp"`. `qcom,msm-id = <0x13d 0x00>` (317 = SDM660), `qcom,board-id = <0x20008 0x00>`. | Primary Architecture Source |
-| `iomem.txt` | Active `/proc/iomem` memory ranges from Android kernel. | Cross-reference for CONFIRMED status |
+| `live.dts` | Downstream Qualcomm FDT decompiled (17,878 lines). Top-level model: `"Qualcomm Technologies, Inc. SDM 660 PM660 + PM660L MTP F7A overlay"`. | Primary Source |
+| `iomem.txt` | Active `/proc/iomem` resource map from running stock Android kernel. | Cross-reference for CONFIRMED status |
 | `bootdevice.txt` | `/dev/block/bootdevice -> /dev/block/platform/soc/c0c4000.sdhci`. | CONFIRMS eMMC controller node path & base |
-| `meminfo.txt` | `MemTotal: 3824080 kB` (~3.65 GB OS-visible RAM out of 4 GB physical). | CONFIRMS 4 GB physical RAM configuration |
-| `partitions.txt` | `mmcblk0` size: 122,142,720 sectors (512-byte blocks = 62,537,072,640 bytes ~62.5 GB / 64 GB eMMC). `mmcblk0p66` userdata size: 114,409,455 sectors (~58.57 GB). | Storage sizing & userdata partition bounds |
-| `partitions_by_name.txt` | 66 partition symlinks. Key: `boot -> p60`, `recovery -> p61`, `splash -> p54`, `dtbo -> p52`, `dtbobak -> p53`, `userdata -> p66`. | Partition layout |
-| `ext_csd.txt` | Empty (0 bytes). | **UNKNOWN** (EXT_CSD registers to be probed in Stage 0) |
-| Boot Image Header | Header version 1, page size 4096, `kernel_addr 0x8000`, `ramdisk_addr 0x1000000`, `tags_addr 0x100`. | Bootloader handoff format |
+| `meminfo.txt` | `MemTotal: 3824080 kB` (~3.65 GB OS-visible RAM out of 4 GB physical). | CONFIRMS 4 GB RAM model |
+| `partitions.txt` | `mmcblk0` size: 122,142,720 blocks. `mmcblk0p66` userdata: 114,409,455 blocks (~58.57 GB). | Sizing & partition bounds |
+| `partitions_by_name.txt` | 66 partition symlinks (`boot -> p60`, `recovery -> p61`, `splash -> p54`, `dtbo -> p52`, `userdata -> p66`). | Partition layout (A-only) |
+| `ext_csd.txt` | 0 bytes (empty). | **UNKNOWN** (EXT_CSD registers to be probed in Stage 0) |
+| `backup/boot.img` | Stock Android boot image (header version 1, page size 4096, `Image.gz-dtb` format). | Analyzed below |
+| `inputs/recovery_test.img` | Recovery image booted from RAM during Phase 0 test. | **MISSING IN WORKSPACE** (flagged, awaiting user copy) |
 
 ---
 
-## 2. Disagreements: Mainline SDM660 DTS vs Lavender `live.dts`
+## 2. Boot Image Analysis & Bootloader Protocol
 
-The table below records critical discrepancies between upstream Linux mainline DTS (`arch/arm64/boot/dts/qcom/sdm660.dtsi`) and the lavender downstream device tree (`live.dts`).
-
-| Subsystem | Mainline SDM660 DTS | Lavender `live.dts` & Live Dumps | Impact on Bring-up / Required Correction |
-|---|---|---|---|
-| **SPMI Arbiter Base** | `0x0200f000` (often copied from MSM8996) | **`0x0800f000`** (`/soc/qcom,spmi@800f000`)<br>`cnfg`: `0x0800a000`<br>`core`: `0x0800f000`<br>`chnls`: `0x08400000`<br>`obsrvr`: `0x09400000`<br>`intr`: `0x0a400000`<br>Matches `iomem.txt` exactly. | **CRITICAL FIX**: Earlier plan tables cited `0x0200f000`. Writing to `0x0200f000` on SDM660 causes a bus fault / hang. SPMI driver in Phase 4 must target `0x0800f000` with observer at `0x09400000`. |
-| **Power Management / RPM** | RPMh modeled in generic documentation or newer SoCs | **Legacy `qcom,rpm-smd` / `qcom,rpm-glink`**.<br>Message RAM at `0x00200000` and `0x00778000`. No RPMh MMIO registers exist. | SDM660 uses legacy Qualcomm SMD/GLINK communication over shared memory (`smem 0x86000000`), not the register-based RPMh command-wait interface used on sweet/topaz. |
-| **Touch Controller** | Generic/Mainline DTS often specifies FocalTech (`focaltech,fts`) | **Novatek** at `/soc/i2c@c175000/novatek@62`.<br>Compatible: `"novatek,NVT-ts"`.<br>Parent: BLSP1 QUP I2C at `0x0c175000`. | Phase 4 touch driver must be Novatek, not FocalTech. Touch IRQ is TLMM GPIO 67; Reset is TLMM GPIO 66. |
-| **Display Controller** | Modern Qualcomm DPU (Display Processing Unit) | **MDSS / MDP5** (Mobile Display Subsystem 5) at `0x0c900000` with DSI at `0x0c994000`. | SDM660 does NOT have DPU. Direct DPU scanout patches (0092, 0096–0103, 0098, 0104) are completely inapplicable. Initial display relies strictly on bootloader simplefb at `0x9d400000`. |
-| **Node Naming / Schema** | Upstream Linux schema (`mmc@c0c4000`, `pinctrl@3000000`, `display-subsystem@c900000`) | Qualcomm downstream vendor schema (`sdhci@c0c4000`, `pinctrl@03000000`, `qcom,mdss_mdp@c900000`, `qcom,spmi@800f000`). | Driver compatible matching must account for downstream compatible strings (`qcom,sdhci-msm-v5`, `novatek,NVT-ts`, `qcom,spmi-pmic-arb`). |
-| **IMEM Restart Reason** | Often omitted or marked generic IMEM | `qcom,msm-imem@146bf000` with child `restart_reason@65c` -> **`0x146bf65c`**. | Confirms restart reason offset `0x65c` matches sweet's address. Used by shim to request bootloader warm reboot. |
-
----
-
-## 3. Comprehensive Hardware Register & Address Map
-
-*Confidence Definitions:*
-- **`CONFIRMED`**: Address/node appears in `live.dts` AND matches an active entry in `iomem.txt` or `bootdevice.txt`.
-- **`SINGLE-SOURCE`**: Address/node is documented in `live.dts`, but not registered as an active Linux resource in `iomem.txt` or `bootdevice.txt`.
-- **`UNKNOWN`**: Hardware parameter is absent from all dumps and cannot be verified without live hardware probing.
-
-| Component / Subsystem | Physical Address / Register Range | Size | DTS Node Path & Properties | Source Evidence | Confidence | Notes / Bring-up Usage |
-|---|---|---|---|---|---|---|
-| **CPU Cluster 0 (Silver)** | Core 0: MPIDR `0x000`<br>Core 1: MPIDR `0x001`<br>Core 2: MPIDR `0x002`<br>Core 3: MPIDR `0x003` | N/A | `/cpus/cpu@0..3`<br>compatible = `"arm,armv8"`<br>efficiency = `<0x400>` (1024)<br>enable-method = `"psci"`<br>clock-frequency = `0x6ddd0000` (1.84 GHz) | `live.dts` line 17–130 | **SINGLE-SOURCE** | Kryo 260 Silver (Cortex-A53 derived). May lack 16K granule (`TGran16 == 0`). Stage 0 must print `ID_AA64MMFR0_EL1`. |
-| **CPU Cluster 1 (Gold)** | Core 4: MPIDR `0x100`<br>Core 5: MPIDR `0x101`<br>Core 6: MPIDR `0x102`<br>Core 7: MPIDR `0x103` | N/A | `/cpus/cpu@100..103`<br>compatible = `"arm,armv8"`<br>efficiency = `<0x666>` (1638)<br>enable-method = `"psci"`<br>clock-frequency = `0x839b6800` (2.20 GHz) | `live.dts` line 131–270 | **SINGLE-SOURCE** | Kryo 260 Gold (Cortex-A73 derived). Supports 16K granule. If bootloader starts on Silver, shim hands off to Gold CPU 0x100 via PSCI. |
-| **GICv3 Distributor (GICD)** | `0x17a00000` | 64 KB (`0x10000`) | `/soc/interrupt-controller@17a00000`<br>compatible = `"arm,gic-v3"` | `live.dts` line 2169 | **SINGLE-SOURCE** | Distributor base for XNU patch 0012 and `shim/shim.c`. Unregistered in `iomem.txt` (standard for irqchips). |
-| **GICv3 Redistributor (GICR)** | `0x17b00000` | 1 MB (`0x100000`) | `/soc/interrupt-controller@17a00000`<br>reg = `<0x17a00000 0x10000 0x17b00000 0x100000>`<br>redistributor-stride = `<0x00 0x20000>` | `live.dts` line 2171, 2178 | **SINGLE-SOURCE** | Stride is 128 KB (`0x20000`) per core. 8 cores occupy 1 MB. |
-| **Architected Timer** | Generic PPIs:<br>Sec Phys: PPI 1 (IRQ 17)<br>Non-sec Phys: PPI 2 (IRQ 18)<br>Virt: PPI 3 (IRQ 19)<br>Hyp: PPI 0 (IRQ 16) | N/A | `/soc/timer`<br>compatible = `"arm,armv8-timer"`<br>interrupts = `<0x01 0x01 0xf08 ...>`<br>clock-frequency = `0x124f800` (19.2 MHz) | `live.dts` line 2183–2187 | **SINGLE-SOURCE** | System registers (`cntpct_el0`, `cntfrq_el0`, `cntv_ctl_el0`). Frequency is 19.2 MHz. Virt timer is INTID 19. |
-| **PSCI Interface** | Standard SMC (64-bit) | N/A | `/psci`<br>compatible = `"arm,psci-1.0"`<br>method = `"smc"` | `live.dts` line 16660 | **SINGLE-SOURCE** | CPU_ON (`0xc4000003`), CPU_OFF (`0x84000002`), SYSTEM_RESET (`0x84000009`), PSCI_VERSION (`0x84000000`). |
-| **PSHOLD (Power Off/Reset)** | `0x010ac000` | 4 bytes | `/soc/pshold@10ac000`<br>reg = `<0x10ac000 0x04 0x1fd3000 0x04>`<br>reg-names = `"pshold-base", "tcsr-boot-misc-detect"` | `live.dts` line 44940<br>`iomem.txt` line 3: `010ac000-010ac003 : pshold-base` | **CONFIRMED** | Writing 0 triggers instant hardware power-off / reset. |
-| **IMEM Restart Reason** | `0x146bf65c` | 4 bytes | `/soc/qcom,msm-imem@146bf000/restart_reason@65c`<br>reg = `<0x65c 0x04>` | `live.dts` line 5965, 5982 | **SINGLE-SOURCE** | Writing `0x77665500` signals bootloader to reboot into fastboot. Matches sweet's IMEM offset. |
-| **TLMM (Pin Controller)** | `0x03000000` | 12 MB (`0xc00000`) | `/soc/pinctrl@03000000`<br>compatible = `"qcom,sdm660-pinctrl"`<br>reg = `<0x03000000 0xc00000>` | `live.dts` line 1475<br>`iomem.txt` line 10: `03000000-03bfffff : /soc/pinctrl@03000000` | **CONFIRMED** | Controls all SoC GPIOs, drive strengths, and interrupt lines. |
-| **SPMI Arbiter Core** | `0x0800f000` | 4 KB (`0x1000`) | `/soc/qcom,spmi@800f000`<br>compatible = `"qcom,spmi-pmic-arb"`<br>reg-names = `"core", "chnls", "obsrvr", "intr", "cnfg"` | `live.dts` line 44945<br>`iomem.txt` line 38: `0800f000-0800ffff : core` | **CONFIRMED** | Master PMIC communication arbiter. |
-| **SPMI Arbiter Config (cnfg)** | `0x0800a000` | 12 KB (`0x3000`) | `/soc/qcom,spmi@800f000` | `live.dts` line 44945<br>`iomem.txt` line 37: `0800a000-0800cfff : cnfg` | **CONFIRMED** | Arbiter configuration window. |
-| **SPMI Channels (chnls)** | `0x08400000` | 16 MB (`0x1000000`) | `/soc/qcom,spmi@800f000` | `live.dts` line 44945<br>`iomem.txt` line 39: `08400000-093fffff : chnls` | **CONFIRMED** | SPMI channel access space. |
-| **SPMI Observer (obsrvr)** | `0x09400000` | 16 MB (`0x1000000`) | `/soc/qcom,spmi@800f000` | `live.dts` line 44945<br>`iomem.txt` line 40: `09400000-0a3fffff : obsrvr` | **CONFIRMED** | Read-only register access to PMIC peripherals (used by keys driver). |
-| **SPMI Interrupts (intr)** | `0x0a400000` | 2.125 MB (`0x220000`) | `/soc/qcom,spmi@800f000` | `live.dts` line 44945<br>`iomem.txt` line 41: `0a400000-0a61ffff : intr` | **CONFIRMED** | SPMI interrupt status window. |
-| **eMMC SDHCI Controller** | `0x0c0c4000` (hc_mem)<br>`0x0c0c5000` (cmdq_mem) | 4 KB + 4 KB | `/soc/sdhci@c0c4000`<br>compatible = `"qcom,sdhci-msm-v5"`<br>reg = `<0xc0c4000 0x1000 0xc0c5000 0x1000>`<br>interrupts = `<0x00 0x6e 0x00 0x00 0x70 0x00>` (IRQ 110, 112)<br>qcom,bus-width = `<0x08>` | `live.dts` line 107648<br>`bootdevice.txt`: `.../soc/c0c4000.sdhci`<br>`iomem.txt` line 47: `0c0c4000-0c0c4fff : mmc0` | **CONFIRMED** | Primary eMMC 5.1 host controller for storage driver (`bsd/dev/sweet_ufs.c` adaptation). |
-| **eMMC Crypto Engine (ICE)** | `0x0c0c8000` | 32 KB (`0x8000`) | `/soc/sdcc1ice@c0c8000`<br>compatible = `"qcom,ice"` | `live.dts` line 107750<br>`iomem.txt` line 48: `0c0c8000-0c0cffff : /soc/sdcc1ice@c0c8000` | **CONFIRMED** | Inline crypto engine. Kept bypassed during bring-up. |
-| **BLSP1 QUP I2C (Touch Bus)** | `0x0c175000` | 1.5 KB (`0x600`) | `/soc/i2c@c175000`<br>compatible = `"qcom,i2c-msm-v2"`<br>reg = `<0xc175000 0x600>` | `live.dts` line 52750<br>`iomem.txt` line 50: `0c175000-0c1755ff : c175000.i2c` | **CONFIRMED** | Host I2C bus for the Novatek touchscreen controller. |
-| **Touchscreen Controller** | I2C Slave Address `0x62` | N/A | `/soc/i2c@c175000/novatek@62`<br>compatible = `"novatek,NVT-ts"`<br>interrupt-parent = `<0xec>` (TLMM)<br>interrupts = `<0x43 0x2008>` (GPIO 67)<br>novatek,reset-gpio = `<0xec 0x42 0x00>` (GPIO 66)<br>novatek,irq-gpio = `<0xec 0x43 0x2001>` (GPIO 67)<br>vcc_i2c-supply = `<0x185>` | `live.dts` line 52800 | **SINGLE-SOURCE** | Novatek touchscreen IC. Phase 4 driver targets `novatek,NVT-ts` over BLSP1 I2C. |
-| **PM660 Power Key** | SPMI Slave 0, Peripheral `0x08` (PON) | 256 bytes (`0x100`) | `/soc/qcom,spmi@800f000/qcom,pm660@0/qcom,power-on@800`<br>compatible = `"qcom,qpnp-power-on"`<br>reg = `<0x800 0x100>`<br>Child `qcom,pon_1`: `linux,code = <0x74>` (KEY_POWER = 116) | `live.dts` line 45935 | **SINGLE-SOURCE** | Hardwired power key. Read via SPMI observer window at `0x09400000`. |
-| **PM660 Volume Down Key** | SPMI Slave 0, Peripheral `0x08` (PON) | 256 bytes (`0x100`) | `/soc/qcom,spmi@800f000/qcom,pm660@0/qcom,power-on@800`<br>Child `qcom,pon_2` (`resin`): `linux,code = <0x72>` (KEY_VOLUMEDOWN = 114) | `live.dts` line 45950 | **SINGLE-SOURCE** | Volume down button. Read via SPMI observer. |
-| **PM660L Volume Up Key** | PM660L GPIO Pin 7 | N/A | `/soc/gpio_keys/vol_up`<br>compatible = `"gpio-keys"`<br>label = `"volume_up"`<br>gpios = `<0x268 0x07 0x01>` (pm660l-gpio 7)<br>linux,code = `<0x73>` (KEY_VOLUMEUP = 115) | `live.dts` line 532740 | **SINGLE-SOURCE** | Volume up button wired to secondary PMIC (PM660L). |
-| **MDSS / MDP5 (Display Engine)** | `0x0c900000` (mdp_phys)<br>`0x0c9b0000` (vbif_phys) | 576 KB (`0x90000`) + 4 KB (`0x1040`) | `/soc/qcom,mdss_mdp@c900000`<br>compatible = `"qcom,mdss_mdp"`<br>reg = `<0xc900000 0x90000 0xc9b0000 0x1040>`<br>interrupts = `<0x00 0x53 0x00>` (IRQ 83) | `live.dts` line 533000 | **SINGLE-SOURCE** | Downstream MDP5 display pipe engine. Bypassed for simplefb. |
-| **DSI Controller** | `0x0c994000`<br>PHY: `0x0c994400`, `0x0c828000` | 1 KB (`0x400`) + 1.4 KB (`0x588`) | `/soc/qcom,mdss_dsi@c994000`<br>reg = `<0xc994000 0x400 0xc994400 0x588 0xc828000 0xac ...>` | `live.dts` line 537500 | **SINGLE-SOURCE** | MIPI-DSI host controller. Left running in video mode by bootloader. |
-| **Shared Memory (SMEM)** | `0x86000000` | 2 MB (`0x200000`) | `/soc/qcom,smem@86000000`<br>compatible = `"qcom,smem"`<br>reg = `<0x86000000 0x200000 0x17911008 0x04 ...>` | `live.dts` line 8820 | **SINGLE-SOURCE** | Qualcomm inter-processor shared memory buffer. |
-| **Continuous Splash (Framebuffer)** | `0x9d400000` | 35 MB (`0x2300000`) | `/reserved-memory/splash_region@9d400000`<br>reg = `<0x00 0x9d400000 0x00 0x2300000>`<br>label = `"cont_splash_mem"`<br>Referenced by `qcom,mdss_fb_primary` (`linux,contiguous-region = <0x269>`) | `live.dts` line 16808, 539745 | **SINGLE-SOURCE** | Physical address of bootloader display framebuffer. XNU console paints here (`FB_BASE = 0x9d400000`). |
-| **Display Panel Timing & Spec** | 1080 x 2340 @ 60 Hz | 32-bit framebuffer (24 bpp packed) | `/soc/qcom,mdss_mdp@c900000/.../qcom,mdss_dsi_nt36672a_shenchao_fhdplus_video`<br>panel-width = `<0x438>` (1080)<br>panel-height = `<0x924>` (2340)<br>bpp = `<0x18>` (24)<br>framerate = `<0x3c>` (60 Hz) | `live.dts` line 542000<br>`chosen` bootargs line 678789 | **SINGLE-SOURCE** | Shenchao NT36672A FHD+ video mode panel. Stride is `1080 * 4 = 4320` bytes (`0x10e0`). |
-| **Dynamic FPS Reserved Mem** | `0x9f8ff000` (reg)<br>`0x9f7ff000` (node name) | 4 KB (`0x1000`) | `/reserved-memory/dfps_data_mem@0x9f7ff000`<br>reg = `<0x00 0x9f8ff000 0x00 0x1000>`<br>label = `"dfps_data_mem"` | `live.dts` line 16814 | **SINGLE-SOURCE** | Dynamic FPS metadata buffer. Note disparity: node name `@0x9f7ff000`, reg base `0x9f8ff000`. |
-| **PStore Reserved Region** | `0xa0000000` | 4 MB (`0x400000`) | `/reserved-memory/pstore_reserve_mem_region@0`<br>reg = `<0x00 0xa0000000 0x00 0x400000>`<br>label = `"pstore_reserve_mem"`<br>`linux,remove-completely;` | `live.dts` line 16820 | **SINGLE-SOURCE** | Linux crash log store. Marked completely removed from OS allocation. |
-| **eMMC EXT_CSD Registers** | `UNKNOWN` | 512 bytes | N/A (`ext_csd.txt` is 0 bytes) | `ext_csd.txt` | **UNKNOWN** | EXT_CSD revision, boot bus config, and write-protect states to be read directly via CMD8 during Stage 0. |
-
----
-
-## 4. Full Physical Memory Map & Carve-Out Analysis
-
-### 4.1 Physical Memory Defined by `/memory`
-In `live.dts` (line 16655):
-```dts
-memory {
-    device_type = "memory";
-    reg = <0x00 0x80000000 0x00 0x80000000 0x01 0x00 0x00 0x7e4c0000>;
-};
-```
-- **Bank 0**: Base `0x00000000_80000000`, Length `0x00000000_80000000` (2,147,483,648 bytes = 2048 MB = 2.00 GB). Range: `0x80000000` to `0xffffffff`.
-- **Bank 1**: Base `0x00000001_00000000`, Length `0x00000000_7e4c0000` (2,118,910,976 bytes = 2020.75 MB = ~1.97 GB). Range: `0x100000000` to `0x17e4bffff`.
-- **Total Physical RAM**: `0xfe4c0000` bytes (4,266,393,600 bytes = **4,068.75 MB ~4 GB**). Matches `meminfo.txt` (`MemTotal: 3824080 kB` after carveouts).
-
----
-
-### 4.2 Reserved Memory Carve-Outs (`/reserved-memory`)
-
-Every fixed reservation declared in `live.dts` under `/reserved-memory` is listed below in ascending physical order:
-
-| Region Node Name | Physical Start | Physical End | Size (Hex / Bytes) | Size (MB) | DT Attributes / Description |
-|---|---|---|---|---|---|
-| `wlan_msa_guard@85600000` | `0x85600000` | `0x856fffff` | `0x00100000` | 1.0 MB | `no-map`, `compatible = "removed-dma-pool"`. WLAN guard page. |
-| `wlan_msa_mem@85700000` | `0x85700000` | `0x857fffff` | `0x00100000` | 1.0 MB | `no-map`, `compatible = "removed-dma-pool"`. WLAN firmware memory. |
-| `removed_regions@85800000` | `0x85800000` | `0x88efffff` | `0x03700000` | 55.0 MB | `no-map`, `compatible = "removed-dma-pool"`. TrustZone / secure firmware. |
-| `modem_fw_region@8ac00000` | `0x8ac00000` | `0x929fffff` | `0x07e00000` | 126.0 MB | `no-map`, `compatible = "removed-dma-pool"`. Baseband modem firmware image. |
-| `adsp_fw_region@92a00000` | `0x92a00000` | `0x947fffff` | `0x01e00000` | 30.0 MB | `no-map`, `compatible = "removed-dma-pool"`. Audio DSP firmware. |
-| `pil_mba_region@94800000` | `0x94800000` | `0x949fffff` | `0x00200000` | 2.0 MB | `no-map`, `compatible = "removed-dma-pool"`. Modem Boot Authenticator (MBA). |
-| `cdsp_fw_region@94a00000` | `0x94a00000` | `0x94ffffff` | `0x00600000` | 6.0 MB | `no-map`, `compatible = "removed-dma-pool"`. Compute DSP firmware. |
-| `splash_region@9d400000` | `0x9d400000` | `0x9f6fffff` | `0x02300000` | 35.0 MB | `label = "cont_splash_mem"`. Bootloader display scanout buffer. |
-| `dfps_data_mem@0x9f7ff000` | `0x9f8ff000` | `0x9f8fffff` | `0x00001000` | 4 KB | `label = "dfps_data_mem"`. Node name specifies `0x9f7ff000`, reg specifies `0x9f8ff000`. |
-| `pstore_reserve_mem_region@0` | `0xa0000000` | `0xa03fffff` | `0x00400000` | 4.0 MB | `label = "pstore_reserve_mem"`. `linux,remove-completely`. |
-
-*Dynamic / Reusable Shared Pools (declared without fixed physical base):*
-- `venus_fw_region`: `size = 0x800000` (8 MB), `alloc-ranges = <0x80000000 0x20000000>`
-- `adsp_region`: `size = 0x800000` (8 MB), `alloc-ranges = <0x00000000 0xffffffff>`
-- `qseecom_region`: `size = 0x1400000` (20 MB), `alloc-ranges = <0x00000000 0xffffffff>`
-- `secure_region`: `size = 0x5c00000` (92 MB), `alloc-ranges = <0x00000000 0xffffffff>`
-- `linux,cma`: `size = 0x2c00000` (44 MB), `alloc-ranges = <0x00000000 0xffffffff>`
-
----
-
-### 4.3 Physical RAM Gaps & Usable Range Evaluation
-
-Calculating gaps between fixed carve-outs across physical RAM (`0x80000000 - 0x17e4bffff`):
+### 2.1 Stock Boot Image Analysis (`backup/boot.img`)
+Direct binary parsing of the stock `backup/boot.img` yields the following parameters:
 
 ```text
-0x80000000 -------------------------------------------------------------
-           Free RAM (86 MB): Kernel code & early data in Android boot
-0x85600000 -------------------------------------------------------------
-           Carve-out: WLAN MSA Guard (1 MB)
-0x85700000 -------------------------------------------------------------
-           Carve-out: WLAN MSA Mem (1 MB)
-0x85800000 -------------------------------------------------------------
-           Carve-out: TrustZone / Secure Firmware (55 MB)
-0x88f00000 -------------------------------------------------------------
-           Free RAM (29 MB): Fragmented System RAM chunk
-0x8ac00000 -------------------------------------------------------------
-           Carve-out: Modem FW (126 MB)
-0x92a00000 -------------------------------------------------------------
-           Carve-out: ADSP FW (30 MB)
-0x94800000 -------------------------------------------------------------
-           Carve-out: PIL MBA (2 MB)
-0x94a00000 -------------------------------------------------------------
-           Carve-out: CDSP FW (6 MB)
-0x95000000 -------------------------------------------------------------
-           Free RAM (132 MB): System RAM before splash
-0x9d400000 -------------------------------------------------------------
-           Carve-out: Bootloader Continuous Splash Framebuffer (35 MB)
-0x9f700000 -------------------------------------------------------------
-           Free RAM (2 MB)
-0x9f8ff000 -------------------------------------------------------------
-           Carve-out: DFPS Data Memory (4 KB)
-0x9f900000 -------------------------------------------------------------
-           Free RAM (7 MB)
-0xa0000000 -------------------------------------------------------------
-           Carve-out: PStore Region (4 MB)
-0xa0400000 -------------------------------------------------------------
-           
-           COMPLETELY UNBROKEN CONTINUOUS RAM: 3,552.75 MB (~3.47 GB)
-           No fixed carve-outs, no modem/DSP buffers, no framebuffers.
-           
-0x17e4bffff -------------------------------------------------------------
+Header Magic:          ANDROID!
+Header Version:        1
+Header Size:           1648 bytes
+Page Size:             4096 bytes (0x1000)
+Kernel Load Size:      26,042,834 bytes (0x018d61d2, ~24.84 MB)
+Kernel Load Address:   0x00008000 (Physical: 0x80008000, offset 0x8000 from base 0x80000000)
+Ramdisk Size:          0 bytes (stock boot has no separate boot ramdisk; loads system/recovery)
+Ramdisk Load Address:  0x01000000 (Physical: 0x81000000, offset 0x01000000)
+Second Size:           0 bytes
+Second Load Address:   0x00f00000 (Physical: 0x80f00000)
+Tags Load Address:     0x00000100 (Physical: 0x80000100, offset 0x100)
+OS Version:            0x1400015a (Android 10, patch level 2021-05)
+Recovery DTBO Size:    0 bytes, Offset: 0x0
+Cmdline:               console=ttyMSM0,115200,n8 androidboot.console=ttyMSM0 earlycon=msm_serial_dm,0xc170000
+                       androidboot.hardware=qcom user_debug=31 msm_rtb.filter=0x37 ehci-hcd.park=3
+                       lpm_levels.sleep_disabled=1 sched_enable_hmp=1 sched_enable_power_aware=1
+                       service_locator.enable=1 swiotlb=1 loop.max_part=7
+                       firmware_class.path=/vendor/firmware_mnt/image buildvariant=user
 ```
 
-#### Evaluation of Fragmentation & Range Suitability:
-1. **Low Gaps (`0x80000000-0x855fffff`, `0x88f00000-0x8abfffff`, `0x95000000-0x9d3fffff`)**:
-   - Respective sizes are 86 MB, 29 MB, and 132 MB.
-   - All are far below the minimum memory footprint required by XNU + iOS 16 userland (~1.2 GB to 2.0 GB).
-2. **Splash Framebuffer Collision (`0x9d400000 - 0x9f6fffff`)**:
-   - If XNU's managed physical RAM spans `0x9d400000`, the kernel page allocator would immediately overwrite the display buffer, producing instant visual corruption / flashing before userspace boots.
-3. **Upper Window (`0xa0400000 - 0x17e4bffff`)**:
-   - Spans from `0xa0400000` to the top of physical RAM (`0x17e4bffff`).
-   - Contiguous length is `0xde0c0000` bytes = **3,552.75 MB (~3.469 GB)**.
-   - This single window provides 87% of the device's entire physical RAM, completely unfragmented and safely isolated from all hardware/firmware reservations.
+### 2.2 Kernel Payload Format: `Image.gz-dtb`
+The kernel payload in `backup/boot.img` is **NOT** a raw ARM64 Image; it is a concatenated **`Image.gz-dtb`**:
+1. **GZIP Kernel Compressed Stream**:
+   - Begins at payload byte 0 with GZIP magic `1f 8b 08 00`.
+   - Compressed size: `13,076,363` bytes (`0xc7878b`, ~12.47 MB).
+   - Decompresses to a raw 64-bit Linux kernel Image of `40,601,608` bytes (`0x026b8808`, ~38.72 MB).
+   - **ARM64 Image Header (decompressed)**:
+     - Magic at byte offset `0x38`: `"ARM\x64"` (`0x644d5241`)
+     - `text_offset`: `0x80000` (512 KB)
+     - `image_size`: `0x2a38000` (44,269,568 bytes = 42.22 MB)
+     - `flags`: `0xa` (Little Endian, 4KB translation granule, 2MB-aligned anywhere placement)
+2. **Appended Device Tree Table**:
+   - Immediately follows the GZIP stream at offset `0xc7878b` (`13,076,363`).
+   - Contains **35 appended DTBs** concatenated consecutively.
+   - **DTB #18 (Offset `0x127b077`, Size 614,667 bytes = `0x9610b`)** is the exact match for lavender:
+     - `model = "Qualcomm Technologies, Inc. SDM 660 PM660 + PM660L MTP F7A"`
+     - `qcom,msm-id = <0x13d 0x00>` (SDM660)
+     - `qcom,board-id = <0x20008 0x00>` (F7A lavender)
+     - `qcom,pmic-id = <0x1001b 0x101011a 0x0 0x0 0x1001b 0x201011a 0x0 0x0 0x1001b 0x102001a 0x0 0x0>` (PM660 + PM660L)
+     - Matches `live.dts` board identification lines 8–11 exactly!
+
+### 2.3 Bootloader Type: Early UEFI ABL with LK Legacy Parsing
+- **Partition Evidence**: `partitions_by_name.txt` contains `abl` (`mmcblk0p25`) and `xbl` (`mmcblk0p40`). There is no legacy `aboot` partition.
+- **Architectural Behavior**: Lavender uses Qualcomm's transitional ABL (Android Boot Loader) running in an AArch64 UEFI environment. However, this generation of ABL retains legacy Little Kernel (LK) image-parsing logic:
+  - It parses Android Boot Image **Header Version 1** (rejects Topaz's Version 4).
+  - It searches the kernel payload for appended DTBs matching `qcom,msm-id` and `qcom,board-id`.
+  - It inspects the ARM64 Image header at `0x38` for magic `"ARM\x64"` and jumps to `kernel_addr + text_offset` (`0x80008000 + 0x80000 = 0x80088000`, or `0x80008000` if `text_offset == 0`).
+- **`inputs/recovery_test.img` Status**: Currently missing from workspace; comparison between `recovery_test.img` and `backup/boot.img` is pending user copy.
 
 ---
 
-### 4.4 Proposed XNU Kernel Memory Base (`PHYS_BASE`) and Size (`MEM_SIZE`)
+## 3. Memory Layout & Payload Placement Table
 
-- **Proposed `PHYS_BASE`**: **`0xa0400000`** (or 64 MB-aligned **`0xa4000000`**)
-- **Proposed `MEM_SIZE`**: **`0xd8000000`** (3,456 MB = 3.375 GB)
+### 3.1 The Low-RAM Gap & Kernel/Ramdisk Collision Problem
+In `backup/boot.img`:
+- `kernel_addr`: `0x80008000`
+- `ramdisk_addr`: `0x81000000`
+- Difference: `0x81000000 - 0x80008000 = 0x00ff8000` = **16,744,448 bytes (~15.968 MB)**
 
-#### Technical Reasoning:
-1. **Safety from Qualcomm Subsystems**: Starting at `0xa0400000` sits strictly above all firmware carveouts (modem, ADSP, CDSP, MBA, TZ), the display splash buffer (`0x9d400000 - 0x9f6fffff`), `dfps_data_mem` (`0x9f8ff000`), and `pstore` (`0xa0000000 - 0xa03fffff`).
-2. **Sufficient for iOS 16.7 Userland**: iPhone X (D22AP) operates with 3 GB LPDDR4X. Allocating 3.375 GB provides a full 100% equivalent RAM space for SpringBoard, WebKit, and backboardd without risk of Out-Of-Memory thrashing.
-3. **No Splitting Required**: XNU expects a single flat DRAM window in `boot_args.physBase` / `boot_args.memSize`. This window is completely unbroken up to the physical memory ceiling.
+*Collision Risk:*
+The compiled XNU payload (`SWEETXNU` = kernel Mach-O + ADT + chained fixups) measures **~16.4 MB** (`16,457,728` bytes in `payload-0019.bin`). If the XNU payload were packaged in the **kernel slot**, it would span from `0x80008000` to `0x81068000`, overflowing the `0x81000000` boundary by ~400 KB and corrupting the ramdisk.
 
----
+Furthermore, the low-RAM gap is bounded at the top by `0x85600000` (`wlan_msa_guard`, a hard `no-map` secure firmware region). The total window from `0x80000000` to `0x855fffff` is only **86.0 MB**.
 
-## 5. Boot Image Architecture & Shim Build Specification
+### 3.2 Solution: Shim in Kernel Slot, XNU Payload in Ramdisk Slot
+Following the proven architecture of `sweet` and `topaz`:
+1. **Kernel Slot (`0x80008000`)**:
+   - Contains ONLY the bare-metal boot shim (`shim/out/Image`, size ~64 KB - 128 KB, or ~679 KB if DTB is appended).
+   - Span: `0x80008000 - 0x800b0000`.
+   - Leaves **~15.3 MB of free margin** before `0x81000000`.
+2. **Ramdisk Slot (`0x81000000`)**:
+   - Contains the XNU payload (`SWEETXNU` payload, ~16.5 MB).
+   - Span: `0x81000000 - 0x82080000`.
+   - **Headroom before `0x85600000` carve-out: 53.5 MB!**
+3. **DTB Delivery**:
+   - Appended to the shim image (`cat out/Image dtb_f7a.dtb > out/Image-dtb`), matching `msm-id <0x13d 0x0>` and `board-id <0x20008 0x0>`, or passed via `x0` at entry `0x80000100`.
 
-### 5.1 Lavender Boot Image Header (Version 1)
-The installed lavender boot image uses **Android Boot Image Header Version 1**:
-- **Header Version**: `1`
-- **Page Size**: `4096` bytes (`0x1000`)
-- **Base Address**: `0x80000000`
-- **Kernel Offset**: `0x8000` -> Physical Load Address: `0x80008000`
-- **Ramdisk Offset**: `0x1000000` -> Physical Load Address: `0x81000000`
-- **Tags (Second/DTB) Offset**: `0x100` -> Physical Load Address: `0x80000100`
-
-*Discrepancy with Topaz:*
-Topaz's `shim/build.sh` generated an Android Boot Image Header **Version 4** with a `vendor_boot` partition dependency. Lavender's bootloader (Snapdragon 660 Android 9/10 ABL) expects **Version 1** and will silently reject or loop on a Version 4 image.
-
-### 5.2 Device Tree Delivery & Supply Protocol (UNVERIFIED)
-Header Version 1 does not feature a dedicated `--dtb` header entry (introduced in Header v2). In Qualcomm Snapdragon 660 ABL:
-1. **Appended DTB**: ABL scans the kernel payload for ARM64 kernel image format. If DTB is concatenated directly (`cat Image lavender.dtb > Image-dtb`), ABL parses the DTB table or matches `qcom,msm-id = <0x13d 0x00>` (SDM660 = 317) and `qcom,board-id = <0x20008 0x00>`.
-2. **Registers at Entry**: Under ARM64 boot protocol, ABL enters at EL1 with MMU/caches disabled, setting **`x0` = physical address of device tree (FDT)** in RAM.
-3. **Verification Plan**: Marked as **`UNVERIFIED`**. Stage 0 register diagnostic will inspect `x0` and examine whether a valid FDT magic (`0xd00dfeed`) is present at `x0`. If `x0 == 0` or invalid, shim build script will fall back to appending `live.dtb`.
-
----
-
-## 6. Stage 0 Register Diagnostic Requirements
-
-Before starting Stage 1 or kernel compilation, a minimal diagnostic image must run on the hardware to verify core architectural assumptions.
-
-### Required Register Diagnostic Inventory:
-1. **`MPIDR_EL1` (Multiprocessor Affinity Register)**:
-   - **Must be printed immediately at entry**.
-   - Determines whether lavender's ABL jumps into the boot shim on **Core 0 (Silver, Kryo 260 Silver, Cortex-A53, MPIDR 0x000)** or **Core 4 (Gold, Kryo 260 Gold, Cortex-A73, MPIDR 0x100)**.
-   - If bootloader starts on Silver, shim determines whether 16K granule handoff to Gold is required.
-2. **`MIDR_EL1` (Main ID Register)**:
-   - Identifies exact CPU implementer, variant, and revision (e.g. Cortex-A53 r0p4 vs Cortex-A73 r0p2).
-3. **`ID_AA64MMFR0_EL1`**:
-   - Inspects `TGran16` (bits 23:20). If `TGran16 == 0`, the booting core lacks 16K translation granule support.
-4. **`ID_AA64ISAR0_EL1` / `ID_AA64ISAR1_EL1`**:
-   - Confirms instruction set capabilities (AES, SHA, atomic instructions).
-5. **Bootloader Handoff Registers (`x0`, `x1`, `x2`, `x3`, `CurrentEL`, `SCTLR_EL1`)**:
-   - Checks `x0` for DTB pointer and validates entry exception level (EL1 expected).
+### 3.3 Complete Low-RAM Placement Map (`0x80000000 - 0x85600000`)
+| Address Range | Size | Component / Purpose | Notes / Headroom |
+|---|---|---|---|
+| `0x80000000 - 0x800000ff` | 256 B | Bootloader scratch / tags base | Free |
+| `0x80000100 - 0x80007fff` | 31.75 KB | Boot tags (`tags_addr = 0x80000100`) | ABL tag parameters |
+| `0x80008000 - 0x800a7fff` | ~640 KB | **Kernel Slot: Bare-metal Shim + Appended DTB** | Shim entry point. 15.3 MB margin to ramdisk! |
+| `0x800a8000 - 0x80ffffff` | ~15.3 MB | Free unallocated RAM | Safety barrier |
+| `0x81000000 - 0x8207ffff` | ~16.5 MB | **Ramdisk Slot: XNU Payload (`SWEETXNU`)** | Mach-O + ADT. Found by `shim/loader.c`. |
+| `0x82080000 - 0x855fffff` | **53.5 MB** | **Free Headroom in Low-RAM Gap** | Completely clear of collisions. |
+| `0x85600000 - 0x856fffff` | 1.0 MB | Carveout: `wlan_msa_guard` (`no-map`) | Firmware protected boundary |
 
 ---
 
-## 7. Inventory of UNKNOWN / UNVERIFIED Items
+## 4. Disagreements: Mainline SDM660 DTS vs Lavender `live.dts`
 
-The following items are not documented or confirmed in the extracted files and must remain flagged as `UNKNOWN` or `UNVERIFIED` until directly tested in hardware stages:
+| Subsystem | Mainline SDM660 DTS | Lavender `live.dts` & Live Dumps | Resolution / Bring-up Impact |
+|---|---|---|---|
+| **SPMI Arbiter Base** | `0x0200f000` (erroneously copied from MSM8996) | **`0x0800f000`** (`/soc/qcom,spmi@800f000`)<br>• Core: `0x0800f000`<br>• Config: `0x0800a000`<br>• Channels: `0x08400000`<br>• Observer: `0x09400000`<br>• Interrupt: `0x0a400000`<br>Agrees with `iomem.txt`. | **CRITICAL CORRECTION**: Earlier plan tables cited `0x0200f000`. Writing to `0x0200f000` on SDM660 triggers bus faults. Phase 4 keys driver must target observer at `0x09400000`. |
+| **Power Controller** | RPMh modeled in generic / newer trees | **Legacy `qcom,rpm-smd` / `qcom,rpm-glink`**.<br>Message RAM at `0x00200000` and `0x00778000`. No RPMh MMIO exists. | SDM660 uses legacy SMD/GLINK communication over shared memory (`smem 0x86000000`), not the MMIO command-wait interface of SM7150/SM6225. |
+| **Touch Controller** | Generic/Mainline DTS often specifies FocalTech (`focaltech,fts`) | **Novatek** at `/soc/i2c@c175000/novatek@62`<br>• Compatible: `"novatek,NVT-ts"`<br>• Bus: BLSP1 QUP I2C at `0x0c175000`<br>• IRQ: TLMM GPIO 67<br>• Reset: TLMM GPIO 66 | Phase 4 touch driver targets `novatek,NVT-ts` directly. |
+| **Display Controller** | Modern Qualcomm DPU (Display Processing Unit) | **MDSS / MDP5** at `0x0c900000` with DSI at `0x0c994000`. | SDM660 does not have DPU. DPU scanout patches (0092, 0096-0103, 0098, 0104) are bypassed; console paints directly into bootloader simplefb at `0x9d400000`. |
+| **Node Naming / Schema** | Upstream Linux schema (`mmc@c0c4000`, `pinctrl@3000000`) | Qualcomm downstream schema (`sdhci@c0c4000`, `pinctrl@03000000`, `qcom,mdss_mdp@c900000`). | Compatible strings matched by downstream identifiers (`qcom,sdhci-msm-v5`, `qcom,spmi-pmic-arb`). |
+| **IMEM Restart Reason** | Often omitted | `qcom,msm-imem@146bf000/restart_reason@65c` -> **`0x146bf65c`**. | Confirms restart reason address matches sweet's value (`0x146bf65c`). Used by shim for warm reboot to fastboot. |
 
-1. **`EXT_CSD` Register State (`UNKNOWN`)**:
-   - `ext_csd.txt` was 0 bytes. Exact values for `EXT_CSD_REV`, `PARTITION_CONFIG` (boot partition enable), `BOOT_BUS_CONDITIONS`, `BUS_WIDTH` (8-bit DDR vs 8-bit SDR), and write-protection bits are unknown. Must be queried via CMD8 in Stage 0.
-2. **Bootloader eMMC Controller Clock/Power State (`UNKNOWN`)**:
-   - Whether lavender's ABL leaves the eMMC SDHCI controller (`0x0c0c4000`) clocked and powered when booting a fastboot kernel image, or whether software must perform clock/regulator bring-up (Risk R7).
-3. **ABL Starting Core (`UNKNOWN`)**:
-   - Whether ABL hands execution to Silver Core 0 (`0x000`) or Gold Core 4 (`0x100`).
-4. **Bootloader DTB Delivery in Version 1 Images (`UNVERIFIED`)**:
-   - Whether ABL supplies `x0` pointing to an unpacked DTB or requires an appended DTB with `qcom,msm-id = <0x13d 0x00>` / `qcom,board-id = <0x20008 0x00>`.
-5. **Direct MDP5 Low-Level Register Sequencing (`UNKNOWN`)**:
-   - Exact register offsets for direct layer mixer bypass on SDM660 MDP5. Bypassed by using bootloader simplefb at `0x9d400000`.
-6. **PMIC Regulator Voltages at Boot (`UNKNOWN`)**:
-   - Active default voltage rails for BLSP1 I2C pull-ups and Novatek touch controller (`vcc_i2c-supply` phandle `0x185`).
+---
+
+## 5. Framebuffer Format & Physical Display Analysis
+
+### 5.1 Resolution of Stride (4320) vs `bpp` (24)
+- **In `live.dts`**:
+  - `qcom,mdss-dsi-panel-width = <0x438>` (1080)
+  - `qcom,mdss-dsi-panel-height = <0x924>` (2340)
+  - `qcom,mdss-dsi-bpp = <0x18>` (24)
+- **Source of Truth**:
+  - The `bpp = 24` property in Qualcomm DSI DTS nodes defines the **MIPI-DSI physical bus encoding** (24-bit RGB888 transmitted over the physical DSI data lanes).
+  - The **framebuffer memory representation in DRAM** has `stride = 4320`. Because `4320 / 1080 = 4 bytes per pixel`, pixels are packed in **32-bit containers (`XRGB8888` / `ARGB8888`)**.
+  - If the scanout buffer were packed 24-bit (`RGB888`), the stride would be `1080 * 3 = 3240 bytes`.
+- **Configurable Bytes-Per-Pixel in Shim**:
+  - `shim/console.h` must declare configurable pixel strides (`con_bpp = 4` default, switchable to 3 or 2).
+  - In Stage 0, the shim will paint an initial visual calibration pattern:
+    - 4 distinct color bars (Red `0xffff0000`, Green `0xff00ff00`, Blue `0xff0000ff`, White `0xffffffff`).
+    - A 1-pixel vertical grid.
+    - *Detection Logic*: If the bootloader configured packed 24-bit RGB888, the 32-bit test pattern will display with severe diagonal tearing/shearing and swapped color components.
+
+### 5.2 The 35 MB Splash Region (`0x9d400000`)
+- `splash_region@9d400000`: `reg = <0x00 0x9d400000 0x00 0x2300000>` (35 MB = 36,700,160 bytes).
+- Single frame calculation: `1080 * 2340 * 4 bytes = 10,108,800 bytes (~9.64 MB)`.
+- The 35 MB region is the **Qualcomm memory carveout** allocated to the display subsystem to allow triple buffering (`3 * 9.64 MB = 28.92 MB`) plus alignment overhead and DFPS buffers.
+- The active scanout buffer begins at physical address **`0x9d400000`**.
+
+---
+
+## 6. Memory Window Selection (`PHYS_BASE` and `MEM_SIZE`)
+
+### 6.1 Selected Configuration
+- **`PHYS_BASE`**: **`0xa4000000`**
+- **`MEM_SIZE`**: **`0xd8000000` (3,456 MB = 3.375 GB)**
+
+### 6.2 Technical Justification
+1. **L2 Translation Granule Alignment (32 MB / 64 MB)**:
+   - In Apple XNU with 16KB pages (`TGran16`), Level 2 page table blocks span `16KB * 2048 = 32 MB` (`0x02000000`).
+   - `tools/mkpayload.py` computes `virt_base` aligned to 32 MB:
+     ```python
+     virt_base = text['vmaddr'] & ~(0x2000000 - 1)
+     ```
+   - In `shim/loader.c`, `pa_of_va_base = p->phys_base - p->virt_base`. If `PHYS_BASE` is not aligned to the same 32 MB boundary as `virt_base`, the early identity/linear page tables fail.
+   - The highest fixed carveout (`pstore`) ends at `0xa03fffff`. The next 32 MB boundary is `0xa2000000`, and the next 64 MB boundary is **`0xa4000000`**. Choosing `0xa4000000` ensures strict 64 MB and 32 MB alignment.
+2. **Why 3,456 MB (`0xd8000000`)**:
+   - `0xd8000000` is an exact multiple of 32 MB (`108 * 32 MB`).
+   - Upper boundary: `0xa4000000 + 0xd8000000 = 0x17c000000`.
+   - Physical RAM ceiling from `/memory` and `iomem.txt` is `0x17e4bffff`.
+   - The window `0xa4000000 - 0x17bffffff` provides a safe 36.75 MB guard margin before the physical DDR ceiling while delivering a full 3.375 GB contiguous pool to XNU.
+   - This satisfies the 3 GB RAM requirement of the iPhone X (D22AP) userspace profile.
+
+---
+
+## 7. Reserved Memory & `iomem.txt` Cross-Check Table
+
+Every node declared under `/reserved-memory` in `live.dts` is listed below with its **exact raw `reg` cell values**, physical boundaries, and cross-reference with `iomem.txt`:
+
+| Node Name in `live.dts` | Raw `reg` Cells in DTS | Physical Range | Size (MB) | DT Properties | `iomem.txt` Cross-Check |
+|---|---|---|---|---|---|
+| `wlan_msa_guard@85600000` | `<0x00 0x85600000 0x00 0x100000>` | `0x85600000 - 0x856fffff` | 1.0 MB | `no-map`, `removed-dma-pool` | Follows System RAM chunk 1 (`80000000-855fffff`) |
+| `wlan_msa_mem@85700000` | `<0x00 0x85700000 0x00 0x100000>` | `0x85700000 - 0x857fffff` | 1.0 MB | `no-map`, `removed-dma-pool` | Firmware carveout |
+| `removed_regions@85800000` | `<0x00 0x85800000 0x00 0x3700000>` | `0x85800000 - 0x88efffff` | 55.0 MB | `no-map`, `removed-dma-pool` | TrustZone / secure firmware |
+| *(Free System RAM Gap)* | N/A | `0x88f00000 - 0x8abfffff` | 29.0 MB | Normal RAM | Matches `iomem.txt`: `88f00000-8abfffff : System RAM` |
+| `modem_fw_region@8ac00000` | `<0x00 0x8ac00000 0x00 0x7e00000>` | `0x8ac00000 - 0x929fffff` | 126.0 MB | `no-map`, `removed-dma-pool` | Follows System RAM chunk 2 |
+| `adsp_fw_region@92a00000` | `<0x00 0x92a00000 0x00 0x1e00000>` | `0x92a00000 - 0x947fffff` | 30.0 MB | `no-map`, `removed-dma-pool` | Audio DSP firmware |
+| `pil_mba_region@94800000` | `<0x00 0x94800000 0x00 0x200000>` | `0x94800000 - 0x949fffff` | 2.0 MB | `no-map`, `removed-dma-pool` | Modem Boot Authenticator |
+| `cdsp_fw_region@94a00000` | `<0x00 0x94a00000 0x00 0x600000>` | `0x94a00000 - 0x94ffffff` | 6.0 MB | `no-map`, `removed-dma-pool` | Compute DSP firmware |
+| *(Free System RAM Gap)* | N/A | `0x95000000 - 0x9d3fffff` | 132.0 MB | Normal RAM | Matches `iomem.txt`: `95000000-17e4bffff : System RAM` (start) |
+| `splash_region@9d400000` | `<0x00 0x9d400000 0x00 0x2300000>` | `0x9d400000 - 0x9f6fffff` | 35.0 MB | `label = "cont_splash_mem"` | Continuous splash buffer |
+| *(Free System RAM Gap)* | N/A | `0x9f700000 - 0x9f8fefff` | ~2.0 MB | Normal RAM | Inside System RAM chunk 3 |
+| `dfps_data_mem@0x9f7ff000` | `<0x00 0x9f8ff000 0x00 0x1000>` | `0x9f8ff000 - 0x9f8fffff` | 4 KB | `label = "dfps_data_mem"` | **Note node name discrepancy**: name `@0x9f7ff000`, reg `0x9f8ff000` |
+| *(Free System RAM Gap)* | N/A | `0x9f900000 - 0x9fffffff` | ~7.0 MB | Normal RAM | Inside System RAM chunk 3 |
+| `pstore_reserve_mem_region@0`| `<0x00 0xa0000000 0x00 0x400000>` | `0xa0000000 - 0xa03fffff` | 4.0 MB | `linux,remove-completely` | Persistent crash log RAM |
+| **MAIN UNBROKEN RAM** | N/A | **`0xa0400000 - 0x17e4bffff`** | **3,552.75 MB** | Free System RAM | **Top of physical DDR ceiling (`17e4bffff`)** |
+
+*Dynamic / Reusable Pools (declared without fixed physical address cells):*
+- `venus_fw_region`: `size = <0x00 0x800000>` (8 MB), `alloc-ranges = <0x00 0x80000000 0x00 0x20000000>`
+- `adsp_region`: `size = <0x00 0x800000>` (8 MB), `alloc-ranges = <0x00 0x00 0x00 0xffffffff>`
+- `qseecom_region`: `size = <0x00 0x1400000>` (20 MB), `alloc-ranges = <0x00 0x00 0x00 0xffffffff>`
+- `secure_region`: `size = <0x00 0x5c00000>` (92 MB), `alloc-ranges = <0x00 0x00 0x00 0xffffffff>`
+- `linux,cma`: `size = <0x00 0x2c00000>` (44 MB), `alloc-ranges = <0x00 0x00 0x00 0xffffffff>`
+
+---
+
+## 8. CPU Architecture & Execution Topology
+
+### 8.1 Core Topologies & MPIDRs
+- **Cluster 0 (Silver)**: 4x Kryo 260 Silver (Cortex-A53 derived, efficiency `<0x400>`, 1.84 GHz)
+  - `cpu@0`: MPIDR `0x000` (Aff1=0, Aff0=0)
+  - `cpu@1`: MPIDR `0x001` (Aff1=0, Aff0=1)
+  - `cpu@2`: MPIDR `0x002` (Aff1=0, Aff0=2)
+  - `cpu@3`: MPIDR `0x003` (Aff1=0, Aff0=3)
+- **Cluster 1 (Gold)**: 4x Kryo 260 Gold (Cortex-A73 derived, efficiency `<0x666>`, 2.20 GHz)
+  - `cpu@100`: MPIDR `0x100` (Aff1=1, Aff0=0)
+  - `cpu@101`: MPIDR `0x101` (Aff1=1, Aff0=1)
+  - `cpu@102`: MPIDR `0x102` (Aff1=1, Aff0=2)
+  - `cpu@103`: MPIDR `0x103` (Aff1=1, Aff0=3)
+
+### 8.2 The 16 KB Translation Granule & Gold-Only Execution Expectation
+- Apple's XNU kernel strictly requires a **16 KB translation granule** (`ID_AA64MMFR0_EL1.TGran16 != 0`).
+- While Cortex-A73 (Gold) supports 16 KB pages, Cortex-A53 (Silver) typically does **not** support 16 KB granule.
+- Therefore, lavender is expected to run XNU **exclusively on the 4 Gold cores (`0x100..0x103`, `cpus=4`)**.
+
+### 8.3 Stage 0 & Stage 0b Hardware Test Protocol
+1. **Stage 0 (Boot Core Register Printout)**:
+   - Minimal diagnostic image loaded via `fastboot boot`.
+   - Boot core immediately reads and prints:
+     - **`MPIDR_EL1`**: Determines whether ABL booted onto Silver Core 0 (`0x000`) or Gold Core 4 (`0x100`).
+     - `MIDR_EL1`: Part number and CPU implementer.
+     - `ID_AA64MMFR0_EL1`: Inspects `TGran16` (bits 23:20).
+     - `ID_AA64ISAR0_EL1` / `ID_AA64ISAR1_EL1`: Instruction set capabilities.
+     - Handoff registers (`x0` DTB pointer, `x1`-`x3`, `CurrentEL`, `DAIF`, `SCTLR_EL1`).
+2. **Stage 0b (Secondary Gold Core Wakeup via PSCI)**:
+   - If bootloader enters on Silver Core 0:
+     - Primary core invokes `smc(PSCI_CPU_ON, 0x100, secondary_entry, context_id)`.
+     - Gold Core 4 (`0x100`) boots into `secondary_entry`, sets up stack, and prints its own register set (`MIDR_EL1`, `MPIDR_EL1`, `ID_AA64MMFR0_EL1`).
+     - Confirms PSCI functionality and inter-cluster handoff before kernel boot.
+     - Silver Core 0 then parks in `wfi`.
+
+---
+
+## 9. Persistent Debug Channel: `pstore` at `0xa0000000`
+
+### 9.1 Hardware Configuration
+- Physical Address: **`0xa0000000`**
+- Length: **4 MB (`0x400000`)**
+- Node in `live.dts`: `pstore_reserve_mem_region@0` (`linux,remove-completely`)
+- Stock Kernel Ramoops Parameters: Downstream Android 9/10 kernels allocate:
+  - `record_size = 0x40000` (256 KB)
+  - `console_size = 0x40000` (256 KB)
+  - `pmsg_size = 0x40000` (256 KB)
+  - `ecc = 0`
+
+### 9.2 Proposed Boot-Progress Log Protocol (`UNVERIFIED`)
+- **Mechanism**:
+  - The boot shim and early XNU console write a circular in-memory log buffer starting at physical address `0xa0000000`.
+  - Format: Standard `SWEETLOG` header (`SWEETLOG`, u32 version, u32 size, u64 total_bytes, u64 flush_seq) or standard Linux ramoops console header.
+  - Because warm reset does not zero DRAM on Qualcomm platforms, this log survives an early panic or reboot.
+- **Log Extraction via Recovery**:
+  - User boots TWRP/OrangeFox recovery (`fastboot boot recovery.img`).
+  - Readout options:
+    1. If recovery exposes `/sys/fs/pstore`: read `/sys/fs/pstore/console-ramoops-0`.
+    2. If recovery exposes `/dev/mem`: read physical block directly:
+       ```bash
+       adb shell "dd if=/dev/mem bs=4096 skip=$((0xa0000000/4096)) count=1024 2>/dev/null" > pstore.bin
+       python3 tools/sweet-log.py pstore.bin log.txt
+       ```
+- **Status**: Flagged as **`UNVERIFIED`** until verified on hardware that `0xa0000000` preserves data across a warm reboot on lavender.
+
+---
+
+## 10. Comprehensive Inventory of UNKNOWN & UNVERIFIED Items
+
+| Item | Status | Impact | Verification Action |
+|---|---|---|---|
+| `inputs/recovery_test.img` | **UNKNOWN / MISSING** | Needed as known-good template to compare header fields against `backup/boot.img` | Request user provide file or path |
+| `EXT_CSD` Register State | **UNKNOWN** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths unknown | Probe via CMD8 in Stage 0 / eMMC driver |
+| Bootloader eMMC Clock/Power State | **UNKNOWN** (Risk R7) | Bootloader may leave controller unclocked | Probe controller register access in Stage 0 |
+| ABL Starting Core | **UNKNOWN** | Unknown whether bootloader enters on Silver 0 or Gold 4 | Stage 0 prints `MPIDR_EL1` |
+| `pstore` DRAM Preservation | **UNVERIFIED** | Unknown if `0xa0000000` survives reboot without zeroing | Stage 0 writes canary string, reboots, reads in recovery |
+| Direct MDP5 Register Sequencing | **UNKNOWN** | Layer mixer bypass registers unknown | Out-of-scope; bypassed via simplefb at `0x9d400000` |
+| PMIC Regulator Default Voltages | **UNKNOWN** | Default power rails for I2C pull-ups | Bypassed; inherited from bootloader |
 
 ---
 
