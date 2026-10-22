@@ -34,4 +34,6 @@ xnu/out-*/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Backup script
 docs/lavender/backup.ps1
