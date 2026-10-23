@@ -1,5 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-/* Read a u32/u64 (cell-size agnostic) property of /chosen. Returns 0 if absent. */
-int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out);
+int fdt_is_valid(uintptr_t fdt);
+int fdt_chosen_initrd(uintptr_t fdt, uint64_t *start, uint64_t *end);
+void fdt_dump_memory(uintptr_t fdt);
+void fdt_dump_reserved_mem(uintptr_t fdt);

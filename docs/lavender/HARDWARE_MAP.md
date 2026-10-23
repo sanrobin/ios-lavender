@@ -1,6 +1,6 @@
 # Xiaomi Redmi Note 7 (`lavender`, SDM660) Hardware Map
 
-> **Phase 1 Deliverable**: Definitive hardware mapping derived **strictly and exclusively** from the live device dumps (`live.dts`, `iomem.txt`, `bootdevice.txt`, `meminfo.txt`, `partitions.txt`, `partitions_by_name.txt`, `ext_csd.txt`, and boot image headers).
+> **Phase 1 Deliverable**: Definitive hardware mapping derived **strictly and exclusively** from the live device dumps (`live.dts`, `iomem.txt`, `bootdevice.txt`, `meminfo.txt`, `partitions.txt`, `partitions_by_name.txt`, `ext_csd.txt`, `backup/boot.img`, and `inputs/recovery_test.img`).
 > **Rule of Truth**: Every value originates from the provided files. Anything absent or unverified is explicitly marked **`UNKNOWN`** or **`UNVERIFIED`**. No memory values from other Qualcomm SoCs or earlier draft tables are used.
 
 ---
@@ -27,9 +27,9 @@
 | `meminfo.txt` | `MemTotal: 3824080 kB` (~3.65 GB OS-visible RAM out of 4 GB physical). | CONFIRMS 4 GB RAM model |
 | `partitions.txt` | `mmcblk0` size: 122,142,720 blocks. `mmcblk0p66` userdata: 114,409,455 blocks (~58.57 GB). | Sizing & partition bounds |
 | `partitions_by_name.txt` | 66 partition symlinks (`boot -> p60`, `recovery -> p61`, `splash -> p54`, `dtbo -> p52`, `userdata -> p66`). | Partition layout (A-only) |
-| `ext_csd.txt` | 0 bytes (empty). | **UNKNOWN** (EXT_CSD registers to be probed in Stage 0) |
-| `backup/boot.img` | Stock Android boot image (header version 1, page size 4096, `Image.gz-dtb` format). | Analyzed below |
-| `inputs/recovery_test.img` | Recovery image booted from RAM during Phase 0 test. | **MISSING IN WORKSPACE** (flagged, awaiting user copy) |
+| `ext_csd.txt` | 0 bytes (empty). | **UNKNOWN** (EXT_CSD registers to be probed in Phase 3 behind write-fence) |
+| `backup/boot.img` | Stock Android boot image (header version 1, page size 4096, `Image.gz-dtb` format, 35 appended DTBs). | Analyzed below |
+| `inputs/recovery_test.img` | Recovery image booted from RAM during Phase 0 test (header version 0, page size 4096, 1 appended DTB). | Analyzed below |
 
 ---
 
@@ -59,72 +59,89 @@ Cmdline:               console=ttyMSM0,115200,n8 androidboot.console=ttyMSM0 ear
                        firmware_class.path=/vendor/firmware_mnt/image buildvariant=user
 ```
 
-### 2.2 Kernel Payload Format: `Image.gz-dtb`
-The kernel payload in `backup/boot.img` is **NOT** a raw ARM64 Image; it is a concatenated **`Image.gz-dtb`**:
-1. **GZIP Kernel Compressed Stream**:
-   - Begins at payload byte 0 with GZIP magic `1f 8b 08 00`.
-   - Compressed size: `13,076,363` bytes (`0xc7878b`, ~12.47 MB).
-   - Decompresses to a raw 64-bit Linux kernel Image of `40,601,608` bytes (`0x026b8808`, ~38.72 MB).
-   - **ARM64 Image Header (decompressed)**:
-     - Magic at byte offset `0x38`: `"ARM\x64"` (`0x644d5241`)
-     - `text_offset`: `0x80000` (512 KB)
-     - `image_size`: `0x2a38000` (44,269,568 bytes = 42.22 MB)
-     - `flags`: `0xa` (Little Endian, 4KB translation granule, 2MB-aligned anywhere placement)
-2. **Appended Device Tree Table**:
-   - Immediately follows the GZIP stream at offset `0xc7878b` (`13,076,363`).
-   - Contains **35 appended DTBs** concatenated consecutively.
-   - **DTB #18 (Offset `0x127b077`, Size 614,667 bytes = `0x9610b`)** is the exact match for lavender:
-     - `model = "Qualcomm Technologies, Inc. SDM 660 PM660 + PM660L MTP F7A"`
-     - `qcom,msm-id = <0x13d 0x00>` (SDM660)
-     - `qcom,board-id = <0x20008 0x00>` (F7A lavender)
-     - `qcom,pmic-id = <0x1001b 0x101011a 0x0 0x0 0x1001b 0x201011a 0x0 0x0 0x1001b 0x102001a 0x0 0x0>` (PM660 + PM660L)
-     - Matches `live.dts` board identification lines 8–11 exactly!
+### 2.2 Working Recovery Boot Image Analysis (`inputs/recovery_test.img`)
+Direct binary parsing of `inputs/recovery_test.img` (the known-working image booted via RAM boot) yields:
 
-### 2.3 Bootloader Type: Early UEFI ABL with LK Legacy Parsing
-- **Partition Evidence**: `partitions_by_name.txt` contains `abl` (`mmcblk0p25`) and `xbl` (`mmcblk0p40`). There is no legacy `aboot` partition.
-- **Architectural Behavior**: Lavender uses Qualcomm's transitional ABL (Android Boot Loader) running in an AArch64 UEFI environment. However, this generation of ABL retains legacy Little Kernel (LK) image-parsing logic:
-  - It parses Android Boot Image **Header Version 1** (rejects Topaz's Version 4).
-  - It searches the kernel payload for appended DTBs matching `qcom,msm-id` and `qcom,board-id`.
-  - It inspects the ARM64 Image header at `0x38` for magic `"ARM\x64"` and jumps to `kernel_addr + text_offset` (`0x80008000 + 0x80000 = 0x80088000`, or `0x80008000` if `text_offset == 0`).
-- **`inputs/recovery_test.img` Status**: Currently missing from workspace; comparison between `recovery_test.img` and `backup/boot.img` is pending user copy.
+```text
+Header Magic:          ANDROID!
+Header Version:        0 (Standard v0)
+Page Size:             4096 bytes (0x1000)
+Kernel Load Size:      10,664,838 bytes (0x00a2bb86, ~10.17 MB)
+Kernel Load Address:   0x00008000 (Relative offset 0x8000)
+Ramdisk Size:          23,941,954 bytes (0x016d5342, ~22.83 MB)
+Ramdisk Load Address:  0x01000000 (Relative offset 0x01000000)
+Second Size:           0 bytes
+Second Load Address:   0x00f00000 (Relative offset 0x00f00000)
+Tags Load Address:     0x00000100 (Relative offset 0x00000100)
+OS Version:            0x2004063c
+Cmdline:               console=ttyMSM0,115200,n8 androidboot.console=ttyMSM0 earlycon=msm_serial_dm,0xc170000
+                       androidboot.hardware=qcom user_debug=31 msm_rtb.filter=0x37 ehci-hcd.park=3
+                       lpm_levels.sleep_disabled=1 sched_enable_hmp=1 sched_enable_power_aware=1
+                       service_locator.enable=1 swiotlb=2048 androidboot.configfs=true
+                       androidboot.usbcontroller=a800000.dwc3 firmware_class.path=/vendor/firmware_mnt/image
+                       loop.max_part=7 androidboot.selinux=permissive buildvariant=eng
+```
+
+### 2.3 Kernel Payload & Appended DTB Comparison
+Both boot images package an `Image.gz-dtb` payload (GZIP kernel followed immediately by appended DTBs):
+1. **Stock `backup/boot.img`**:
+   - GZIP stream: `13,076,363` bytes (`0xc7878b`). Decompresses to raw ARM64 Image of `40,601,608` bytes with `"ARM\x64"` magic at `0x38`, `text_offset = 0x80000`, `image_size = 0x2a38000` (42.22 MB), flags `0xa`.
+   - Appended DTBs: **35 concatenated DTBs**. DTB #18 (offset `0x127b077`, size 614,667 bytes) matches lavender (`qcom,msm-id = <0x13d 0x0>`, `qcom,board-id = <0x20008 0x0>`, PM660+PM660L).
+2. **Working Recovery `inputs/recovery_test.img`**:
+   - GZIP stream: `10,150,080` bytes (`0x9ae0c0`). Decompresses to raw ARM64 Image of `29,483,028` bytes with `"ARM\x64"` magic at `0x38`, `text_offset = 0x80000`, `image_size = 0x20d8000`, flags `0xa`.
+   - Appended DTBs: **Exactly 1 single DTB** (offset `0x9ae0c0`, size 514,758 bytes), matching lavender (`qcom,msm-id = <0x13d 0x0>`, `qcom,board-id = <0x20008 0x0>`, PM660+PM660L).
+
+**Key Takeaways**:
+- The bootloader accepts **both Header Version 0 and Header Version 1**.
+- The bootloader does **not** require a table of 35 DTBs; an image with a single appended DTB matching lavender's `qcom,msm-id` and `qcom,board-id` boots reliably.
+- `inputs/recovery_test.img` serves as the known-good template for packaging our bare-metal Stage 0 shim image.
+
+### 2.4 Bootloader Architecture & Verification Status
+- **Bootloader Type**: `partitions_by_name.txt` shows `abl` (`mmcblk0p25`) and `xbl` (`mmcblk0p40`). The bootloader is Qualcomm's transitional UEFI ABL running in AArch64.
+- **Verification Status of Hypotheses**:
+  - `Topaz v4 header is rejected`: **`UNVERIFIED`** (Topaz uses header v4; lavender boots v0 and v1; v4 behavior on lavender is untested).
+  - `ABL matches DTBs against fuses`: **`UNVERIFIED`** (ABL matches `msm-id` and `board-id` from DTB properties against device board/PMIC IDs; whether it strictly validates against efuses is unverified).
+  - `Anti-Rollback (ARB) 4`: **`UNVERIFIED`** (Standard for MIUI 12.5.3 on SDM660, but exact qfprom ARB fuse values have not been read).
 
 ---
 
-## 3. Memory Layout & Payload Placement Table
+## 3. Low-RAM Layout & Header Arithmetic Analysis
 
-### 3.1 The Low-RAM Gap & Kernel/Ramdisk Collision Problem
-In `backup/boot.img`:
+### 3.1 Header Arithmetic vs Real Bootloader Behavior
+In the stock Android boot header:
 - `kernel_addr`: `0x80008000`
 - `ramdisk_addr`: `0x81000000`
-- Difference: `0x81000000 - 0x80008000 = 0x00ff8000` = **16,744,448 bytes (~15.968 MB)**
+- Distance between kernel and ramdisk addresses: `0x81000000 - 0x80008000 = 0x00ff8000` = **15.968 MB**.
 
-*Collision Risk:*
-The compiled XNU payload (`SWEETXNU` = kernel Mach-O + ADT + chained fixups) measures **~16.4 MB** (`16,457,728` bytes in `payload-0019.bin`). If the XNU payload were packaged in the **kernel slot**, it would span from `0x80008000` to `0x81068000`, overflowing the `0x81000000` boundary by ~400 KB and corrupting the ramdisk.
+**Critical Observation (Header Arithmetic is Unreliable)**:
+- The stock kernel compressed blob is **24.84 MB** (and decompresses to a **40.6 MB** raw Image).
+- If the bootloader copied the kernel blob into RAM contiguously starting at `kernel_addr` (`0x80008000`), a 24.84 MB blob would extend to `0x818e0000`, completely obliterating anything placed at `0x81000000`. Yet stock MIUI boots successfully.
+- This proves that Qualcomm's ABL does **NOT** copy or unpack the kernel contiguously in a way that collides with the ramdisk slot, OR it repositions the ramdisk based on the actual decompressed kernel size.
+- **What is KNOWN**:
+  - `kernel_addr = 0x80008000`, `ramdisk_addr = 0x81000000`, and `tags_addr = 0x80000100` are the standard header values accepted by ABL.
+  - The low-RAM region from `0x80000000` to `0x855fffff` is only **86.0 MB**, bounded at `0x85600000` by `wlan_msa_guard` (`no-map` secure firmware region).
+- **What is UNKNOWN**:
+  - The internal relocation and decompression algorithm used by ABL when loading an arm64 `Image.gz` vs a raw uncompressed `Image`.
+  - Therefore, we do **not** rely on header arithmetic alone to determine payload placement.
 
-Furthermore, the low-RAM gap is bounded at the top by `0x85600000` (`wlan_msa_guard`, a hard `no-map` secure firmware region). The total window from `0x80000000` to `0x855fffff` is only **86.0 MB**.
+### 3.2 Stage 0 and Future Payload Architecture
+1. **Stage 0 Bare-Metal Shim**:
+   - Packaged in the **kernel slot** (`0x80008000`).
+   - Contains only the bare-metal diagnostic shim (~64 KB) plus the extracted lavender DTB (~515 KB), totaling ~580 KB.
+   - Fits comfortably within the smallest possible gap without any risk of overflow.
+2. **Future XNU Payload Placement (Plan Only)**:
+   - When the XNU payload (~16.5 MB) is deployed in future stages, it can ship in the **ramdisk slot** (`0x81000000`).
+   - The shim will dynamically locate the payload using the `/chosen` DTB properties (`linux,initrd-start` and `linux,initrd-end`) passed by ABL, rather than relying on a hard-coded `0x81000000` pointer.
 
-### 3.2 Solution: Shim in Kernel Slot, XNU Payload in Ramdisk Slot
-Following the proven architecture of `sweet` and `topaz`:
-1. **Kernel Slot (`0x80008000`)**:
-   - Contains ONLY the bare-metal boot shim (`shim/out/Image`, size ~64 KB - 128 KB, or ~679 KB if DTB is appended).
-   - Span: `0x80008000 - 0x800b0000`.
-   - Leaves **~15.3 MB of free margin** before `0x81000000`.
-2. **Ramdisk Slot (`0x81000000`)**:
-   - Contains the XNU payload (`SWEETXNU` payload, ~16.5 MB).
-   - Span: `0x81000000 - 0x82080000`.
-   - **Headroom before `0x85600000` carve-out: 53.5 MB!**
-3. **DTB Delivery**:
-   - Appended to the shim image (`cat out/Image dtb_f7a.dtb > out/Image-dtb`), matching `msm-id <0x13d 0x0>` and `board-id <0x20008 0x0>`, or passed via `x0` at entry `0x80000100`.
-
-### 3.3 Complete Low-RAM Placement Map (`0x80000000 - 0x85600000`)
-| Address Range | Size | Component / Purpose | Notes / Headroom |
+### 3.3 Low-RAM Map (`0x80000000 - 0x85600000`)
+| Address Range | Size | Component / Purpose | Notes |
 |---|---|---|---|
-| `0x80000000 - 0x800000ff` | 256 B | Bootloader scratch / tags base | Free |
-| `0x80000100 - 0x80007fff` | 31.75 KB | Boot tags (`tags_addr = 0x80000100`) | ABL tag parameters |
-| `0x80008000 - 0x800a7fff` | ~640 KB | **Kernel Slot: Bare-metal Shim + Appended DTB** | Shim entry point. 15.3 MB margin to ramdisk! |
-| `0x800a8000 - 0x80ffffff` | ~15.3 MB | Free unallocated RAM | Safety barrier |
-| `0x81000000 - 0x8207ffff` | ~16.5 MB | **Ramdisk Slot: XNU Payload (`SWEETXNU`)** | Mach-O + ADT. Found by `shim/loader.c`. |
-| `0x82080000 - 0x855fffff` | **53.5 MB** | **Free Headroom in Low-RAM Gap** | Completely clear of collisions. |
+| `0x80000000 - 0x800000ff` | 256 B | Bootloader scratch / base | Reserved |
+| `0x80000100 - 0x80007fff` | 31.75 KB | Boot tags (`tags_addr = 0x80000100`) | ABL FDT pointer passed in `x0` |
+| `0x80008000 - 0x800a7fff` | ~640 KB | **Kernel Slot: Bare-metal Shim + Appended DTB** | Stage 0 entry point |
+| `0x800a8000 - 0x80ffffff` | ~15.3 MB | Low-RAM safety gap | Unallocated |
+| `0x81000000 - 0x8207ffff` | ~16.5 MB | **Ramdisk Slot: XNU Payload (`SWEETXNU`)** | For future stages; located via `linux,initrd-start` |
+| `0x82080000 - 0x855fffff` | **53.5 MB** | Free Headroom in Low-RAM Gap | Margin before firmware boundary |
 | `0x85600000 - 0x856fffff` | 1.0 MB | Carveout: `wlan_msa_guard` (`no-map`) | Firmware protected boundary |
 
 ---
@@ -144,51 +161,61 @@ Following the proven architecture of `sweet` and `topaz`:
 
 ## 5. Framebuffer Format & Physical Display Analysis
 
-### 5.1 Resolution of Stride (4320) vs `bpp` (24)
-- **In `live.dts`**:
+### 5.1 Physical Resolution vs Framebuffer Pixel Packing (`UNVERIFIED`)
+- **Facts in `live.dts`**:
   - `qcom,mdss-dsi-panel-width = <0x438>` (1080)
   - `qcom,mdss-dsi-panel-height = <0x924>` (2340)
   - `qcom,mdss-dsi-bpp = <0x18>` (24)
-- **Source of Truth**:
-  - The `bpp = 24` property in Qualcomm DSI DTS nodes defines the **MIPI-DSI physical bus encoding** (24-bit RGB888 transmitted over the physical DSI data lanes).
-  - The **framebuffer memory representation in DRAM** has `stride = 4320`. Because `4320 / 1080 = 4 bytes per pixel`, pixels are packed in **32-bit containers (`XRGB8888` / `ARGB8888`)**.
-  - If the scanout buffer were packed 24-bit (`RGB888`), the stride would be `1080 * 3 = 3240 bytes`.
-- **Configurable Bytes-Per-Pixel in Shim**:
-  - `shim/console.h` must declare configurable pixel strides (`con_bpp = 4` default, switchable to 3 or 2).
-  - In Stage 0, the shim will paint an initial visual calibration pattern:
-    - 4 distinct color bars (Red `0xffff0000`, Green `0xff00ff00`, Blue `0xff0000ff`, White `0xffffffff`).
-    - A 1-pixel vertical grid.
-    - *Detection Logic*: If the bootloader configured packed 24-bit RGB888, the 32-bit test pattern will display with severe diagonal tearing/shearing and swapped color components.
+- **Clarification on DTS Stride**:
+  - The lavender DTS contains **NO framebuffer node** with a memory stride.
+  - The stride `4320` (`1080 * 4`) was an assumption inherited from `sweet` (SM7150), so it cannot be taken as proof of a 32-bit framebuffer format on lavender.
+  - The `bpp = 24` in `live.dts` describes the **MIPI-DSI physical link color depth** (24 bits per pixel over serial lanes) and says nothing about how pixels are packed in DRAM.
+- **Current Status**: Pixel format in DRAM is **`UNVERIFIED`** (could be 32-bit `XRGB8888` with stride 4320, or 24-bit packed `RGB888` with stride 3240).
+- **Stage 0 Test Pattern Decision**:
+  - The Stage 0 shim console implements configurable bytes-per-pixel (`con_bpp = 4` default, toggleable to 3).
+  - Stage 0 paints an RGBW calibration pattern:
+    - 4 primary color bars (Red, Green, Blue, White).
+    - A 1-pixel vertical grid pattern.
+  - Visual photo verification will immediately settle the format:
+    - If 4 bpp is real: bars are pure solid colors, grid lines are perfectly vertical.
+    - If 3 bpp is real: 4 bpp bars show severe diagonal color banding and 25% horizontal shearing.
 
 ### 5.2 The 35 MB Splash Region (`0x9d400000`)
 - `splash_region@9d400000`: `reg = <0x00 0x9d400000 0x00 0x2300000>` (35 MB = 36,700,160 bytes).
 - Single frame calculation: `1080 * 2340 * 4 bytes = 10,108,800 bytes (~9.64 MB)`.
-- The 35 MB region is the **Qualcomm memory carveout** allocated to the display subsystem to allow triple buffering (`3 * 9.64 MB = 28.92 MB`) plus alignment overhead and DFPS buffers.
-- The active scanout buffer begins at physical address **`0x9d400000`**.
+- The assumption that "the splash region exists for triple buffering" is **`UNVERIFIED`**. 35 MB is the firmware carveout; active scanout begins at physical address **`0x9d400000`**.
 
 ---
 
 ## 6. Memory Window Selection (`PHYS_BASE` and `MEM_SIZE`)
 
-### 6.1 Selected Configuration
+### 6.1 Comparison with `sweet` and `topaz`
+- **`topaz` (SM6225)**:
+  - `PHYS_BASE = 0xb0000000`, `MEM_SIZE = 0x4d000000` (1,232 MB).
+  - `--highmem` option: Points to the upper DDR bank at `0x140000000` (4 GB, 64-bit physical address space > 4 GB).
+  - Topaz required `--highmem` because fixed carveouts were below `0x63900000` and dynamic pools were below 4 GB, leaving the upper bank completely free.
+- **`sweet` (SM7150)**:
+  - `PHYS_BASE = 0xa4000000` (or `0xb0000000`), sitting above the modem, ADSP, and CDSP carveouts.
+- **`lavender` (SDM660)**:
+  - Lavender has 4 GB RAM spanning a single physical range: `0x80000000` to `0x17e4bffff`.
+  - There is **NO separate 64-bit high memory bank** at `0x140000000`. The entire physical DDR space is in a single contiguous range up to ~`0x17e500000`. Therefore, `--highmem` has no meaning on lavender.
+
+### 6.2 Selected Configuration: `PHYS_BASE = 0xa4000000`, `MEM_SIZE = 0xd8000000`
 - **`PHYS_BASE`**: **`0xa4000000`**
 - **`MEM_SIZE`**: **`0xd8000000` (3,456 MB = 3.375 GB)**
 
-### 6.2 Technical Justification
+**Technical Justification**:
 1. **L2 Translation Granule Alignment (32 MB / 64 MB)**:
    - In Apple XNU with 16KB pages (`TGran16`), Level 2 page table blocks span `16KB * 2048 = 32 MB` (`0x02000000`).
-   - `tools/mkpayload.py` computes `virt_base` aligned to 32 MB:
-     ```python
-     virt_base = text['vmaddr'] & ~(0x2000000 - 1)
-     ```
-   - In `shim/loader.c`, `pa_of_va_base = p->phys_base - p->virt_base`. If `PHYS_BASE` is not aligned to the same 32 MB boundary as `virt_base`, the early identity/linear page tables fail.
-   - The highest fixed carveout (`pstore`) ends at `0xa03fffff`. The next 32 MB boundary is `0xa2000000`, and the next 64 MB boundary is **`0xa4000000`**. Choosing `0xa4000000` ensures strict 64 MB and 32 MB alignment.
+   - `tools/mkpayload.py` computes `virt_base` aligned to 32 MB (`text['vmaddr'] & ~(0x2000000 - 1)`).
+   - In `shim/loader.c`, `pa_of_va_base = p->phys_base - p->virt_base`. If `PHYS_BASE` is not aligned to the same 32 MB boundary as `virt_base`, early identity/linear page tables fail.
+   - The highest fixed firmware carveout (`pstore`) ends at `0xa03fffff`. The next 32 MB boundary is `0xa2000000`, and the next 64 MB boundary is **`0xa4000000`**. Choosing `0xa4000000` guarantees strict 64 MB and 32 MB alignment with a 60 MB safety margin above `pstore`.
 2. **Why 3,456 MB (`0xd8000000`)**:
    - `0xd8000000` is an exact multiple of 32 MB (`108 * 32 MB`).
    - Upper boundary: `0xa4000000 + 0xd8000000 = 0x17c000000`.
    - Physical RAM ceiling from `/memory` and `iomem.txt` is `0x17e4bffff`.
    - The window `0xa4000000 - 0x17bffffff` provides a safe 36.75 MB guard margin before the physical DDR ceiling while delivering a full 3.375 GB contiguous pool to XNU.
-   - This satisfies the 3 GB RAM requirement of the iPhone X (D22AP) userspace profile.
+   - This comfortably satisfies the 3 GB RAM requirement of the iPhone X (D22AP) userspace profile.
 
 ---
 
@@ -243,50 +270,76 @@ Every node declared under `/reserved-memory` in `live.dts` is listed below with 
 - Therefore, lavender is expected to run XNU **exclusively on the 4 Gold cores (`0x100..0x103`, `cpus=4`)**.
 
 ### 8.3 Stage 0 & Stage 0b Hardware Test Protocol
-1. **Stage 0 (Boot Core Register Printout)**:
+1. **Stage 0 (Boot Core Register Printout & Framebuffer Diagnostic)**:
    - Minimal diagnostic image loaded via `fastboot boot`.
+   - Does **NOT** touch storage controllers (eMMC/SDHCI/UFS).
    - Boot core immediately reads and prints:
+     - `entry_pc`: Actual PC where ABL jumped.
+     - Handoff registers (`x0` DTB pointer, `x1`-`x3`, `CurrentEL`, `DAIF`, `SCTLR_EL1`).
      - **`MPIDR_EL1`**: Determines whether ABL booted onto Silver Core 0 (`0x000`) or Gold Core 4 (`0x100`).
      - `MIDR_EL1`: Part number and CPU implementer.
      - `ID_AA64MMFR0_EL1`: Inspects `TGran16` (bits 23:20).
      - `ID_AA64ISAR0_EL1` / `ID_AA64ISAR1_EL1`: Instruction set capabilities.
-     - Handoff registers (`x0` DTB pointer, `x1`-`x3`, `CurrentEL`, `DAIF`, `SCTLR_EL1`).
-2. **Stage 0b (Secondary Gold Core Wakeup via PSCI)**:
-   - If bootloader enters on Silver Core 0:
-     - Primary core invokes `smc(PSCI_CPU_ON, 0x100, secondary_entry, context_id)`.
-     - Gold Core 4 (`0x100`) boots into `secondary_entry`, sets up stack, and prints its own register set (`MIDR_EL1`, `MPIDR_EL1`, `ID_AA64MMFR0_EL1`).
-     - Confirms PSCI functionality and inter-cluster handoff before kernel boot.
-     - Silver Core 0 then parks in `wfi`.
+     - FDT inspection (if `x0` magic is `0xd00dfeed`): walks `/chosen` (`linux,initrd-start/end`), `/memory`, and `/reserved-memory`. (Does not print `bootargs` or serials).
+     - 64-byte hex dumps at `0x80000100`, `0x80008000`, `0x80080000`, and `0x81000000`.
+2. **Stage 0b (Secondary Gold Core Wakeup via PSCI - Separate Image)**:
+   - Built and tested **only after Stage 0 results are reported back**.
+   - If ABL enters on Silver Core 0:
+     - Invokes `smc(PSCI_CPU_ON, 0x100, secondary_entry, context_id)`.
+     - Gold Core 4 (`0x100`) boots, sets up stack, and prints its own register set.
+     - Silver Core 0 parks in `wfi`.
 
 ---
 
-## 9. Persistent Debug Channel: `pstore` at `0xa0000000`
+## 9. Persistent Debug Channel: Ramoops at `0xa0000000`
 
-### 9.1 Hardware Configuration
-- Physical Address: **`0xa0000000`**
-- Length: **4 MB (`0x400000`)**
-- Node in `live.dts`: `pstore_reserve_mem_region@0` (`linux,remove-completely`)
-- Stock Kernel Ramoops Parameters: Downstream Android 9/10 kernels allocate:
-  - `record_size = 0x40000` (256 KB)
-  - `console_size = 0x40000` (256 KB)
-  - `pmsg_size = 0x40000` (256 KB)
-  - `ecc = 0`
+### 9.1 Hardware Configuration & Verified Findings
+- **Physical Region**: **`0xa0000000`** (Length: **4 MB = `0x400000`**)
+- **Node in `live.dts`**: `pstore_reserve_mem_region@0` (`linux,remove-completely`)
+- **Verified Hardware Observation**:
+  - In recovery after a warm reboot, `/sys/fs/pstore/console-ramoops-0` **exists**!
+  - This **confirms** the region at `0xa0000000` survives warm reset without DRAM zeroing.
+  - `/dev/mem` does **NOT** exist in the recovery kernel. Reading physical RAM directly via `/dev/mem` is impossible; all reading must go through `/sys/fs/pstore/`.
 
-### 9.2 Proposed Boot-Progress Log Protocol (`UNVERIFIED`)
-- **Mechanism**:
-  - The boot shim and early XNU console write a circular in-memory log buffer starting at physical address `0xa0000000`.
-  - Format: Standard `SWEETLOG` header (`SWEETLOG`, u32 version, u32 size, u64 total_bytes, u64 flush_seq) or standard Linux ramoops console header.
-  - Because warm reset does not zero DRAM on Qualcomm platforms, this log survives an early panic or reboot.
-- **Log Extraction via Recovery**:
-  - User boots TWRP/OrangeFox recovery (`fastboot boot recovery.img`).
-  - Readout options:
-    1. If recovery exposes `/sys/fs/pstore`: read `/sys/fs/pstore/console-ramoops-0`.
-    2. If recovery exposes `/dev/mem`: read physical block directly:
-       ```bash
-       adb shell "dd if=/dev/mem bs=4096 skip=$((0xa0000000/4096)) count=1024 2>/dev/null" > pstore.bin
-       python3 tools/sweet-log.py pstore.bin log.txt
-       ```
-- **Status**: Flagged as **`UNVERIFIED`** until verified on hardware that `0xa0000000` preserves data across a warm reboot on lavender.
+### 9.2 Exact Kernel Ramoops Parameters (Extracted from Binary)
+Reverse engineering of the stock/recovery kernel binary (`inputs/recovery_test.img`) reveals the exact platform configuration initialized by `msm_register_ramoops_device`:
+
+| Parameter | Binary Default | DTS Property Name | Description |
+|---|---|---|---|
+| `mem_address` | `0xa0000000` | `reg` base | Base physical address of ramoops |
+| `mem_size` | `0x00400000` (4 MB) | `reg` length | Total size of ramoops carveout |
+| `record_size` | `0x00001000` (4 KB) | `record-size` | Size of each oops dump record |
+| `console_size` | `0x00001000` (4 KB) | `console-size` | Size of kernel console log buffer |
+| `ftrace_size` | `0x00001000` (4 KB) | `ftrace-size` | Size of ftrace buffer |
+| `pmsg_size` | `0x00001000` (4 KB) | `pmsg-size` | Size of user space pmsg buffer |
+| `ecc` | **`0` (DISABLED)** | `ecc-size` | ECC is completely off (no Reed-Solomon codewords needed) |
+| `dump_oops` | `1` | `dump-oops` | Enables oops logging |
+
+### 9.3 Zone Memory Layout & Header Format
+In the Linux `ramoops` driver (`fs/pstore/ram.c`):
+- `dump_mem_sz = mem_size - console_size - ftrace_size - pmsg_size = 0x400000 - 0x3000 = 0x3fd000` (4,182,016 bytes).
+- **Physical Zone Offsets**:
+  1. **DUMP zones (`dprzs`)**: `0xa0000000` to `0xa03fcfff` (1021 records of 4 KB each, exported as `dmesg-ramoops-*`).
+  2. **CONSOLE zone (`cprz`)**: `0xa03fd000` to `0xa03fdfff` (4 KB, exported as **`console-ramoops-0`**).
+  3. **FTRACE zone (`fprzs`)**: `0xa03fe000` to `0xa03fefff` (4 KB, exported as `ftrace-ramoops-0`).
+  4. **PMSG zone (`mprz`)**: `0xa03ff000` to `0xa03fffff` (4 KB, exported as `pmsg-ramoops-0`).
+
+- **Zone Buffer Structure (`struct persistent_ram_buffer`)**:
+  ```c
+  struct persistent_ram_buffer {
+      uint32_t sig;   /* 0x43474244 ("DBGC" in ASCII) */
+      uint32_t start; /* Current write offset in data[] */
+      uint32_t size;  /* Valid data byte count */
+      uint8_t  data[];/* Log text bytes */
+  };
+  ```
+
+### 9.4 Shim Implementation Protocol (`UNVERIFIED`)
+- To ensure logs appear in `/sys/fs/pstore/console-ramoops-0`, the shim writes formatted `persistent_ram_buffer` structures to:
+  - Primary target: `0xa03fd000` (the CONSOLE zone).
+  - Fallback/Mirror target: `0xa0000000` (the first DUMP zone, which appears as `dmesg-ramoops-0`).
+- Because ECC is disabled (`ecc = 0`), raw ASCII bytes can be written directly to `data[]` without computing ECC codewords.
+- **Status**: The channel mechanism is **`UNVERIFIED`** until tested on hardware to confirm the recovery kernel successfully parses what the shim writes.
 
 ---
 
@@ -294,14 +347,16 @@ Every node declared under `/reserved-memory` in `live.dts` is listed below with 
 
 | Item | Status | Impact | Verification Action |
 |---|---|---|---|
-| `inputs/recovery_test.img` | **UNKNOWN / MISSING** | Needed as known-good template to compare header fields against `backup/boot.img` | Request user provide file or path |
-| `EXT_CSD` Register State | **UNKNOWN** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths unknown | Probe via CMD8 in Stage 0 / eMMC driver |
-| Bootloader eMMC Clock/Power State | **UNKNOWN** (Risk R7) | Bootloader may leave controller unclocked | Probe controller register access in Stage 0 |
-| ABL Starting Core | **UNKNOWN** | Unknown whether bootloader enters on Silver 0 or Gold 4 | Stage 0 prints `MPIDR_EL1` |
-| `pstore` DRAM Preservation | **UNVERIFIED** | Unknown if `0xa0000000` survives reboot without zeroing | Stage 0 writes canary string, reboots, reads in recovery |
-| Direct MDP5 Register Sequencing | **UNKNOWN** | Layer mixer bypass registers unknown | Out-of-scope; bypassed via simplefb at `0x9d400000` |
-| PMIC Regulator Default Voltages | **UNKNOWN** | Default power rails for I2C pull-ups | Bypassed; inherited from bootloader |
+| Framebuffer Pixel Format (3 bpp vs 4 bpp) | **`UNVERIFIED`** | Color rendering & stride | Stage 0 RGBW test pattern photo decides |
+| Splash Region Triple Buffering Purpose | **`UNVERIFIED`** | Buffer allocation semantics | Low impact; simplefb at `0x9d400000` is active |
+| Topaz v4 Boot Header Rejection | **`UNVERIFIED`** | Boot image packaging | Stage 0 uses proven v0 format |
+| ABL efuse Matching Strictness | **`UNVERIFIED`** | DTB matching mechanism | Single appended DTB matching lavender tested |
+| Anti-Rollback (ARB) Fuse Index | **`UNVERIFIED`** | Downgrade protection | Never flash MIUI older than 12.5.3 |
+| Pstore Recovery Log Parser Compatibility | **`UNVERIFIED`** | Post-reboot crash diagnostics | Stage 0 writes persistent-ram header; user reads `/sys/fs/pstore/console-ramoops-0` |
+| `EXT_CSD` Register State | **`UNKNOWN`** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths | Phase 3 read-only probe behind write-fence |
+| Bootloader eMMC Clock/Power State | **`UNKNOWN`** (Risk R7) | eMMC register accessibility | Phase 3 read-only probe |
+| ABL Starting Core | **`UNKNOWN`** | Entry on Silver 0 or Gold 4 | Stage 0 prints `MPIDR_EL1` |
 
 ---
 
-*End of Hardware Map. Phase 2 (Code & Shim Updates) will not commence until user review and approval.*
+*End of Hardware Map. Phase 2 execution is strictly approved for Stage 0 only.*

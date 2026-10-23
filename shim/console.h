@@ -1,22 +1,35 @@
 #pragma once
 #include <stdint.h>
 
-#define FB_BASE		0x5c000000UL	/* reserved-memory cont_splash_region */
+#define FB_BASE		0x9d400000UL	/* cont_splash_mem reserved-memory carveout */
 #define FB_W		1080
-#define FB_H		2400
-#define FB_STRIDE	(FB_W * 4)	/* a8r8g8b8, matches mainline simplefb */
+#define FB_H		2340
+#define FB_STRIDE_4BPP	(FB_W * 4)	/* 4320 bytes */
+#define FB_STRIDE_3BPP	(FB_W * 3)	/* 3240 bytes */
 
-#define RED	0xffff0000U
-#define BLUE	0xff0000a0U
-#define WHITE	0xffffffffU
-#define YELLOW	0xffffff00U
-#define GREEN	0xff00ff00U
+#define RED		0x00ff0000U
+#define GREEN		0x0000ff00U
+#define BLUE		0x000000ffU
+#define WHITE		0x00ffffffU
+#define YELLOW		0x00ffff00U
+#define CYAN		0x0000ffffU
+#define MAGENTA		0x00ff00ffU
+#define BLACK		0x00000000U
+#define DARK_BG		0x000d1117U
+#define GRAY		0x00888888U
 
-extern volatile uint32_t *con_fb;
+extern int con_bpp;
+extern volatile uint8_t *con_fb_base;
 
+void con_init(int bpp);
 void con_clear(uint32_t bg);
 void con_skip(void);
 void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);
-/* label, then "a=xxxxxxxx b=xxxxxxxx" style pairs of 32-bit values */
 void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb);
+void con_draw_test_pattern(void);
+void con_hexdump_64(const char *label, uintptr_t addr);
+
+/* Ramoops / pstore mirroring functions */
+void pstore_init(void);
+void pstore_write(const char *s);

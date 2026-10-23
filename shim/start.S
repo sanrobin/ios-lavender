@@ -1,65 +1,77 @@
 /*
- * sweet boot shim entry: arm64 Linux Image header so Qualcomm ABL treats
- * us like a kernel. ABL enters at EL1, MMU/D-cache off, x0 = DTB pointer.
+ * Stage 0 Bare-Metal Boot Shim Entry for Xiaomi Redmi Note 7 (lavender)
+ * Conforms to arm64 Linux Image specification:
+ *   - Magic "ARM\x64" at offset 0x38
+ *   - text_offset 0x80000 (512 KB)
+ *   - flags 0xa (LE, 4K page, place anywhere)
+ *   - Link-agnostic / PC-relative entry
+ * Stashes initial CPU registers (x0-x3, entry PC) before zeroing BSS.
  */
 	.section .text.head, "ax"
 	.globl _head
 _head:
 	b	_start			/* code0 */
 	.long	0			/* code1 */
-	.quad	0			/* text_offset */
+	.quad	0x80000			/* text_offset = 0x80000 */
 	.quad	_end			/* image_size (linked at 0) */
 	.quad	0xa			/* flags: LE, 4K pages, place anywhere */
 	.quad	0			/* res2 */
 	.quad	0			/* res3 */
 	.quad	0			/* res4 */
-	.ascii	"ARM\x64"		/* magic */
+	.ascii	"ARM\x64"		/* magic at 0x38 */
 	.long	0			/* res5 (PE offset) */
+
+	.data
+	.balign 16
+	.globl stage0_boot_info
+stage0_boot_info:
+	.quad	0	/* entry_pc */
+	.quad	0	/* x0 */
+	.quad	0	/* x1 */
+	.quad	0	/* x2 */
+	.quad	0	/* x3 */
 
 	.text
 	.globl _start
 _start:
+	/* 1. Calculate actual runtime physical entry address using PC-relative adr */
+	adr	x4, _head
+	adr	x5, stage0_boot_info
+	stp	x4, x0, [x5, #0]	/* entry_pc, x0 */
+	stp	x1, x2, [x5, #16]	/* x1, x2 */
+	str	x3, [x5, #32]		/* x3 */
+
+	/* 2. Mask interrupts */
 	msr	daifset, #0xf
-	mov	x19, x0			/* DTB pointer from ABL */
+
+	/* 3. Set up stack pointer (SP_EL1) */
 	msr	spsel, #1
 	adr	x1, _stack_top
 	mov	sp, x1
+
+	/* 4. Set exception vector table */
 	adr	x1, vectors
 	msr	vbar_el1, x1
 	isb
-	/* zero .bss */
+
+	/* 5. Zero .bss */
 	adr	x1, _bss_start
 	adr	x2, _bss_end
 1:	cmp	x1, x2
 	b.hs	2f
 	str	xzr, [x1], #8
 	b	1b
+
+	/* 6. Enter Stage 0 C diagnostic */
 2:	mov	x0, x19
-	bl	shim_main
+	bl	stage0_main
+
+	/* 7. Park core */
 3:	wfe
 	b	3b
 
-/* PSCI CPU_ON target. x0 = context id = cpu index (1..7). */
-	.globl secondary_entry
-secondary_entry:
-	msr	daifset, #0xf
-	msr	spsel, #1
-	adr	x1, _sec_stacks
-	add	x1, x1, x0, lsl #12
-	add	x1, x1, #0x1000
-	mov	sp, x1
-	adr	x1, vectors
-	msr	vbar_el1, x1
-	isb
-	bl	secondary_main
-4:	wfe
-	b	4b
-
 /*
- * Exception vectors. Each slot stashes x29/x30, loads its slot number
- * and jumps to the common path, which saves x0-x28 and calls
- * exc_handler(slot, regs). IRQs return; everything else ends in the
- * on-screen panic.
+ * Exception vectors for diagnosing early traps.
  */
 .macro vent slot
 	.balign	0x80

@@ -1,6 +1,8 @@
 /*
- * Minimal text console on the ABL splash framebuffer. With the MMU off
- * every access is Device memory, so stay aligned (-mstrict-align).
+ * Stage 0 Bare-Metal Framebuffer Console & Ramoops Logger
+ * Supports configurable 4-bpp (XRGB8888, stride 4320) and 3-bpp (RGB888, stride 3240).
+ * Draws RGBW calibration bars and alignment grid to identify real RAM packing.
+ * Mirrors all diagnostic text output to ramoops persistent-ram buffers.
  */
 #include "console.h"
 #include "font.h"
@@ -8,22 +10,135 @@
 #define SCALE		3
 #define CH_W		(8 * SCALE)
 #define CH_H		(16 * SCALE)
-#define MARGIN		24
-#define LABEL_COLS	8
+#define MARGIN		16
+#define LABEL_COLS	9
+#define TEXT_START_Y	160
 
-volatile uint32_t *con_fb = (volatile uint32_t *)FB_BASE;
-static uint32_t con_bg;
+int con_bpp = 4;
+volatile uint8_t *con_fb_base = (volatile uint8_t *)FB_BASE;
+static uint32_t con_bg = DARK_BG;
 static int row;
+
+/* Ramoops persistent_ram_buffer layout */
+struct persistent_ram_buffer {
+	uint32_t sig;	/* 0x43474244 ("DBGC") */
+	uint32_t start;
+	uint32_t size;
+	uint8_t  data[4084];
+};
+
+#define PSTORE_CONSOLE_BASE	0xa03fd000UL	/* CONSOLE zone: console-ramoops-0 */
+#define PSTORE_DUMP_BASE	0xa0000000UL	/* DUMP zone 0: dmesg-ramoops-0 */
+#define RAM_SIG			0x43474244U	/* "DBGC" */
+
+void pstore_init(void)
+{
+	volatile struct persistent_ram_buffer *c_buf = (volatile struct persistent_ram_buffer *)PSTORE_CONSOLE_BASE;
+	volatile struct persistent_ram_buffer *d_buf = (volatile struct persistent_ram_buffer *)PSTORE_DUMP_BASE;
+
+	c_buf->sig = RAM_SIG;
+	c_buf->start = 0;
+	c_buf->size = 0;
+
+	d_buf->sig = RAM_SIG;
+	d_buf->start = 0;
+	d_buf->size = 0;
+}
+
+void pstore_write(const char *s)
+{
+	volatile struct persistent_ram_buffer *c_buf = (volatile struct persistent_ram_buffer *)PSTORE_CONSOLE_BASE;
+	volatile struct persistent_ram_buffer *d_buf = (volatile struct persistent_ram_buffer *)PSTORE_DUMP_BASE;
+
+	while (*s) {
+		char ch = *s++;
+		if (c_buf->start < sizeof(c_buf->data) - 1) {
+			c_buf->data[c_buf->start] = (uint8_t)ch;
+			c_buf->start++;
+			c_buf->size = c_buf->start;
+			c_buf->data[c_buf->start] = 0;
+		}
+		if (d_buf->start < sizeof(d_buf->data) - 1) {
+			d_buf->data[d_buf->start] = (uint8_t)ch;
+			d_buf->start++;
+			d_buf->size = d_buf->start;
+			d_buf->data[d_buf->start] = 0;
+		}
+	}
+}
+
+static inline void set_pixel(int x, int y, uint32_t color)
+{
+	if (x < 0 || x >= FB_W || y < 0 || y >= FB_H)
+		return;
+
+	if (con_bpp == 4) {
+		volatile uint32_t *p = (volatile uint32_t *)(con_fb_base + (uintptr_t)y * FB_STRIDE_4BPP + (uintptr_t)x * 4);
+		*p = color;
+	} else {
+		volatile uint8_t *p = con_fb_base + (uintptr_t)y * FB_STRIDE_3BPP + (uintptr_t)x * 3;
+		p[0] = (uint8_t)(color & 0xff);         /* Blue */
+		p[1] = (uint8_t)((color >> 8) & 0xff);  /* Green */
+		p[2] = (uint8_t)((color >> 16) & 0xff); /* Red */
+	}
+}
+
+void con_init(int bpp)
+{
+	con_bpp = (bpp == 3) ? 3 : 4;
+}
 
 void con_clear(uint32_t bg)
 {
-	for (int y = 0; y < FB_H; y++) {
-		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
-		for (int x = 0; x < FB_W; x++)
-			line[x] = bg;
-	}
 	con_bg = bg;
+	for (int y = 0; y < FB_H; y++) {
+		for (int x = 0; x < FB_W; x++) {
+			set_pixel(x, y, bg);
+		}
+	}
 	row = 0;
+}
+
+void con_draw_test_pattern(void)
+{
+	/* 1. Top Section (y: 0..59): 4 Solid Primary Color Bars across full width */
+	for (int y = 0; y < 15; y++)
+		for (int x = 0; x < FB_W; x++)
+			set_pixel(x, y, RED);
+	for (int y = 15; y < 30; y++)
+		for (int x = 0; x < FB_W; x++)
+			set_pixel(x, y, GREEN);
+	for (int y = 30; y < 45; y++)
+		for (int x = 0; x < FB_W; x++)
+			set_pixel(x, y, BLUE);
+	for (int y = 45; y < 60; y++)
+		for (int x = 0; x < FB_W; x++)
+			set_pixel(x, y, WHITE);
+
+	/* 2. Middle Section (y: 60..99): Side-by-side Packing Test Bar
+	 * Left (x: 0..539) forced 4-bpp store, Right (x: 540..1079) forced 3-bpp store */
+	for (int y = 60; y < 100; y++) {
+		/* Left half: 4-bpp Cyan */
+		for (int x = 0; x < 540; x++) {
+			volatile uint32_t *p4 = (volatile uint32_t *)(con_fb_base + (uintptr_t)y * FB_STRIDE_4BPP + (uintptr_t)x * 4);
+			*p4 = CYAN;
+		}
+		/* Right half: 3-bpp Magenta */
+		for (int x = 540; x < FB_W; x++) {
+			volatile uint8_t *p3 = con_fb_base + (uintptr_t)y * FB_STRIDE_3BPP + (uintptr_t)x * 3;
+			p3[0] = 0xff; /* Blue */
+			p3[1] = 0x00; /* Green */
+			p3[2] = 0xff; /* Red */
+		}
+	}
+
+	/* 3. Grid Alignment Section (y: 100..150): Vertical lines check stride correctness */
+	for (int y = 100; y < 150; y++) {
+		for (int x = 0; x < FB_W; x++) {
+			int is_grid = ((x % 40) == 0) || ((y % 25) == 0);
+			set_pixel(x, y, is_grid ? WHITE : BLACK);
+		}
+	}
 }
 
 static void put_char(int col, char ch, uint32_t fg)
@@ -31,19 +146,22 @@ static void put_char(int col, char ch, uint32_t fg)
 	if (ch < 0x20 || ch > 0x7e)
 		ch = '?';
 	const unsigned char *g = font8x16[ch - 0x20];
-	int x0 = MARGIN + col * CH_W, y0 = MARGIN + row * CH_H;
+	int x0 = MARGIN + col * CH_W;
+	int y0 = TEXT_START_Y + row * CH_H;
+
 	if (x0 + CH_W > FB_W || y0 + CH_H > FB_H)
 		return;
-	for (int gy = 0; gy < 16; gy++)
+
+	for (int gy = 0; gy < 16; gy++) {
 		for (int gx = 0; gx < 8; gx++) {
 			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
 			for (int sy = 0; sy < SCALE; sy++) {
-				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * (FB_STRIDE / 4)
-						       + x0 + gx * SCALE;
-				for (int sx = 0; sx < SCALE; sx++)
-					p[sx] = c;
+				for (int sx = 0; sx < SCALE; sx++) {
+					set_pixel(x0 + gx * SCALE + sx, y0 + gy * SCALE + sy, c);
+				}
 			}
 		}
+	}
 }
 
 static int put_str(int col, const char *s, uint32_t fg)
@@ -63,6 +181,7 @@ static void fmt_hex(char *buf, uint64_t v, int digits)
 
 void con_skip(void)
 {
+	pstore_write("\n");
 	row++;
 }
 
@@ -70,28 +189,81 @@ void con_str(const char *label, const char *s)
 {
 	put_str(0, label, YELLOW);
 	put_str(LABEL_COLS, s, WHITE);
+	pstore_write(label);
+	pstore_write(": ");
+	pstore_write(s);
+	pstore_write("\n");
 	row++;
 }
 
 void con_hex(const char *label, uint64_t v)
 {
-	char buf[17];
-	fmt_hex(buf, v, 16);
+	char buf[19];
+	buf[0] = '0';
+	buf[1] = 'x';
+	fmt_hex(buf + 2, v, 16);
 	con_str(label, buf);
 }
 
 void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb)
 {
-	char buf[9];
+	char buf_a[11], buf_b[11];
+	buf_a[0] = '0'; buf_a[1] = 'x';
+	fmt_hex(buf_a + 2, va, 8);
+
 	int col = put_str(0, label, YELLOW);
 	col = col < LABEL_COLS ? LABEL_COLS : col + 1;
 	col = put_str(col, a, YELLOW);
-	fmt_hex(buf, va, 8);
-	col = put_str(col, buf, WHITE);
+	col = put_str(col, "=", YELLOW);
+	col = put_str(col, buf_a, WHITE);
+
+	pstore_write(label);
+	pstore_write(": ");
+	pstore_write(a);
+	pstore_write("=");
+	pstore_write(buf_a);
+
 	if (b) {
+		buf_b[0] = '0'; buf_b[1] = 'x';
+		fmt_hex(buf_b + 2, vb, 8);
 		col = put_str(col + 1, b, YELLOW);
-		fmt_hex(buf, vb, 8);
-		put_str(col, buf, WHITE);
+		col = put_str(col, "=", YELLOW);
+		put_str(col, buf_b, WHITE);
+
+		pstore_write(" ");
+		pstore_write(b);
+		pstore_write("=");
+		pstore_write(buf_b);
 	}
+	pstore_write("\n");
 	row++;
+}
+
+void con_hexdump_64(const char *label, uintptr_t addr)
+{
+	con_str(label, "");
+	for (int line = 0; line < 4; line++) {
+		char lbuf[11];
+		lbuf[0] = '+';
+		fmt_hex(lbuf + 1, line * 16, 2);
+		lbuf[3] = ':';
+		lbuf[4] = 0;
+		int col = put_str(1, lbuf, GRAY);
+
+		pstore_write("  ");
+		pstore_write(lbuf);
+		pstore_write(" ");
+
+		for (int w = 0; w < 4; w++) {
+			uint32_t val = *(volatile uint32_t *)(addr + line * 16 + w * 4);
+			char wbuf[9];
+			fmt_hex(wbuf, val, 8);
+			col = put_str(col + 1, wbuf, CYAN);
+
+			pstore_write(wbuf);
+			pstore_write(" ");
+		}
+		pstore_write("\n");
+		row++;
+	}
 }

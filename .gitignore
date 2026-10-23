@@ -4,6 +4,7 @@ dtb/
 recovery/
 dumps/
 logs/
+inputs/
 
 # Device-specific and hardware extracted files
 live.dtb
