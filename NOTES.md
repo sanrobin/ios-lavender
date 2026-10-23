@@ -2,55 +2,54 @@
 
 ## Agent handoff / active work (2026-10-23, latest)
 
-### >>> UPDATE 2026-10-23: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Stage 0 Implementation & Runbook <<<
+### >>> UPDATE 2026-10-23: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Stage 0 Review Revisions & Build <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
-- **Status**: Phase 1 reviewed and corrections incorporated in `docs/lavender/HARDWARE_MAP.md`. Phase 2 approved for **STAGE 0 ONLY**. Docs, scripts, and shim code only. Zero XNU patches, zero eMMC/storage code, zero pushes, no device access by agent.
-- **Ground Truth from `inputs/recovery_test.img`**:
-  - `inputs/recovery_test.img` now present and parsed!
-  - Format: Android Boot Image **Header Version 0**, page size 4096, base `0x0`, `kernel_addr = 0x8000`, `ramdisk_addr = 0x01000000`, `tags_addr = 0x00000100`. (Identical relative offsets to stock boot.img).
-  - Kernel payload: GZIP kernel (`10,150,080` bytes, decompresses to 29.5 MB raw Image with `"ARM\x64"` at 0x38, `text_offset = 0x80000`) + **1 single appended DTB** (`514,758` bytes) matching lavender (`qcom,msm-id = <0x13d 0x0>`, `qcom,board-id = <0x20008 0x0>`, PM660+PM660L).
-  - Proves: ABL runs Header Version 0 and boots with a single appended DTB matching lavender without needing a 35-DTB table. Serves as known-good template for packaging the shim image.
-- **Ramoops / Persistent Debug Channel Findings**:
-  - User confirmed: In recovery after warm reboot, `/sys/fs/pstore/console-ramoops-0` **exists**! Proves region at `0xa0000000` survives warm reset without DRAM zeroing.
-  - `/dev/mem` does NOT exist in recovery kernel: all plans reading via `/dev/mem` have been removed. All reading goes through `/sys/fs/pstore/`.
-  - Kernel binary reverse-engineered: `msm_register_ramoops_device` allocates platform device at `0xa0000000` (4 MB), `record_size = 4096`, `console_size = 4096`, `ftrace_size = 4096`, `pmsg_size = 4096`, `dump_oops = 1`, `ecc = 0` (DISABLED).
-  - Zone offsets: DUMP zones `0xa0000000 - 0xa03fcfff` (1021 records), CONSOLE zone `0xa03fd000 - 0xa03fdfff` (4 KB, exported as `console-ramoops-0`), FTRACE `0xa03fe000`, PMSG `0xa03ff000`.
-  - Buffer header: `struct persistent_ram_buffer` (`sig = 0x43474244` / `"DBGC"`, `start`, `size`, `data[]`). Raw ASCII written without Reed-Solomon codewords.
-  - Marked `UNVERIFIED` until tested that recovery parses what the shim wrote.
-- **Stage 0 Source & Build Deliverables**:
-  - `shim/start.S`: Valid arm64 Image header (magic `ARM\x64` at 0x38, text_offset 0x80000, image_size `_end`, flags 0xa). Link-agnostic PC-relative entry stashes `entry_pc`, `x0-x3` into `stage0_boot_info` in `.data` before zeroing BSS.
-  - `shim/console.h` & `console.c`: Configured `FB_BASE = 0x9d400000`, 1080x2340. Implemented configurable bytes-per-pixel (`con_bpp = 4` default, 3 support). Added RGBW calibration bars (Red/Green/Blue/White), split 4-bpp vs 3-bpp comparison bar, and alignment grid (verifies stride 4320 vs 3240). Integrated ramoops persistent-ram logging to `0xa03fd000` (`console-ramoops-0`) and `0xa0000000` (`dmesg-ramoops-0`).
-  - `shim/fdt.h` & `fdt.c`: Safe FDT inspection: checks `0xd00dfeed`, parses `/chosen` (`linux,initrd-start/end`), `/memory`, and `/reserved-memory`. Never prints `bootargs` or serials.
-  - `shim/stage0.c`: Main diagnostic entry. Prints entry PC, x0-x3, CurrentEL, DAIF, SCTLR_EL1, MIDR_EL1, MPIDR_EL1, ID_AA64MMFR0_EL1 (TGran16), ISAR0/1, FDT inspection, 64-byte hex dumps at `0x80000100`, `0x80008000`, `0x80080000`, `0x81000000`. Zero storage code.
-  - `tools/extract_dtb.py`: Build-time script extracting lavender DTB #18 from `inputs/recovery_test.img` or `backup/boot.img`.
-  - `tools/mkbootimg_v0.py`: Python tool creating Android Boot Image Header v0 mirroring `inputs/recovery_test.img`.
-  - `shim/build_stage0.sh`: Compiles sources, verifies 0 `ABS64` relocations, links with `shim.ld`, appends DTB, packages `out/stage0-boot.img`.
-  - `docs/lavender/STAGE0_RUNBOOK.md`: Exact `fastboot boot` command, visual layout, photography guide, 10-15s Power recovery procedure, ramoops readout, outcome matrix, and `TEST_LOG_TEMPLATE`.
-- **Review Corrections Implemented in `HARDWARE_MAP.md` & Plans**:
-  - Bootloader: confirmed UEFI ABL (from `abl` and `xbl` partitions in `partitions_by_name.txt`).
-  - Mark as `UNVERIFIED`: "Topaz v4 header is rejected", "ABL matches DTBs against fuses", "ARB 4", "splash region exists for triple buffering".
-  - Framebuffer: DTS has no framebuffer node with a stride; 4320 was an assumption from sweet. `bpp = 24` is the DSI serial link color depth. DRAM pixel format marked `UNVERIFIED`; Stage 0 RGBW test pattern decides.
-  - Header arithmetic documented as unreliable: stock compressed kernel is 24.84 MB (decompresses to 40.6 MB raw Image), but header specifies only 15.97 MB between `kernel_addr` and `ramdisk_addr`, yet boots without collision. Bootloader does not copy contiguously as naive layout arithmetic assumed. Removed word "Proven" from low-RAM layout.
-  - Memory window: compared sweet (`0xa4000000`), topaz (`0xb0000000` / `--highmem 0x140000000`), and lavender (`PHYS_BASE = 0xa4000000`, `MEM_SIZE = 0xd8000000` = 3,456 MB). Lavender has a single contiguous physical DDR range up to `0x17e4bffff` (no separate 64-bit upper bank). `0xa4000000` aligns to 64 MB and 32 MB L2 translation block granules for XNU 16 KB pages, sits above pstore (`0xa0000000-0xa03fffff`), leaves 36.75 MB guard before physical ceiling `0x17e4bffff`, and covers the 3 GB iPhone X userland.
-  - Storage: Stage 0 does NOT touch eMMC, SDHCI, or UFS. CMD8/EXT_CSD probing deferred to Phase 3 behind write-fence. Removed "probed via CMD8 in Stage 0".
-  - Stage 0b (PSCI CPU_ON of core 0x100) is separate, built only after Stage 0 results reported back.
-  - XNU payload in ramdisk slot will be located via DTB `linux,initrd-start`/`end`, not hardcoded.
+- **Status**: Stage 0 code and documentation revised per user review. Toolchain installed in WSL (with user approval), build executed cleanly, and two boot image variants generated (`stage0-boot.img` and `stage0-boot-ramdisk.img`). Zero XNU patches, zero eMMC/storage code, zero pushes, no device access by agent.
+- **Ramoops / Pstore Rewrite (Live Parameters Override Disassembly)**:
+  - Live recovery kernel evidence: `mem_address = 0xa0000000`, `mem_size = 0x400000` (4 MB), `record_size = 0` (zero dump zones!), `console_size = 0x200000` (2 MB), `pmsg_size = 0x200000` (2 MB), `ftrace_size = 0`, `ecc = 0` (disabled), `dump_oops = 1`, `mem_type = 0`.
+  - Live file size: `/sys/fs/pstore/console-ramoops-0` was 230,372 bytes (disproving earlier 4 KB zone estimate).
+  - Zone structure in Linux `fs/pstore/ram.c`: with `record_size = 0`, `dump_mem_sz = 0`. `cprz` (console zone) starts at `0xa0000000` (size 2 MB), and `mprz` (pmsg zone) starts at `0xa0200000` (size 2 MB).
+  - Shim implementation rewritten: ONE zone only at `0xa0000000` (size 0x200000, capacity 0x1ffff4 bytes). Header (`sig = 0x43474244` / 'DBGC', `start = 0`, `size = 0`) initialized at boot, appending lines and updating `size = start`.
+  - All writes to `0xa03fd000` and duplicate dump buffers completely removed.
+  - All `/dev/mem` references completely removed across documentation.
+  - Channel marked `UNVERIFIED` until verified on hardware.
+- **Cache Maintenance & MMU State**:
+  - `clean_and_invalidate_range()` added: executes `dc civac` over the range followed by `dsb sy` to Point of Coherency (PoC).
+  - Executed after all framebuffer drawing operations (`con_cls`, `con_draw_test_pattern`, text rows, and final full screen flush) and after each pstore append.
+  - Displayed `SCTLR_EL1` M (bit 0) and C (bit 2) bits on-screen and in log.
+  - MMU-on condition documented: If `SCTLR_EL1.M == 1` and FB or `0xa0000000` are unmapped, translation fault would occur; ABL enters with MMU off per arm64 boot protocol; if non-compliant bootloader enters with MMU on, MMU must be disabled (`sctlr_el1 &= ~1; tlbi vmalle1; dsb sy; isb`) for flat physical addressing.
+- **DTB Comparison & Selection**:
+  - Single DTB in `inputs/recovery_test.img` (514,758 bytes) vs Stock DTB #18 in `backup/boot.img` (614,667 bytes):
+    - `qcom,msm-id`: identical `<0x13d 0x0>` (SDM660).
+    - `qcom,board-id`: identical `<0x20008 0x0>` (lavender F7A).
+    - `qcom,pmic-id`: identical `<0x1001b 0x101011a 0x0 0x0 0x1001b 0x201011a 0x0 0x0 0x1001b 0x102001a 0x0 0x0>`.
+  - Decision: Append single DTB from `inputs/recovery_test.img`. It is the proven single-DTB blob that booted from RAM on this physical phone via `fastboot boot`.
+- **Toolchain & Build Results**:
+  - Host toolchain installed in WSL: `gcc-aarch64-linux-gnu` (Ubuntu 15.2.0), `binutils-aarch64-linux-gnu` (GNU ld 2.46), `python3` (3.14.4).
+  - Build script `shim/build_stage0.sh` executed cleanly (zero warnings with `-Wall -Wextra`).
+  - Relocation check: **0 ABS64 relocations** (fully link-agnostic & PC-relative).
+  - Raw Stage 0 Image size: 81,920 bytes (80 KB).
+  - `out/Image-dtb` size: 596,678 bytes.
+  - Two image variants built:
+    - `out/stage0-boot.img` (Header v0, `ramdisk_size = 0`): 602,112 bytes, SHA-256: `b8407ad5401b935124b9e95c2a63badb7fb7f61c993214db1a06d1ad91f80e23`.
+    - `out/stage0-boot-ramdisk.img` (Header v0, dummy cpio.gz `ramdisk_size = 44`): 606,208 bytes, SHA-256: `68d5fc31a68e4b842e54a7e5b0cb6bf1014b86b61e086ec12f880e8981f7c179`.
+- **Runbook Deliverable**:
+  - Full `docs/lavender/STAGE0_RUNBOOK.md` updated with preconditions (battery >50%, fastboot connected, backups verified), boot commands, refusal symptoms, on-screen ASCII layout, photography guide, outcome table, recovery procedure (10-15s Power hold), fastboot recovery combo (`Power + Volume Down`, marked `UNVERIFIED`), pstore readback via recovery image, and mandatory privacy redaction warning.
 - **Inventory of UNKNOWN / UNVERIFIED**:
   1. Pixel format in DRAM (3 bpp vs 4 bpp): `UNVERIFIED` (Stage 0 decides).
   2. Pstore recovery parser compatibility: `UNVERIFIED` (Stage 0 decides).
-  3. ABL entry core (Silver 0 vs Gold 4): `UNKNOWN` (Stage 0 decides).
-  4. Topaz v4 header rejected: `UNVERIFIED`.
-  5. ABL matches DTBs against fuses: `UNVERIFIED`.
-  6. ARB 4: `UNVERIFIED`.
-  7. Splash region triple buffering: `UNVERIFIED`.
-  8. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
-  9. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
-  10. Direct MDP5 layer mixer register sequencing: `UNKNOWN` (bypassed via simplefb).
-  11. PMIC default regulator voltages for touch: `UNKNOWN`.
+  3. Fastboot direct recovery key combo (`Power + Volume Down`): `UNVERIFIED`.
+  4. ABL entry core (Silver 0 vs Gold 4): `UNKNOWN` (Stage 0 prints MPIDR).
+  5. Topaz v4 header rejected: `UNVERIFIED`.
+  6. ABL matches DTBs against fuses: `UNVERIFIED`.
+  7. ARB 4: `UNVERIFIED`.
+  8. Splash region triple buffering: `UNVERIFIED`.
+  9. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
+  10. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
 - **Next Concrete Action**:
-  - Await user approval of Stage 0 deliverables before user boots `shim/out/stage0-boot.img` on hardware.
-  - User reports back with `TEST_LOG_TEMPLATE`.
+  - Present full report and `STAGE0_RUNBOOK.md` text to user for review before any hardware execution.
+  - User tests `stage0-boot.img` (or `stage0-boot-ramdisk.img`) via `fastboot boot` and reports back with filled `TEST_LOG_TEMPLATE`.
 
 
 ### >>> UPDATE 2026-10-21: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 0 Complete & Verified <<<

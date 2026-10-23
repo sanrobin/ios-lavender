@@ -41,6 +41,9 @@ _start:
 	stp	x1, x2, [x5, #16]	/* x1, x2 */
 	str	x3, [x5, #32]		/* x3 */
 
+	/* Preserve DTB pointer in callee-saved register x19 */
+	mov	x19, x0
+
 	/* 2. Mask interrupts */
 	msr	daifset, #0xf
 

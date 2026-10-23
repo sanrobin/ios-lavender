@@ -2,24 +2,38 @@
 """
 Lightweight Android Boot Image v0 generator.
 Mirrors the exact header structure and layout of inputs/recovery_test.img.
+Supports building both ramdisk-less and dummy-ramdisk image variants.
 """
 import argparse
 import os
 import struct
 import hashlib
+import gzip
 
 def page_align(size, page):
     return (size + page - 1) & ~(page - 1)
 
+def create_dummy_cpio_gz():
+    """Build a minimal empty newc cpio archive containing only TRAILER!!!."""
+    # newc header format: 110 bytes
+    # magic 070701, all fields 0, namesize 11 (len("TRAILER!!!\0")), filesize 0
+    header = b"070701" + b"0" * 8 * 11 + b"0000000b" + b"00000000" + b"TRAILER!!!\x00"
+    # Pad to 4 bytes
+    pad_len = (4 - (len(header) % 4)) % 4
+    cpio = header + b"\x00" * pad_len
+    return gzip.compress(cpio)
+
 def build_boot_img(kernel_path, ramdisk_path, out_path,
                    base=0x0, kernel_offset=0x8000, ramdisk_offset=0x01000000,
                    second_offset=0x00f00000, tags_offset=0x00000100,
-                   page_size=4096, cmdline=""):
+                   page_size=4096, cmdline="", dummy_ramdisk=False):
     with open(kernel_path, 'rb') as f:
         kernel_data = f.read()
 
     ramdisk_data = b""
-    if ramdisk_path and os.path.exists(ramdisk_path):
+    if dummy_ramdisk:
+        ramdisk_data = create_dummy_cpio_gz()
+    elif ramdisk_path and os.path.exists(ramdisk_path):
         with open(ramdisk_path, 'rb') as f:
             ramdisk_data = f.read()
 
@@ -71,13 +85,14 @@ def build_boot_img(kernel_path, ramdisk_path, out_path,
 
     print(f"Created Android Boot Image v0 -> {out_path}")
     print(f"  Kernel: {k_size} bytes at 0x{k_addr:08x}")
-    print(f"  Ramdisk: {r_size} bytes at 0x{r_addr:08x}")
+    print(f"  Ramdisk: {r_size} bytes at 0x{r_addr:08x} (dummy={dummy_ramdisk})")
     print(f"  Tags: 0x{t_addr:08x}, Page Size: {page_size}")
 
 def main():
     parser = argparse.ArgumentParser(description="Create Android Boot Image v0")
     parser.add_argument("--kernel", required=True, help="Path to kernel image (Image or Image-dtb)")
     parser.add_argument("--ramdisk", help="Path to ramdisk image (optional)")
+    parser.add_argument("--dummy_ramdisk", action="store_true", help="Generate and include dummy empty cpio ramdisk")
     parser.add_argument("--output", "-o", required=True, help="Output boot.img path")
     parser.add_argument("--base", type=lambda x: int(x, 0), default=0x0, help="Base address")
     parser.add_argument("--kernel_offset", type=lambda x: int(x, 0), default=0x8000, help="Kernel offset")
@@ -91,7 +106,8 @@ def main():
         args.kernel, args.ramdisk, args.output,
         base=args.base, kernel_offset=args.kernel_offset,
         ramdisk_offset=args.ramdisk_offset, tags_offset=args.tags_offset,
-        page_size=args.page_size, cmdline=args.cmdline
+        page_size=args.page_size, cmdline=args.cmdline,
+        dummy_ramdisk=args.dummy_ramdisk
     )
 
 if __name__ == '__main__':

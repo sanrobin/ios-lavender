@@ -3,12 +3,13 @@
  *
  * Verifies:
  * 1. Bootloader handoff: actual entry PC and registers x0-x3.
- * 2. CPU execution state: CurrentEL, DAIF, SCTLR_EL1, MIDR_EL1, MPIDR_EL1.
+ * 2. CPU execution state: CurrentEL, DAIF, SCTLR_EL1 (M & C bits), MIDR_EL1, MPIDR_EL1.
  * 3. Architecture capabilities: ID_AA64MMFR0_EL1 (TGran16), ID_AA64ISAR0/1_EL1.
  * 4. FDT parameters: /chosen initrd bounds, memory banks, reserved-memory.
  * 5. Memory slots: 64-byte hex dumps at 0x80000100, 0x80008000, 0x80080000, 0x81000000.
  * 6. Framebuffer visual calibration: RGBW bars & alignment grid.
- * 7. Debug channel: mirrors all text to ramoops persistent-ram at 0xa03fd000 and 0xa0000000.
+ * 7. Debug channel: mirrors all text to ramoops persistent-ram at 0xa0000000 (2 MB console zone).
+ * 8. Cache maintenance: dc civac + dsb sy to PoC after FB draws and pstore writes.
  *
  * Does NOT touch storage controllers (eMMC, SDHCI, UFS).
  */
@@ -46,7 +47,7 @@ void stage0_main(uintptr_t dtb_from_abl)
 {
 	(void)dtb_from_abl;
 
-	/* 1. Initialize persistent ramoops log channel */
+	/* 1. Initialize persistent ramoops log channel at base 0xa0000000 (2 MB) */
 	pstore_init();
 	pstore_write("=== LAVENDER STAGE 0 DIAGNOSTIC START ===\n");
 
@@ -59,7 +60,7 @@ void stage0_main(uintptr_t dtb_from_abl)
 
 	/* 4. Display Stage 0 Header */
 	con_str("STAGE 0", "LAVENDER HARDWARE DIAGNOSTIC");
-	con_str("STATUS", "MMU OFF, EL1, BARE METAL AARCH64");
+	con_str("STATUS", "BARE METAL AARCH64 DIAGNOSTIC");
 	con_skip();
 
 	/* 5. Bootloader Handoff & Link Address */
@@ -78,8 +79,12 @@ void stage0_main(uintptr_t dtb_from_abl)
 	uint64_t isar1 = rsr("ID_AA64ISAR1_EL1");
 	uint32_t tgran16 = (uint32_t)((mmfr0 >> 20) & 0xf);
 
+	uint32_t sctlr_m = (uint32_t)(sctlr & 1);         /* Bit 0: MMU enable */
+	uint32_t sctlr_c = (uint32_t)((sctlr >> 2) & 1);  /* Bit 2: Data cache enable */
+
 	con_hex2("CPU EL/D", "EL", (uint32_t)el, "DAIF", (uint32_t)daif);
 	con_hex2("CPU CTRL", "SCTLR", (uint32_t)sctlr, "MPIDR", (uint32_t)mpidr);
+	con_hex2("SCTLR BITS", "M (MMU)", sctlr_m, "C (Cache)", sctlr_c);
 	con_hex2("CPU ID", "MIDR", (uint32_t)midr, "TGran16", tgran16);
 	con_hex2("CPU ISAR", "ISAR0", (uint32_t)isar0, "ISAR1", (uint32_t)isar1);
 	con_skip();
@@ -110,7 +115,10 @@ void stage0_main(uintptr_t dtb_from_abl)
 	con_str("STAGE 0", "COMPLETE - CAPTURE PHOTO - HOLD POWER TO REBOOT");
 	pstore_write("=== LAVENDER STAGE 0 DIAGNOSTIC COMPLETE ===\n");
 
-	/* 9. Halt safely in low-power wait loop */
+	/* 9. Final whole-screen cache flush to PoC */
+	con_flush_fb();
+
+	/* 10. Halt safely in low-power wait loop */
 	for (;;) {
 		__asm__ volatile("wfe");
 	}

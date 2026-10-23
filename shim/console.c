@@ -1,8 +1,10 @@
 /*
- * Stage 0 Bare-Metal Framebuffer Console & Ramoops Logger
- * Supports configurable 4-bpp (XRGB8888, stride 4320) and 3-bpp (RGB888, stride 3240).
- * Draws RGBW calibration bars and alignment grid to identify real RAM packing.
- * Mirrors all diagnostic text output to ramoops persistent-ram buffers.
+ * Stage 0 Bare-Metal Framebuffer Console & Ramoops Logger for lavender
+ *
+ * Supports:
+ * - Configurable 4-bpp (XRGB8888, stride 4320) and 3-bpp (RGB888, stride 3240).
+ * - Single 2 MB persistent-ram console zone at base 0xa0000000 (sig 'DBGC', start, size, data).
+ * - Point-of-coherency cache maintenance (dc civac + dsb sy) after all FB draws and pstore writes.
  */
 #include "console.h"
 #include "font.h"
@@ -19,52 +21,62 @@ volatile uint8_t *con_fb_base = (volatile uint8_t *)FB_BASE;
 static uint32_t con_bg = DARK_BG;
 static int row;
 
-/* Ramoops persistent_ram_buffer layout */
+/*
+ * Cache maintenance: Clean and invalidate range to Point of Coherency (PoC).
+ * Uses 'dc civac' on each line and finishes with 'dsb sy'.
+ */
+void clean_and_invalidate_range(uintptr_t start, uintptr_t end)
+{
+	uint64_t ctr;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	uintptr_t line_size = 4UL << ((ctr >> 16) & 0xf);
+	uintptr_t addr = start & ~(line_size - 1);
+
+	while (addr < end) {
+		__asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
+		addr += line_size;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/*
+ * Ramoops persistent_ram_buffer layout:
+ * Sits directly at base 0xa0000000 with size 0x200000 (2 MB).
+ * Sized according to live recovery kernel parameters (record_size = 0).
+ */
 struct persistent_ram_buffer {
 	uint32_t sig;	/* 0x43474244 ("DBGC") */
-	uint32_t start;
-	uint32_t size;
-	uint8_t  data[4084];
+	uint32_t start;	/* Current write offset */
+	uint32_t size;	/* Valid data length */
+	uint8_t  data[];
 };
 
-#define PSTORE_CONSOLE_BASE	0xa03fd000UL	/* CONSOLE zone: console-ramoops-0 */
-#define PSTORE_DUMP_BASE	0xa0000000UL	/* DUMP zone 0: dmesg-ramoops-0 */
-#define RAM_SIG			0x43474244U	/* "DBGC" */
+#define RAM_SIG		0x43474244U	/* "DBGC" in little-endian */
 
 void pstore_init(void)
 {
-	volatile struct persistent_ram_buffer *c_buf = (volatile struct persistent_ram_buffer *)PSTORE_CONSOLE_BASE;
-	volatile struct persistent_ram_buffer *d_buf = (volatile struct persistent_ram_buffer *)PSTORE_DUMP_BASE;
-
-	c_buf->sig = RAM_SIG;
-	c_buf->start = 0;
-	c_buf->size = 0;
-
-	d_buf->sig = RAM_SIG;
-	d_buf->start = 0;
-	d_buf->size = 0;
+	volatile struct persistent_ram_buffer *buf = (volatile struct persistent_ram_buffer *)PSTORE_BASE;
+	buf->sig = RAM_SIG;
+	buf->start = 0;
+	buf->size = 0;
+	clean_and_invalidate_range(PSTORE_BASE, PSTORE_BASE + 32);
 }
 
 void pstore_write(const char *s)
 {
-	volatile struct persistent_ram_buffer *c_buf = (volatile struct persistent_ram_buffer *)PSTORE_CONSOLE_BASE;
-	volatile struct persistent_ram_buffer *d_buf = (volatile struct persistent_ram_buffer *)PSTORE_DUMP_BASE;
+	volatile struct persistent_ram_buffer *buf = (volatile struct persistent_ram_buffer *)PSTORE_BASE;
 
 	while (*s) {
 		char ch = *s++;
-		if (c_buf->start < sizeof(c_buf->data) - 1) {
-			c_buf->data[c_buf->start] = (uint8_t)ch;
-			c_buf->start++;
-			c_buf->size = c_buf->start;
-			c_buf->data[c_buf->start] = 0;
-		}
-		if (d_buf->start < sizeof(d_buf->data) - 1) {
-			d_buf->data[d_buf->start] = (uint8_t)ch;
-			d_buf->start++;
-			d_buf->size = d_buf->start;
-			d_buf->data[d_buf->start] = 0;
+		if (buf->start < PSTORE_CAPACITY) {
+			buf->data[buf->start] = (uint8_t)ch;
+			buf->start++;
+			buf->size = buf->start;
 		}
 	}
+
+	uintptr_t clean_end = (uintptr_t)&buf->data[buf->start];
+	clean_and_invalidate_range(PSTORE_BASE, clean_end);
 }
 
 static inline void set_pixel(int x, int y, uint32_t color)
@@ -83,6 +95,12 @@ static inline void set_pixel(int x, int y, uint32_t color)
 	}
 }
 
+void con_flush_fb(void)
+{
+	uintptr_t fb_size = (con_bpp == 4) ? ((uintptr_t)FB_H * FB_STRIDE_4BPP) : ((uintptr_t)FB_H * FB_STRIDE_3BPP);
+	clean_and_invalidate_range((uintptr_t)con_fb_base, (uintptr_t)con_fb_base + fb_size);
+}
+
 void con_init(int bpp)
 {
 	con_bpp = (bpp == 3) ? 3 : 4;
@@ -96,6 +114,7 @@ void con_clear(uint32_t bg)
 			set_pixel(x, y, bg);
 		}
 	}
+	con_flush_fb();
 	row = 0;
 }
 
@@ -139,6 +158,7 @@ void con_draw_test_pattern(void)
 			set_pixel(x, y, is_grid ? WHITE : BLACK);
 		}
 	}
+	con_flush_fb();
 }
 
 static void put_char(int col, char ch, uint32_t fg)
@@ -179,6 +199,15 @@ static void fmt_hex(char *buf, uint64_t v, int digits)
 	buf[digits] = 0;
 }
 
+static void flush_row(int r)
+{
+	uintptr_t y_start = TEXT_START_Y + r * CH_H;
+	uintptr_t y_end = y_start + CH_H;
+	uintptr_t stride = (con_bpp == 4) ? FB_STRIDE_4BPP : FB_STRIDE_3BPP;
+	clean_and_invalidate_range((uintptr_t)con_fb_base + y_start * stride,
+				   (uintptr_t)con_fb_base + y_end * stride);
+}
+
 void con_skip(void)
 {
 	pstore_write("\n");
@@ -189,6 +218,7 @@ void con_str(const char *label, const char *s)
 {
 	put_str(0, label, YELLOW);
 	put_str(LABEL_COLS, s, WHITE);
+	flush_row(row);
 	pstore_write(label);
 	pstore_write(": ");
 	pstore_write(s);
@@ -235,6 +265,7 @@ void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint
 		pstore_write("=");
 		pstore_write(buf_b);
 	}
+	flush_row(row);
 	pstore_write("\n");
 	row++;
 }
@@ -264,6 +295,7 @@ void con_hexdump_64(const char *label, uintptr_t addr)
 			pstore_write(" ");
 		}
 		pstore_write("\n");
+		flush_row(row);
 		row++;
 	}
 }

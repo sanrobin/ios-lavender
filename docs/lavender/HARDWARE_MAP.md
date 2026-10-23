@@ -299,47 +299,61 @@ Every node declared under `/reserved-memory` in `live.dts` is listed below with 
 - **Verified Hardware Observation**:
   - In recovery after a warm reboot, `/sys/fs/pstore/console-ramoops-0` **exists**!
   - This **confirms** the region at `0xa0000000` survives warm reset without DRAM zeroing.
-  - `/dev/mem` does **NOT** exist in the recovery kernel. Reading physical RAM directly via `/dev/mem` is impossible; all reading must go through `/sys/fs/pstore/`.
+  - Reading physical RAM directly is not supported; all reading must go through `/sys/fs/pstore/`.
 
-### 9.2 Exact Kernel Ramoops Parameters (Extracted from Binary)
-Reverse engineering of the stock/recovery kernel binary (`inputs/recovery_test.img`) reveals the exact platform configuration initialized by `msm_register_ramoops_device`:
+### 9.2 Live Kernel Ramoops Parameters (Overrides Disassembly)
+> [!IMPORTANT]
+> Live parameters observed from the running recovery kernel (via module parameters, dmesg, and exported file sizes) **override** the default values found in the disassembled kernel binary:
 
-| Parameter | Binary Default | DTS Property Name | Description |
+| Parameter | Live Recovery Value | Disassembly Default | Meaning in Linux `fs/pstore/ram.c` |
 |---|---|---|---|
-| `mem_address` | `0xa0000000` | `reg` base | Base physical address of ramoops |
-| `mem_size` | `0x00400000` (4 MB) | `reg` length | Total size of ramoops carveout |
-| `record_size` | `0x00001000` (4 KB) | `record-size` | Size of each oops dump record |
-| `console_size` | `0x00001000` (4 KB) | `console-size` | Size of kernel console log buffer |
-| `ftrace_size` | `0x00001000` (4 KB) | `ftrace-size` | Size of ftrace buffer |
-| `pmsg_size` | `0x00001000` (4 KB) | `pmsg-size` | Size of user space pmsg buffer |
-| `ecc` | **`0` (DISABLED)** | `ecc-size` | ECC is completely off (no Reed-Solomon codewords needed) |
-| `dump_oops` | `1` | `dump-oops` | Enables oops logging |
+| `mem_address` | **`0xa0000000`** | `0xa0000000` | Base physical address of ramoops carveout |
+| `mem_size` | **`0x00400000`** (4 MB) | `0x00400000` (4 MB) | Total reserved RAM size |
+| `record_size` | **`0`** | `0x1000` (4 KB) | **Zero dump zones** (no dmesg oops records allocated) |
+| `console_size` | **`0x00200000`** (2 MB) | `0x1000` (4 KB) | Kernel console log buffer size |
+| `pmsg_size` | **`0x00200000`** (2 MB) | `0x1000` (4 KB) | User space pmsg log buffer size |
+| `ftrace_size` | **`0`** | `0x1000` (4 KB) | Ftrace buffer disabled |
+| `ecc` | **`0` (DISABLED)** | `0` | ECC disabled (no Reed-Solomon parity) |
+| `dump_oops` | **`1`** | `1` | Oops dumping flag |
+| `mem_type` | **`0`** | `0` | Normal uncached memory |
 
-### 9.3 Zone Memory Layout & Header Format
-In the Linux `ramoops` driver (`fs/pstore/ram.c`):
-- `dump_mem_sz = mem_size - console_size - ftrace_size - pmsg_size = 0x400000 - 0x3000 = 0x3fd000` (4,182,016 bytes).
-- **Physical Zone Offsets**:
-  1. **DUMP zones (`dprzs`)**: `0xa0000000` to `0xa03fcfff` (1021 records of 4 KB each, exported as `dmesg-ramoops-*`).
-  2. **CONSOLE zone (`cprz`)**: `0xa03fd000` to `0xa03fdfff` (4 KB, exported as **`console-ramoops-0`**).
-  3. **FTRACE zone (`fprzs`)**: `0xa03fe000` to `0xa03fefff` (4 KB, exported as `ftrace-ramoops-0`).
-  4. **PMSG zone (`mprz`)**: `0xa03ff000` to `0xa03fffff` (4 KB, exported as `pmsg-ramoops-0`).
+**Live Evidence**:
+On the running recovery kernel, `/sys/fs/pstore/console-ramoops-0` was measured live at **230,372 bytes**. This is physically impossible with a 4 KB console zone and proves that `console_size` is 2 MB (`0x200000`).
 
-- **Zone Buffer Structure (`struct persistent_ram_buffer`)**:
-  ```c
-  struct persistent_ram_buffer {
-      uint32_t sig;   /* 0x43474244 ("DBGC" in ASCII) */
-      uint32_t start; /* Current write offset in data[] */
-      uint32_t size;  /* Valid data byte count */
-      uint8_t  data[];/* Log text bytes */
-  };
-  ```
+### 9.3 Zone Memory Layout & Source Verification
+In Linux kernel source `fs/pstore/ram.c` (`ramoops_init_przs`):
+1. `paddr` starts at `mem_address` (`0xa0000000`).
+2. Dump zone memory: because `record_size == 0`, `dump_mem_sz = 0`. No dump zones (`dprzs`) are created, and `paddr` remains at `0xa0000000`.
+3. Console zone (`cprz`): initialized at current `paddr` (`0xa0000000`) with size `console_size` (`0x200000` = 2 MB). `paddr` advances to `0xa0200000`.
+4. Pmsg zone (`mprz`): initialized at `0xa0200000` with size `pmsg_size` (`0x200000` = 2 MB). `paddr` advances to `0xa0400000`.
+5. Total allocated memory: 2 MB + 2 MB = 4 MB (`0x400000`), matching `mem_size`.
 
-### 9.4 Shim Implementation Protocol (`UNVERIFIED`)
-- To ensure logs appear in `/sys/fs/pstore/console-ramoops-0`, the shim writes formatted `persistent_ram_buffer` structures to:
-  - Primary target: `0xa03fd000` (the CONSOLE zone).
-  - Fallback/Mirror target: `0xa0000000` (the first DUMP zone, which appears as `dmesg-ramoops-0`).
-- Because ECC is disabled (`ecc = 0`), raw ASCII bytes can be written directly to `data[]` without computing ECC codewords.
-- **Status**: The channel mechanism is **`UNVERIFIED`** until tested on hardware to confirm the recovery kernel successfully parses what the shim writes.
+**Exact Physical Memory Map**:
+| Zone | Physical Range | Size | Exported sysfs Path |
+|---|---|---|---|
+| **CONSOLE (`cprz`)** | `0xa0000000 - 0xa01fffff` | 2.0 MB (`0x200000`) | `/sys/fs/pstore/console-ramoops-0` |
+| **PMSG (`mprz`)** | `0xa0200000 - 0xa03fffff` | 2.0 MB (`0x200000`) | `/sys/fs/pstore/pmsg-ramoops-0` |
+
+### 9.4 Persistent RAM Buffer Header Format
+Each zone starts with `struct persistent_ram_buffer`:
+```c
+struct persistent_ram_buffer {
+    uint32_t sig;   /* 0x43474244 ("DBGC" in little-endian ASCII) */
+    uint32_t start; /* Current write offset in data[] */
+    uint32_t size;  /* Valid data byte count */
+    uint8_t  data[];/* Log text bytes */
+};
+```
+- Header overhead: 12 bytes (`sizeof(struct persistent_ram_buffer)`).
+- Zone capacity: `0x200000 - 12 = 0x1ffff4` (2,097,140 bytes).
+
+### 9.5 Shim Logging Protocol (`UNVERIFIED`)
+- **Single Zone**: The shim targets **ONE zone only**: base `0xa0000000`, size `0x200000` (2 MB).
+- **No Mirroring**: All writes to `0xa03fd000` and duplicate dump buffers are completely removed.
+- **Initialization**: At shim startup, `pstore_init()` sets `sig = 0x43474244`, `start = 0`, `size = 0`.
+- **Append**: For each string/line emitted, characters are appended to `data[start]`, and `size = start` is updated. Writes never exceed capacity.
+- **Cache Flush**: After each pstore write, the range is flushed using `dc civac` and `dsb sy` to the Point of Coherency (PoC).
+- **Status**: This logging channel is marked **`UNVERIFIED`** until confirmed by reading `/sys/fs/pstore/console-ramoops-0` after a live test run.
 
 ---
 

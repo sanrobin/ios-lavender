@@ -62,7 +62,7 @@ int fdt_chosen_initrd(uintptr_t fdt, uint64_t *start, uint64_t *end)
 	uintptr_t p = fdt + be32(fdt + 8);		/* off_dt_struct */
 	uintptr_t strings = fdt + be32(fdt + 12);	/* off_dt_strings */
 	int depth = 0, in_chosen = 0;
-	int found_start = 0, found_end = 0;
+	int found_start = 0;
 
 	for (;;) {
 		uint32_t tok = be32(p);
@@ -97,7 +97,6 @@ int fdt_chosen_initrd(uintptr_t fdt, uint64_t *start, uint64_t *end)
 						*end = be32(val);
 					else if (len == 8)
 						*end = ((uint64_t)be32(val) << 32) | be32(val + 4);
-					found_end = 1;
 				}
 			}
 			p = align4(val + len);
@@ -171,8 +170,6 @@ void fdt_dump_reserved_mem(uintptr_t fdt)
 	uintptr_t p = fdt + be32(fdt + 8);
 	uintptr_t strings = fdt + be32(fdt + 12);
 	int depth = 0, in_res_root = 0, in_res_child = 0;
-	char cur_child[32];
-	cur_child[0] = 0;
 
 	for (;;) {
 		uint32_t tok = be32(p);
@@ -185,12 +182,6 @@ void fdt_dump_reserved_mem(uintptr_t fdt)
 				in_res_root = 1;
 			} else if (depth == 3 && in_res_root) {
 				in_res_child = 1;
-				int i = 0;
-				while (name[i] && i < 31) {
-					cur_child[i] = name[i];
-					i++;
-				}
-				cur_child[i] = 0;
 			}
 			p = align4(skip_str(p));
 			break;
