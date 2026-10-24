@@ -47,14 +47,22 @@ _start:
 	/* 2. Mask interrupts */
 	msr	daifset, #0xf
 
-	/* 3. Set up stack pointer (SP_EL1) */
+	/* 3. Set up stack pointer (SP_ELx for active EL) */
 	msr	spsel, #1
 	adr	x1, _stack_top
 	mov	sp, x1
 
-	/* 4. Set exception vector table */
+	/* 4. Set exception vector table for active EL (EL2 or EL1) */
 	adr	x1, vectors
+	mrs	x2, CurrentEL
+	lsr	x2, x2, #2
+	cmp	x2, #2
+	b.ne	1f
+	msr	vbar_el2, x1
+	b	2f
+1:
 	msr	vbar_el1, x1
+2:
 	isb
 
 	/* 5. Zero .bss */

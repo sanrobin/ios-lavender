@@ -38,18 +38,26 @@ size=$((16#$($NM out/stage0.elf | awk '$3=="_end"{print $1}')))
 truncate -s "$size" out/Image
 echo "  Raw Stage 0 Image size: $size bytes"
 
-echo "[4/6] Extracting lavender DTB..."
+echo "[4/7] Extracting lavender DTB..."
 python3 ../tools/extract_dtb.py out/lavender.dtb
 
-# Append DTB directly to Image
+# Prepare uncompressed Image-dtb
 cat out/Image out/lavender.dtb > out/Image-dtb
 image_dtb_size=$(wc -c < out/Image-dtb)
-echo "  Image + Appended DTB size: $image_dtb_size bytes"
+echo "  Raw Image + Appended DTB size: $image_dtb_size bytes"
 
-echo "[5/6] Packaging out/stage0-boot.img (Header v0, no ramdisk)..."
+# Prepare gzip-compressed Image.gz-dtb
+gzip -n -9 -c out/Image > out/Image.gz
+cat out/Image.gz out/lavender.dtb > out/Image.gz-dtb
+image_gz_dtb_size=$(wc -c < out/Image.gz-dtb)
+echo "  Gzip Image.gz + Appended DTB size: $image_gz_dtb_size bytes"
+
+echo "[5/7] Packaging gzip variants (Recommended)..."
+# Variant 1: Gzip + Dummy Ramdisk (Recommended #1: closest to working recovery template)
 python3 ../tools/mkbootimg_v0.py \
-	--kernel out/Image-dtb \
-	--output out/stage0-boot.img \
+	--kernel out/Image.gz-dtb \
+	--dummy_ramdisk \
+	--output out/stage0-boot-gz-ramdisk.img \
 	--base 0x0 \
 	--kernel_offset 0x8000 \
 	--ramdisk_offset 0x01000000 \
@@ -57,7 +65,19 @@ python3 ../tools/mkbootimg_v0.py \
 	--page_size 4096 \
 	--cmdline "console=ttyMSM0,115200,n8 androidboot.hardware=qcom"
 
-echo "[6/6] Packaging out/stage0-boot-ramdisk.img (Header v0, dummy ramdisk)..."
+# Variant 2: Gzip + No Ramdisk
+python3 ../tools/mkbootimg_v0.py \
+	--kernel out/Image.gz-dtb \
+	--output out/stage0-boot-gz.img \
+	--base 0x0 \
+	--kernel_offset 0x8000 \
+	--ramdisk_offset 0x01000000 \
+	--tags_offset 0x00000100 \
+	--page_size 4096 \
+	--cmdline "console=ttyMSM0,115200,n8 androidboot.hardware=qcom"
+
+echo "[6/7] Packaging raw Image variants..."
+# Variant 3: Raw Image + Dummy Ramdisk
 python3 ../tools/mkbootimg_v0.py \
 	--kernel out/Image-dtb \
 	--dummy_ramdisk \
@@ -69,5 +89,19 @@ python3 ../tools/mkbootimg_v0.py \
 	--page_size 4096 \
 	--cmdline "console=ttyMSM0,115200,n8 androidboot.hardware=qcom"
 
+# Variant 4: Raw Image + No Ramdisk
+python3 ../tools/mkbootimg_v0.py \
+	--kernel out/Image-dtb \
+	--output out/stage0-boot.img \
+	--base 0x0 \
+	--kernel_offset 0x8000 \
+	--ramdisk_offset 0x01000000 \
+	--tags_offset 0x00000100 \
+	--page_size 4096 \
+	--cmdline "console=ttyMSM0,115200,n8 androidboot.hardware=qcom"
+
+echo "[7/7] Verifying built artifacts..."
 echo "=== STAGE 0 BUILD SUCCESSFUL ==="
-ls -lh out/Image out/Image-dtb out/stage0-boot.img out/stage0-boot-ramdisk.img
+ls -lh out/Image out/Image.gz out/Image-dtb out/Image.gz-dtb \
+	out/stage0-boot-gz-ramdisk.img out/stage0-boot-gz.img \
+	out/stage0-boot-ramdisk.img out/stage0-boot.img

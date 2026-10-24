@@ -19,6 +19,8 @@ boot.img
 *.img
 *.simg
 *.bin
+*.dtb
+*.dis
 *.ipsw
 *.sha256
 *cid*

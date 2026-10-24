@@ -2,40 +2,35 @@
 
 ## Agent handoff / active work (2026-10-23, latest)
 
-### >>> UPDATE 2026-10-23: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Stage 0 Review Revisions & Build <<<
+### >>> UPDATE 2026-10-24: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Stage 0 Review Revisions & Build <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
-- **Status**: Stage 0 code and documentation revised per user review. Toolchain installed in WSL (with user approval), build executed cleanly, and two boot image variants generated (`stage0-boot.img` and `stage0-boot-ramdisk.img`). Zero XNU patches, zero eMMC/storage code, zero pushes, no device access by agent.
-- **Ramoops / Pstore Rewrite (Live Parameters Override Disassembly)**:
-  - Live recovery kernel evidence: `mem_address = 0xa0000000`, `mem_size = 0x400000` (4 MB), `record_size = 0` (zero dump zones!), `console_size = 0x200000` (2 MB), `pmsg_size = 0x200000` (2 MB), `ftrace_size = 0`, `ecc = 0` (disabled), `dump_oops = 1`, `mem_type = 0`.
-  - Live file size: `/sys/fs/pstore/console-ramoops-0` was 230,372 bytes (disproving earlier 4 KB zone estimate).
-  - Zone structure in Linux `fs/pstore/ram.c`: with `record_size = 0`, `dump_mem_sz = 0`. `cprz` (console zone) starts at `0xa0000000` (size 2 MB), and `mprz` (pmsg zone) starts at `0xa0200000` (size 2 MB).
-  - Shim implementation rewritten: ONE zone only at `0xa0000000` (size 0x200000, capacity 0x1ffff4 bytes). Header (`sig = 0x43474244` / 'DBGC', `start = 0`, `size = 0`) initialized at boot, appending lines and updating `size = start`.
-  - All writes to `0xa03fd000` and duplicate dump buffers completely removed.
-  - All `/dev/mem` references completely removed across documentation.
-  - Channel marked `UNVERIFIED` until verified on hardware.
-- **Cache Maintenance & MMU State**:
-  - `clean_and_invalidate_range()` added: executes `dc civac` over the range followed by `dsb sy` to Point of Coherency (PoC).
-  - Executed after all framebuffer drawing operations (`con_cls`, `con_draw_test_pattern`, text rows, and final full screen flush) and after each pstore append.
-  - Displayed `SCTLR_EL1` M (bit 0) and C (bit 2) bits on-screen and in log.
-  - MMU-on condition documented: If `SCTLR_EL1.M == 1` and FB or `0xa0000000` are unmapped, translation fault would occur; ABL enters with MMU off per arm64 boot protocol; if non-compliant bootloader enters with MMU on, MMU must be disabled (`sctlr_el1 &= ~1; tlbi vmalle1; dsb sy; isb`) for flat physical addressing.
-- **DTB Comparison & Selection**:
-  - Single DTB in `inputs/recovery_test.img` (514,758 bytes) vs Stock DTB #18 in `backup/boot.img` (614,667 bytes):
-    - `qcom,msm-id`: identical `<0x13d 0x0>` (SDM660).
-    - `qcom,board-id`: identical `<0x20008 0x0>` (lavender F7A).
-    - `qcom,pmic-id`: identical `<0x1001b 0x101011a 0x0 0x0 0x1001b 0x201011a 0x0 0x0 0x1001b 0x102001a 0x0 0x0>`.
-  - Decision: Append single DTB from `inputs/recovery_test.img`. It is the proven single-DTB blob that booted from RAM on this physical phone via `fastboot boot`.
-- **Toolchain & Build Results**:
-  - Host toolchain installed in WSL: `gcc-aarch64-linux-gnu` (Ubuntu 15.2.0), `binutils-aarch64-linux-gnu` (GNU ld 2.46), `python3` (3.14.4).
-  - Build script `shim/build_stage0.sh` executed cleanly (zero warnings with `-Wall -Wextra`).
-  - Relocation check: **0 ABS64 relocations** (fully link-agnostic & PC-relative).
-  - Raw Stage 0 Image size: 81,920 bytes (80 KB).
-  - `out/Image-dtb` size: 596,678 bytes.
-  - Two image variants built:
-    - `out/stage0-boot.img` (Header v0, `ramdisk_size = 0`): 602,112 bytes, SHA-256: `b8407ad5401b935124b9e95c2a63badb7fb7f61c993214db1a06d1ad91f80e23`.
-    - `out/stage0-boot-ramdisk.img` (Header v0, dummy cpio.gz `ramdisk_size = 44`): 606,208 bytes, SHA-256: `68d5fc31a68e4b842e54a7e5b0cb6bf1014b86b61e086ec12f880e8981f7c179`.
-- **Runbook Deliverable**:
-  - Full `docs/lavender/STAGE0_RUNBOOK.md` updated with preconditions (battery >50%, fastboot connected, backups verified), boot commands, refusal symptoms, on-screen ASCII layout, photography guide, outcome table, recovery procedure (10-15s Power hold), fastboot recovery combo (`Power + Volume Down`, marked `UNVERIFIED`), pstore readback via recovery image, and mandatory privacy redaction warning.
+- **Status**: Stage 0 updated per review: added gzip image variants, EL2 regime & VBAR_EL2 handling, ESR/FAR panic display, non-intrusive MMU warning, write audit, and runbook corrections. Zero XNU patches, zero eMMC/storage code, zero pushes, no device access by agent.
+- **Boot Image Variants (4 Variants Built)**:
+  - `out/stage0-boot-gz-ramdisk.img`: 532,480 bytes, SHA-256 `6a77c5112e6b7eb307af5e08e750ec06d2031b7ee23ca8792455163c9818473a` (Recommended #1: closest to recovery template)
+  - `out/stage0-boot-gz.img`: 528,384 bytes, SHA-256 `0ce91ab7048c26f9e761129de85d90223b424286f5893ed20378d73d2789a2b4`
+  - `out/stage0-boot-ramdisk.img`: 610,304 bytes, SHA-256 `80a6a7107b2c98259340fb4dc77e7035325bac3fdea5f0fb3e1cf31ab7358a8a`
+  - `out/stage0-boot.img`: 606,208 bytes, SHA-256 `c5ab7a625cf5a80545af84eb9cbf159b34166f8b786b4d322deac01f05a77b47`
+- **DTB Discovery in ABL**:
+  - Gzip variants: ABL decompresses gzip payload, locates appended DTB directly after consumed compressed stream (or scans for `\xd0\x0d\xfe\xed`), matches `msm-id 0x13d` and `board-id 0x20008`, and passes address in `x0`.
+  - Raw variants: ABL reads ARM64 header `image_size` field at offset 0x10, locates appended DTB at that offset (or scans for `\xd0\x0d\xfe\xed`), and passes address in `x0`.
+- **Stack & Exception Architecture**:
+  - `sp` set in `start.S` to `_stack_top` (`_bss_end + 32KB` inside image memory). Address is completely safe: not in firmware memory, not on appended DTB.
+  - `VBAR_EL2` installed if `CurrentEL == 2`, `VBAR_EL1` if `CurrentEL == 1`.
+  - `exc_handler` prints ESR, FAR, ELR for active EL to maroon screen and writes all to pstore.
+- **MMU Policy**:
+  - Zero automatic MMU or cache disable in `start.S`.
+  - Active regime printed (`EL1&0` vs `EL2`). Active SCTLR displayed.
+  - If SCTLR M or C is set at entry, prints warning and continues with cache maintenance by VA (`dc civac` + `dsb sy`).
+- **Write Audit**:
+  - Written memory addresses: Framebuffer (`0x9d400000 - 0x9dda47ff`), Pstore (`0xa0000000 - 0xa01fffff`), Stack (`_stack_top - 32KB`), `.data`/`.bss` (`_head + 0x4020 - 0x4070`).
+  - Written system registers: `daifset #0xf`, `spsel #1`, `vbar_el1`/`vbar_el2`.
+  - Zero other MMIO accesses. Zero SMC, HVC, SVC.
+- **Commit Hygiene**:
+  - `.gitignore` updated with `*.dtb` and `*.dis`.
+  - No `.img`, `.dtb`, or `out/` files tracked.
+- **Next Concrete Action**:
+  - Await user approval of updated Stage 0 runbook and deliverables before hardware test.
 - **Inventory of UNKNOWN / UNVERIFIED**:
   1. Pixel format in DRAM (3 bpp vs 4 bpp): `UNVERIFIED` (Stage 0 decides).
   2. Pstore recovery parser compatibility: `UNVERIFIED` (Stage 0 decides).

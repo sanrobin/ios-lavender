@@ -32,12 +32,21 @@ extern struct boot_info stage0_boot_info;
 void exc_handler(int slot, uint64_t *regs)
 {
 	(void)regs;
+	uint64_t el = (rsr("CurrentEL") >> 2) & 3;
 	con_clear(0x00800000U); /* Maroon panic screen */
 	con_str("PANIC", "UNEXPECTED EARLY EXCEPTION TRAP");
 	con_hex("SLOT", (uint64_t)slot);
-	con_hex("FAR_EL1", rsr("far_el1"));
-	con_hex("ESR_EL1", rsr("esr_el1"));
-	con_hex("ELR_EL1", rsr("elr_el1"));
+	con_hex("EXCEPTION EL", el);
+	if (el == 2) {
+		con_hex("FAR_EL2", rsr("far_el2"));
+		con_hex("ESR_EL2", rsr("esr_el2"));
+		con_hex("ELR_EL2", rsr("elr_el2"));
+	} else {
+		con_hex("FAR_EL1", rsr("far_el1"));
+		con_hex("ESR_EL1", rsr("esr_el1"));
+		con_hex("ELR_EL1", rsr("elr_el1"));
+	}
+	con_flush_fb();
 	for (;;) {
 		__asm__ volatile("wfe");
 	}
@@ -71,7 +80,14 @@ void stage0_main(uintptr_t dtb_from_abl)
 	/* 6. CPU Identification & Control Registers */
 	uint64_t el = (rsr("CurrentEL") >> 2) & 3;
 	uint64_t daif = rsr("DAIF");
-	uint64_t sctlr = rsr("SCTLR_EL1");
+	uint64_t sctlr;
+	if (el == 2) {
+		sctlr = rsr("SCTLR_EL2");
+		con_str("REGIME", "EL2 (HYPERVISOR REGIME)");
+	} else {
+		sctlr = rsr("SCTLR_EL1");
+		con_str("REGIME", "EL1&0 (KERNEL/USER REGIME)");
+	}
 	uint64_t midr = rsr("MIDR_EL1");
 	uint64_t mpidr = rsr("MPIDR_EL1");
 	uint64_t mmfr0 = rsr("ID_AA64MMFR0_EL1");
@@ -83,8 +99,11 @@ void stage0_main(uintptr_t dtb_from_abl)
 	uint32_t sctlr_c = (uint32_t)((sctlr >> 2) & 1);  /* Bit 2: Data cache enable */
 
 	con_hex2("CPU EL/D", "EL", (uint32_t)el, "DAIF", (uint32_t)daif);
-	con_hex2("CPU CTRL", "SCTLR", (uint32_t)sctlr, "MPIDR", (uint32_t)mpidr);
+	con_hex2("CPU CTRL", (el == 2) ? "SCTLR_EL2" : "SCTLR_EL1", (uint32_t)sctlr, "MPIDR", (uint32_t)mpidr);
 	con_hex2("SCTLR BITS", "M (MMU)", sctlr_m, "C (Cache)", sctlr_c);
+	if (sctlr_m || sctlr_c) {
+		con_str("WARNING", "MMU/CACHE ON AT ENTRY - MAINTAINING BY VA");
+	}
 	con_hex2("CPU ID", "MIDR", (uint32_t)midr, "TGran16", tgran16);
 	con_hex2("CPU ISAR", "ISAR0", (uint32_t)isar0, "ISAR1", (uint32_t)isar1);
 	con_skip();
