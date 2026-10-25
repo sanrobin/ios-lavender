@@ -23,6 +23,8 @@
 #define PSTORE_SIZE	0x00200000UL	/* 2 MB console zone (matches recovery kernel) */
 #define PSTORE_CAPACITY	(PSTORE_SIZE - 12UL) /* Header takes 12 bytes */
 
+#define MAX_COLS	43
+
 extern int con_bpp;
 extern volatile uint8_t *con_fb_base;
 
@@ -31,7 +33,9 @@ void con_clear(uint32_t bg);
 void con_skip(void);
 void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);
-void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb);
+void con_hex64(const char *label, uint64_t v);
+void con_hex32(const char *label, uint32_t v);
+void con_hex2(const char *label, const char *a, uint64_t va, const char *b, uint64_t vb);
 void con_draw_test_pattern(void);
 void con_hexdump_64(const char *label, uintptr_t addr);
 void con_flush_fb(void);

@@ -208,6 +208,14 @@ static void flush_row(int r)
 				   (uintptr_t)con_fb_base + y_end * stride);
 }
 
+static int str_len(const char *s)
+{
+	int len = 0;
+	while (s[len])
+		len++;
+	return len;
+}
+
 void con_skip(void)
 {
 	pstore_write("\n");
@@ -216,17 +224,26 @@ void con_skip(void)
 
 void con_str(const char *label, const char *s)
 {
-	put_str(0, label, YELLOW);
-	put_str(LABEL_COLS, s, WHITE);
-	flush_row(row);
 	pstore_write(label);
 	pstore_write(": ");
 	pstore_write(s);
 	pstore_write("\n");
+
+	int col = put_str(0, label, YELLOW);
+	col = col < LABEL_COLS ? LABEL_COLS : col + 1;
+	while (*s) {
+		if (col >= MAX_COLS) {
+			flush_row(row);
+			row++;
+			col = LABEL_COLS;
+		}
+		put_char(col++, *s++, WHITE);
+	}
+	flush_row(row);
 	row++;
 }
 
-void con_hex(const char *label, uint64_t v)
+void con_hex64(const char *label, uint64_t v)
 {
 	char buf[19];
 	buf[0] = '0';
@@ -235,17 +252,28 @@ void con_hex(const char *label, uint64_t v)
 	con_str(label, buf);
 }
 
-void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb)
+void con_hex32(const char *label, uint32_t v)
 {
-	char buf_a[11], buf_b[11];
-	buf_a[0] = '0'; buf_a[1] = 'x';
-	fmt_hex(buf_a + 2, va, 8);
+	char buf[11];
+	buf[0] = '0';
+	buf[1] = 'x';
+	fmt_hex(buf + 2, v, 8);
+	con_str(label, buf);
+}
 
-	int col = put_str(0, label, YELLOW);
-	col = col < LABEL_COLS ? LABEL_COLS : col + 1;
-	col = put_str(col, a, YELLOW);
-	col = put_str(col, "=", YELLOW);
-	col = put_str(col, buf_a, WHITE);
+void con_hex(const char *label, uint64_t v)
+{
+	con_hex64(label, v);
+}
+
+void con_hex2(const char *label, const char *a, uint64_t va, const char *b, uint64_t vb)
+{
+	char buf_a[19], buf_b[19];
+	buf_a[0] = '0'; buf_a[1] = 'x';
+	if (va > 0xffffffffULL)
+		fmt_hex(buf_a + 2, va, 16);
+	else
+		fmt_hex(buf_a + 2, va, 8);
 
 	pstore_write(label);
 	pstore_write(": ");
@@ -253,17 +281,35 @@ void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint
 	pstore_write("=");
 	pstore_write(buf_a);
 
+	int col = put_str(0, label, YELLOW);
+	col = col < LABEL_COLS ? LABEL_COLS : col + 1;
+	col = put_str(col, a, YELLOW);
+	col = put_str(col, "=", YELLOW);
+	col = put_str(col, buf_a, WHITE);
+
 	if (b) {
 		buf_b[0] = '0'; buf_b[1] = 'x';
-		fmt_hex(buf_b + 2, vb, 8);
-		col = put_str(col + 1, b, YELLOW);
-		col = put_str(col, "=", YELLOW);
-		put_str(col, buf_b, WHITE);
+		if (vb > 0xffffffffULL)
+			fmt_hex(buf_b + 2, vb, 16);
+		else
+			fmt_hex(buf_b + 2, vb, 8);
 
 		pstore_write(" ");
 		pstore_write(b);
 		pstore_write("=");
 		pstore_write(buf_b);
+
+		int need = 1 + str_len(b) + 1 + str_len(buf_b);
+		if (col + need > MAX_COLS) {
+			flush_row(row);
+			row++;
+			col = LABEL_COLS;
+		} else {
+			col = put_str(col, " ", WHITE);
+		}
+		col = put_str(col, b, YELLOW);
+		col = put_str(col, "=", YELLOW);
+		put_str(col, buf_b, WHITE);
 	}
 	flush_row(row);
 	pstore_write("\n");

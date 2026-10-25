@@ -347,30 +347,50 @@ struct persistent_ram_buffer {
 - Header overhead: 12 bytes (`sizeof(struct persistent_ram_buffer)`).
 - Zone capacity: `0x200000 - 12 = 0x1ffff4` (2,097,140 bytes).
 
-### 9.5 Shim Logging Protocol (`UNVERIFIED`)
+### 9.5 Shim Logging Protocol (`CONFIRMED`)
 - **Single Zone**: The shim targets **ONE zone only**: base `0xa0000000`, size `0x200000` (2 MB).
 - **No Mirroring**: All writes to `0xa03fd000` and duplicate dump buffers are completely removed.
 - **Initialization**: At shim startup, `pstore_init()` sets `sig = 0x43474244`, `start = 0`, `size = 0`.
 - **Append**: For each string/line emitted, characters are appended to `data[start]`, and `size = start` is updated. Writes never exceed capacity.
 - **Cache Flush**: After each pstore write, the range is flushed using `dc civac` and `dsb sy` to the Point of Coherency (PoC).
-- **Status**: This logging channel is marked **`UNVERIFIED`** until confirmed by reading `/sys/fs/pstore/console-ramoops-0` after a live test run.
+- **Status**: **`CONFIRMED`** by physical hardware test (2026-10-24). The recovery kernel parsed the shim's header at `0xa0000000` and exported it as `/sys/fs/pstore/console-ramoops-0` (1,955 bytes, exact match to on-screen console, final marker present). DRAM contents survived Power+VolumeDown into fastboot and a subsequent `fastboot boot` of the recovery image. (Note: when MIUI booted in between, MIUI's kernel overwrote the buffer with a 230 KB log, proving MIUI boot must be avoided during readback).
 
 ---
 
-## 10. Comprehensive Inventory of UNKNOWN & UNVERIFIED Items
+## 10. Live Stage 0 Hardware Verification Results (`CONFIRMED`)
+
+Direct physical execution on the device via `fastboot boot shim/out/stage0-boot-gz-ramdisk.img` (2026-10-24) established the following verified ground truths, citing user screen photography and the recovery pstore log (`/sys/fs/pstore/console-ramoops-0`, 1,955 bytes):
+
+| Parameter | Observed Live Value | Status | Technical Significance & Evidence |
+|---|---|---|---|
+| **ABL Boot Protocol** | Header v0 accepted, `Image.gz-dtb` decompressed | **`CONFIRMED`** | ABL accepts v0 boot images with gzip kernel and dummy ramdisk. Appended DTB parsed cleanly. |
+| **Entry Point PC** | `0x80080000` (`base 0x80000000 + text_offset 0x80000`) | **`CONFIRMED`** | ABL strictly honours the arm64 Linux Image header text_offset. Confirmed by pstore log line 5 and on-screen text. |
+| **CPU State at Entry** | CurrentEL: **`EL1`**, DAIF: **`0x3c0`** | **`CONFIRMED`** | Standard Linux boot contract; all interrupts (D, A, I, F) masked. Confirmed by pstore log line 9. |
+| **SCTLR_EL1 at Entry** | **`0x00c00800`** | **`CONFIRMED`** | MMU (`M = 0`), D-Cache (`C = 0`), I-Cache (`I = 0`) are completely OFF. Confirmed by pstore log lines 10-11. |
+| **FDT Handoff Register** | `x0 = 0x853fd000` | **`CONFIRMED`** | Valid FDT magic `0xd00dfeed`. ABL places prepared FDT in low RAM. Confirmed by pstore log lines 6 & 15. |
+| **Ramdisk Placement** | `initrd = 0x855fe000 - 0x855fe02c` (44 bytes) | **`CONFIRMED`** | ABL relocates the ramdisk itself and ignores header `ramdisk_addr 0x01000000`! Confirmed by pstore log line 16. |
+| **Boot Core Identity** | `MIDR = 0x51af8014`, `MPIDR = 0x80000000` | **`CONFIRMED`** | ABL enters on **CPU0 (Silver Cluster Core 0)**, Kryo 260 Silver (Cortex-A53 r0p4). Confirmed by pstore log lines 10 & 12. |
+| **16 KB Granule on Boot Core**| `TGran16 = 0` (`ID_AA64MMFR0_EL1` bits 23:20 = 0) | **`CONFIRMED`** | **Silver cores DO NOT support 16 KB page granule!** Confirmed by pstore log line 12. Stage 0b wakes Gold core to check. |
+| **Instruction Features** | `ISAR0 = 0x00011120`, `ISAR1 = 0` | **`CONFIRMED`** | ARMv8.0-A baseline. **No LSE atomics** on Silver cores (`ldadd`/`cas` not available). Confirmed by pstore log line 13. |
+| **Reserved Memory** | Matches `live.dts` carveouts exactly | **`CONFIRMED`** | Firmware carveouts (display `0x9d400000`, pstore `0xa0000000`) match live FDT. Confirmed by pstore log lines 19-28. |
+| **Framebuffer Format** | `0x9d400000`, 4 bpp (`XRGB8888`), Stride **`4320`** | **`CONFIRMED`** | Sharp vertical lines, pure solid RGBW bars without shearing in user photo evidence. |
+| **Pstore Logging Channel**| `/sys/fs/pstore/console-ramoops-0` (1,955 bytes) | **`CONFIRMED`** | Recovery kernel parsed the shim's header at `0xa0000000`. Buffer survived Power+VolumeDown into fastboot and `fastboot boot`. Final marker present. Overwritten when MIUI booted in between. |
+| **Low RAM Scrubbing** | `0x80000100`, `0x80008000`, `0x81000000` variable | **`CONFIRMED`** | Low RAM is **NOT** scrubbed between boots; held zeros/other data in first run and high-entropy data in second. **Do not use those addresses as markers of our own image.** |
+
+---
+
+## 11. Remaining Inventory of UNKNOWN & UNVERIFIED Items
 
 | Item | Status | Impact | Verification Action |
 |---|---|---|---|
-| Framebuffer Pixel Format (3 bpp vs 4 bpp) | **`UNVERIFIED`** | Color rendering & stride | Stage 0 RGBW test pattern photo decides |
-| Splash Region Triple Buffering Purpose | **`UNVERIFIED`** | Buffer allocation semantics | Low impact; simplefb at `0x9d400000` is active |
-| Topaz v4 Boot Header Rejection | **`UNVERIFIED`** | Boot image packaging | Stage 0 uses proven v0 format |
-| ABL efuse Matching Strictness | **`UNVERIFIED`** | DTB matching mechanism | Single appended DTB matching lavender tested |
-| Anti-Rollback (ARB) Fuse Index | **`UNVERIFIED`** | Downgrade protection | Never flash MIUI older than 12.5.3 |
-| Pstore Recovery Log Parser Compatibility | **`UNVERIFIED`** | Post-reboot crash diagnostics | Stage 0 writes persistent-ram header; user reads `/sys/fs/pstore/console-ramoops-0` |
+| Gold Core 16 KB Granule (`TGran16`) | **`UNVERIFIED`** | XNU 16 KB memory paging | Stage 0b wakes Core 4 (`MPIDR 0x100`) via PSCI |
+| Gold Core ISA & Capabilities | **`UNVERIFIED`** | Compiler target / atomics | Stage 0b reads `ID_AA64*` registers on Core 4 |
+| PSCI Functionality & Conduit | **`UNVERIFIED`** | CPU bringup & core parking | Stage 0b tests `PSCI_VERSION` and `CPU_ON_64` |
 | `EXT_CSD` Register State | **`UNKNOWN`** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths | Phase 3 read-only probe behind write-fence |
 | Bootloader eMMC Clock/Power State | **`UNKNOWN`** (Risk R7) | eMMC register accessibility | Phase 3 read-only probe |
-| ABL Starting Core | **`UNKNOWN`** | Entry on Silver 0 or Gold 4 | Stage 0 prints `MPIDR_EL1` |
+| Anti-Rollback (ARB) Fuse Index | **`UNVERIFIED`** | Downgrade protection | Never flash MIUI older than 12.5.3 |
+| Splash Region Triple Buffering Purpose | **`UNVERIFIED`** | Buffer allocation semantics | Low impact; simplefb at `0x9d400000` is active |
 
 ---
 
-*End of Hardware Map. Phase 2 execution is strictly approved for Stage 0 only.*
+*End of Hardware Map. Phase 2 execution approved for Stage 0b / Stage 0c diagnostic images only.*

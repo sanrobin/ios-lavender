@@ -28,6 +28,7 @@ boot.img
 *serial*
 *imei*
 *mac*
+*.log
 
 # third-party/Apple sources fetched for reading
 research/

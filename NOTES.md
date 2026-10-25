@@ -2,49 +2,67 @@
 
 ## Agent handoff / active work (2026-10-23, latest)
 
-### >>> UPDATE 2026-10-24: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Stage 0 Review Revisions & Build <<<
+### >>> UPDATE 2026-10-25: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Stage 0 Confirmed, Stage 0b & 0c Built, HackiOS Analysis <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
-- **Status**: Stage 0 updated per review: added gzip image variants, EL2 regime & VBAR_EL2 handling, ESR/FAR panic display, non-intrusive MMU warning, write audit, and runbook corrections. Zero XNU patches, zero eMMC/storage code, zero pushes, no device access by agent.
-- **Boot Image Variants (4 Variants Built)**:
-  - `out/stage0-boot-gz-ramdisk.img`: 532,480 bytes, SHA-256 `6a77c5112e6b7eb307af5e08e750ec06d2031b7ee23ca8792455163c9818473a` (Recommended #1: closest to recovery template)
-  - `out/stage0-boot-gz.img`: 528,384 bytes, SHA-256 `0ce91ab7048c26f9e761129de85d90223b424286f5893ed20378d73d2789a2b4`
-  - `out/stage0-boot-ramdisk.img`: 610,304 bytes, SHA-256 `80a6a7107b2c98259340fb4dc77e7035325bac3fdea5f0fb3e1cf31ab7358a8a`
-  - `out/stage0-boot.img`: 606,208 bytes, SHA-256 `c5ab7a625cf5a80545af84eb9cbf159b34166f8b786b4d322deac01f05a77b47`
-- **DTB Discovery in ABL**:
-  - Gzip variants: ABL decompresses gzip payload, locates appended DTB directly after consumed compressed stream (or scans for `\xd0\x0d\xfe\xed`), matches `msm-id 0x13d` and `board-id 0x20008`, and passes address in `x0`.
-  - Raw variants: ABL reads ARM64 header `image_size` field at offset 0x10, locates appended DTB at that offset (or scans for `\xd0\x0d\xfe\xed`), and passes address in `x0`.
-- **Stack & Exception Architecture**:
-  - `sp` set in `start.S` to `_stack_top` (`_bss_end + 32KB` inside image memory). Address is completely safe: not in firmware memory, not on appended DTB.
-  - `VBAR_EL2` installed if `CurrentEL == 2`, `VBAR_EL1` if `CurrentEL == 1`.
-  - `exc_handler` prints ESR, FAR, ELR for active EL to maroon screen and writes all to pstore.
-- **MMU Policy**:
-  - Zero automatic MMU or cache disable in `start.S`.
-  - Active regime printed (`EL1&0` vs `EL2`). Active SCTLR displayed.
-  - If SCTLR M or C is set at entry, prints warning and continues with cache maintenance by VA (`dc civac` + `dsb sy`).
-- **Write Audit**:
-  - Written memory addresses: Framebuffer (`0x9d400000 - 0x9dda47ff`), Pstore (`0xa0000000 - 0xa01fffff`), Stack (`_stack_top - 32KB`), `.data`/`.bss` (`_head + 0x4020 - 0x4070`).
-  - Written system registers: `daifset #0xf`, `spsel #1`, `vbar_el1`/`vbar_el2`.
-  - Zero other MMIO accesses. Zero SMC, HVC, SVC.
-- **Commit Hygiene**:
-  - `.gitignore` updated with `*.dtb` and `*.dis`.
-  - No `.img`, `.dtb`, or `out/` files tracked.
-- **Next Concrete Action**:
-  - Await user approval of updated Stage 0 runbook and deliverables before hardware test.
+- **Milestone Reached**:
+  1. **Stage 0 Live Hardware Verified (`CONFIRMED`)**:
+     - Booted via `fastboot boot shim/out/stage0-boot-gz-ramdisk.img`.
+     - Entry PC: `0x80080000` (ABL honours arm64 text_offset `0x80000`, v0 header accepted).
+     - Regime: EL1, DAIF `0x3c0`, SCTLR_EL1 `0x00c00800` (MMU=0, D-cache=0, I-cache=0).
+     - FDT handoff: `x0 = 0x853fd000` (valid FDT magic `0xd00dfeed`).
+     - Ramdisk placement: `0x855fe000 - 0x855fe02c` (44 bytes); ABL places ramdisk dynamically and ignores header `ramdisk_addr 0x81000000`.
+     - Boot core: MIDR `0x51af8014`, MPIDR `0x80000000` (CPU0, Silver cluster, Kryo 260 Silver / Cortex-A53 r0p4).
+     - 16 KB Granule: `TGran16 = 0` (**Silver core does NOT support 16 KB pages!**).
+     - ISAR: ISAR0 `0x00011120`, ISAR1 `0` (ARMv8.0-A baseline, no LSE atomics).
+     - Framebuffer: `0x9d400000`, 4 bpp (`XRGB8888`), Stride `4320` confirmed by sharp vertical grid and solid RGBW bars in user photos.
+     - Pstore readback: Recovery kernel parsed the 2 MB ramoops buffer at `0xa0000000` as `/sys/fs/pstore/console-ramoops-0` (1,955 bytes, exact match to on-screen console, final marker present). Survived Power+VolumeDown into fastboot and `fastboot boot inputs/recovery_test.img`. (MIUI boot overwrote the buffer with a 230 KB log, proving MIUI boot must be avoided during readback).
+     - Low RAM scrubbing: `0x80000100`, `0x80008000`, `0x81000000` held residual data in run 1 and high-entropy data in run 2, proving low RAM is **NOT** scrubbed between boots. Do not use these addresses as markers of our image.
+  2. **Stage 0 Display Fixes**:
+     - Strict 43-column line wrapping in `console.c` (nothing runs past right edge).
+     - Full 64-bit MPIDR and SCTLR cache bit printed.
+     - Cell-aware FDT memory parsing (`#address-cells` & `#size-cells`), ensuring Bank 1 reads `0x0000000100000000` instead of `0x0`.
+  3. **Stage 0b Built as Separate Image (`out/stage0b-boot-*.img`)**:
+     - Boot core registers: `ID_AA64PFR0_EL1`, `ID_AA64MMFR0/1/2_EL1` (decodes PARange, TGran4/16/64), `CTR_EL0`, `CLIDR_EL1`, `CNTFRQ_EL0`, `CNTVCT_EL0` twice (proving timer runs).
+     - FDT & PSCI probe: parses `/psci` (compatible, method) and `/cpus/cpu@*` nodes; calls `PSCI_VERSION` (`0x84000000`) via detected conduit (`smc #0`).
+     - Gold core bringup: ONE `CPU_ON_64` (`0xC4000003`) call for `cpu@100` (`reg = 0x100`). Secondary entry (`secondary_entry`) configures independent stack (`_sec_stack_top`), sets VBAR for active EL (EL1 or EL2), reads CurrentEL, MIDR, MPIDR, MMFR0/1/2 (testing `TGran16`), ISAR0/1, SCTLR, writes to shared struct using aligned plain stores only (Device memory rule, MMU off), cleans to PoC (`dc civac` + `dsb sy`), sends `sev`, and parks in `wfe`.
+     - Bounded timeout: Primary waits up to ~3 seconds using `CNTVCT_EL0` (never hangs indefinitely).
+     - Progress markers: `[0B:1]`, `[0B:2]`, `[0B:3]`, `=== STAGE 0B DONE ===`.
+     - Allowed SMC audit: ONLY `PSCI_VERSION` and `CPU_ON_64` (2 SMC, 2 HVC, 0 SVC, 0 exclusive instructions).
+     - Stage 0b Images (Built & Verified):
+       - `out/stage0b-boot-gz-ramdisk.img`: 532,480 bytes | SHA-256 `a32b430b92d0ca7b441b5f40b4bec4b75624cdbd22b45f71bacb24256687bfd9` (Recommended #1)
+       - `out/stage0b-boot-gz.img`: 528,384 bytes | SHA-256 `325abcd4b71272052afd7d1773108fcf032213f0a78cc84e622707fb14e76b11`
+       - `out/stage0b-boot-ramdisk.img`: 647,168 bytes | SHA-256 `f6ec4e1263824ba8020568d118dca87a4e9ec10944cf19c5ef50b253edaab570`
+       - `out/stage0b-boot.img`: 643,072 bytes | SHA-256 `bb938c265f410f73d008fdac114fd0bdd4dde66e4bce3b5409b4ce6830c1bad9`
+  4. **Stage 0c Built as Separate Image (`out/stage0c-boot-*.img`)**:
+     - Generates uncommitted 20 MB dummy ramdisk (`out/ramdisk_20m.img`, 20,971,520 bytes) with known pattern.
+     - Inspects `linux,initrd-start/end` from `/chosen` and computes checksums of first and last 4 KB.
+     - Performs READ-ONLY scan in 4 KB steps (aligned 8-byte reads) for `"ANDROID!"` (`0x2144494F52444E41ULL`) across known-free ranges (`0x80000000-0x855FFFFF`, `0x88F00000-0x8ABFFFFF`, `0x95000000-0x9D3FFFFF`, `0x9F700000-0x9F8FEFFF`). Zero writes, zero touches to reserved-memory.
+     - Disassembly audit: 0 SMC, 0 HVC, 0 SVC, 0 exclusive instructions, 0 ABS64 relocations.
+     - Stage 0c Images (Built & Verified):
+       - `out/stage0c-boot-gz-ramdisk.img`: 21,499,904 bytes | SHA-256 `a4eb9bd00b47102c7373e6791a127a6ec369ef550afc95a3a828de71e2d73cfe`
+       - `out/stage0c-boot-gz.img`: 528,384 bytes | SHA-256 `4cf1c0296dbcf5943478b57c7324fcdbf28161956a07f2b2cfbeef940aaac9ee`
+       - `out/stage0c-boot-ramdisk.img`: 21,594,112 bytes | SHA-256 `c34dd2b88a8ba0dec2506d9d548388e3d38e607da2edd9634232b70cd5f0b506`
+       - `out/stage0c-boot.img`: 622,592 bytes | SHA-256 `0578c44ef7463efc6c4af44cd45c24d7f7356f514a320b4e7423fcd5191d8a7e`
+  5. **HackiOS Research Completed (`docs/lavender/HACKIOS_COMPARISON.md`)**:
+     - Deep-dive into boot chain, `bootcpu=` parsing, `small_cores` SMT scheduling in XNU, 16 KB page granule constraints, payload placement at `0xF0000000`, resident fastboot USB server in UEFI.
+     - Checked Mu-Silicium: `lavenderPkg` exists in Project-Silicium (display, storage, buttons working; USB host/device unstable).
+     - Recommendation: Route C (Hybrid) - retain bare-metal boot shim for bring-up, adopt HackiOS SMT scheduling and Linux theos/clang build framework.
 - **Inventory of UNKNOWN / UNVERIFIED**:
-  1. Pixel format in DRAM (3 bpp vs 4 bpp): `UNVERIFIED` (Stage 0 decides).
-  2. Pstore recovery parser compatibility: `UNVERIFIED` (Stage 0 decides).
-  3. Fastboot direct recovery key combo (`Power + Volume Down`): `UNVERIFIED`.
-  4. ABL entry core (Silver 0 vs Gold 4): `UNKNOWN` (Stage 0 prints MPIDR).
-  5. Topaz v4 header rejected: `UNVERIFIED`.
-  6. ABL matches DTBs against fuses: `UNVERIFIED`.
-  7. ARB 4: `UNVERIFIED`.
-  8. Splash region triple buffering: `UNVERIFIED`.
-  9. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
-  10. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
+  1. Gold Core 16 KB Granule (`TGran16`): `UNVERIFIED` (Stage 0b decides).
+  2. Gold Core ISA & Capabilities: `UNVERIFIED` (Stage 0b decides).
+  3. PSCI Functionality & Conduit: `UNVERIFIED` (Stage 0b decides).
+  4. Large Ramdisk Ingestion by ABL: `UNVERIFIED` (Stage 0c decides).
+  5. Boot Image Buffer RAM Location: `UNKNOWN` (Stage 0c decides).
+  6. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
+  7. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
+  8. Anti-Rollback (ARB) Fuse Index: `UNVERIFIED`.
 - **Next Concrete Action**:
-  - Present full report and `STAGE0_RUNBOOK.md` text to user for review before any hardware execution.
-  - User tests `stage0-boot.img` (or `stage0-boot-ramdisk.img`) via `fastboot boot` and reports back with filled `TEST_LOG_TEMPLATE`.
+  - User runs Stage 0b via `fastboot boot shim/out/stage0b-boot-gz-ramdisk.img`.
+  - Capture photo of on-screen diagnostic results.
+  - Reboot to fastboot via continuous Power + VolumeDown hold, boot recovery, and pull `stage0b_ramoops.log`.
+  - Report back with filled `TEST_LOG_TEMPLATE` (Stage 0b).
+
 
 
 ### >>> UPDATE 2026-10-21: Port to Xiaomi Redmi Note 7 (lavender, SDM660) - Phase 0 Complete & Verified <<<

@@ -201,43 +201,170 @@ adb shell cat /sys/fs/pstore/console-ramoops-0 > stage0_ramoops.log
 
 ---
 
-## 9. TEST_LOG_TEMPLATE (To Fill After Hardware Run)
+## 9. Stage 0 Live Hardware Execution Report (`CONFIRMED`)
 
-Copy and fill this template for your report back:
+- **Execution Date**: 2026-10-24
+- **Image Variant Tested**: `shim/out/stage0-boot-gz-ramdisk.img` (532,480 bytes)
+- **Host-side fastboot result**: `PASS` (Image sent and booted via temporary RAM boot).
+- **Visual Inspection (Photos)**:
+  - Top Color Bars (Red/Green/Blue/White): **Pure, solid, uniform colors across the entire 1080px panel**.
+  - Alignment Grid: **Razor-sharp vertical lines spaced exactly 40px apart**, zero diagonal shearing.
+  - Visual format conclusion: **`CONFIRMED 4 bpp XRGB8888 (stride 4320)`**.
+- **Diagnostic Register Measurements (Screen & Pstore Log)**:
+  - `ENTRY PC`: `0x0000000080080000` (ABL honours arm64 Image text_offset `0x80000`).
+  - `x0 (FDT pointer)`: `0x853FD000` (valid FDT magic `0xd00dfeed`).
+  - `x1`: `0x00000000` | `x2`: `0x00000000` | `x3`: `0x00000000`
+  - `CurrentEL`: `EL1` (Kernel regime).
+  - `REGIME`: `EL1&0 (KERNEL/USER REGIME)`
+  - `DAIF`: `0x000003C0` (all interrupts D, A, I, F masked).
+  - `SCTLR_EL1`: `0x00C00800` (MMU `M = 0`, D-Cache `C = 0`, I-Cache `I = 0` are completely OFF).
+  - `MIDR_EL1`: `0x51AF8014` (Kryo 260 Silver, Cortex-A53 r0p4).
+  - `MPIDR_EL1`: `0x80000000` (CPU0, Silver cluster).
+  - `ID_AA64MMFR0_EL1`: `TGran16 = 0` (**16 KB page granule NOT supported on Silver core!**).
+  - `ID_AA64ISAR0_EL1`: `0x00011120` | `ID_AA64ISAR1_EL1`: `0x00000000` (ARMv8.0-A baseline, no LSE atomics).
+- **FDT Inspection**:
+  - `linux,initrd-start`: `0x855FE000` | `linux,initrd-end`: `0x855FE02C` (44 bytes). ABL places ramdisk dynamically in low RAM and ignores header `ramdisk_addr 0x81000000`.
+  - Reserved memory: exact match to `live.dts` carveouts (display `0x9D400000`, pstore `0xA0000000`).
+- **Pstore Recovery Channel**:
+  - Recovery kernel parsed the persistent ramoops buffer at `0xa0000000` as `/sys/fs/pstore/console-ramoops-0` (1,955 bytes).
+  - Memory survived `Power + VolumeDown` warm reboot into fastboot and `fastboot boot inputs/recovery_test.img`.
+- **Low RAM Scrubbing**:
+  - `0x80000100`, `0x80008000`, and `0x81000000` held residual data in run 1 and high-entropy data in run 2, proving low RAM is **NOT** scrubbed between boots. Do not use these addresses as markers of our image.
+
+---
+
+## 10. Stage 0b Runbook & Execution Protocol
+
+Stage 0b evaluates CPU capabilities on the performance cluster (Kryo 260 Gold / Cortex-A73 derivative) and probes PSCI CPU bringup:
+1. **Display fixes**: Strict 43-column wrapping (no text running past right edge), 64-bit MPIDR and cache bit, cell-aware FDT memory parsing (Bank 1 reads `0x0000000100000000`).
+2. **Boot core registers**: `ID_AA64PFR0_EL1`, `ID_AA64MMFR0/1/2_EL1` (decoding PARange, TGran4/16/64), `CTR_EL0`, `CLIDR_EL1`, `CNTFRQ_EL0`, and `CNTVCT_EL0` twice (proving timer runs).
+3. **PSCI probe**: Inspects `/psci` and `/cpus/cpu@*` nodes; calls `PSCI_VERSION` (`0x84000000`) via detected conduit (`smc #0`).
+4. **Gold core wake**: Issues ONE `CPU_ON_64` (`0xC4000003`) call for `cpu@100` (`reg = 0x100`). Secondary entry (`secondary_entry`) configures its own stack, sets VBAR, reads CurrentEL, MIDR, MPIDR, MMFR0/1/2 (checking `TGran16`), ISAR0/1, SCTLR, writes to shared struct using aligned stores (Device memory rule), cleans to PoC (`dc civac` + `dsb sy`), sends `sev`, and parks in `wfe`.
+5. **Bounded timeout**: Primary waits up to ~3 seconds using `CNTVCT_EL0` (never hangs indefinitely).
+6. **Progress markers**: Emits `[0B:1]`, `[0B:2]`, `[0B:3]`, and `=== STAGE 0B DONE ===`.
+
+### 10.1 Image Variants Available for Stage 0b
+
+| Priority | Image File | Payload | Ramdisk | Size (Bytes) | SHA-256 |
+|---|---|---|---|---|---|
+| **1 (TRY FIRST)** | **`shim/out/stage0b-boot-gz-ramdisk.img`** | `Image_0b.gz-dtb` | 44-byte dummy | 532,480 | `a32b430b92d0ca7b441b5f40b4bec4b75624cdbd22b45f71bacb24256687bfd9` |
+| **2** | **`shim/out/stage0b-boot-gz.img`** | `Image_0b.gz-dtb` | None | 528,384 | `325abcd4b71272052afd7d1773108fcf032213f0a78cc84e622707fb14e76b11` |
+| **3** | **`shim/out/stage0b-boot-ramdisk.img`** | Raw `Image-dtb_0b` | 44-byte dummy | 647,168 | `f6ec4e1263824ba8020568d118dca87a4e9ec10944cf19c5ef50b253edaab570` |
+| **4** | **`shim/out/stage0b-boot.img`** | Raw `Image-dtb_0b` | None | 643,072 | `bb938c265f410f73d008fdac114fd0bdd4dde66e4bce3b5409b4ce6830c1bad9` |
+
+### 10.2 HUMAN ONLY Execution Command
+
+Put the phone in Fastboot mode (Hold Volume Down + Power) and run:
+
+```powershell
+fastboot boot shim/out/stage0b-boot-gz-ramdisk.img
+```
+
+*(If refused by ABL, try `stage0b-boot-gz.img`, then `stage0b-boot-ramdisk.img`)*.
+
+### 10.3 What to Do on Specific Failure Modes
+
+1. **On TIMEOUT (`GOLD CORE STATUS: TIMEOUT`)**:
+   - The primary core waited ~3 seconds but the secondary core did not set the magic marker (`0x5354473042474c44`).
+   - Look at `CPU_ON_64 RET`:
+     - `0x00000000` (`PSCI_SUCCESS`): Firmware accepted the call, but the core failed to start or trapped in secondary entry. Inspect pstore log for any secondary exception.
+     - `0xFFFFFFFFFFFFFE` (`-2`, `PSCI_INVALID_PARAMETERS`): MPIDR affinity `0x100` rejected.
+     - `0xFFFFFFFFFFFFFF` (`-1`, `PSCI_NOT_SUPPORTED`): PSCI `CPU_ON_64` function ID not supported by ABL/firmware.
+   - Photograph the screen and proceed immediately to Pstore Readback (§10.4).
+2. **On a PANIC (Maroon Screen)**:
+   - Indicates an early exception trap was caught by the vector table.
+   - Note the displayed `FAR_ELx`, `ESR_ELx`, and `SLOT`.
+   - Hold Power + Volume Down into fastboot, boot recovery, and pull the log.
+3. **On Screen Blank / Unchanged**:
+   - Hold Power + Volume Down continuously until the orange FASTBOOT logo appears.
+   - Boot recovery (`fastboot boot inputs/recovery_test.img`) and check if `console-ramoops-0` exists. If it exists, the shim executed but display failed; if absent, ABL did not execute the image.
+
+### 10.4 Pstore Readback Protocol (CRITICAL RULES)
+
+> [!CAUTION]
+> 1. **NEVER let MIUI boot between the test and readback!** MIUI's kernel overwrites the 2 MB buffer at `0xa0000000`.
+> 2. **Pull into a NEW filename each time** (`stage0b_ramoops.log`).
+> 3. **Compare file size before opening**: expected size is a few kilobytes (~2–4 KB). If size is ~230 KB, MIUI booted and overwritten the buffer.
+> 4. **Grep for identifiers and NEVER paste grep output!**
+
+Steps:
+1. From the Stage 0b screen, **hold Power + Volume Down** until the orange FASTBOOT screen appears.
+2. Boot recovery:
+   ```powershell
+   fastboot boot inputs/recovery_test.img
+   ```
+3. Once booted into recovery, pull the log to a **new file**:
+   ```powershell
+   adb shell cat /sys/fs/pstore/console-ramoops-0 > stage0b_ramoops.log
+   ```
+4. Verify file size:
+   ```powershell
+   (Get-Item stage0b_ramoops.log).Length
+   ```
+   *(Expected: ~2,000 to ~4,000 bytes)*.
+5. Check for sensitive identifiers before inspecting or pasting:
+   ```powershell
+   Select-String -Path stage0b_ramoops.log -Pattern "serial|imei|mac|androidboot"
+   ```
+   *(Do NOT paste the output of this grep!)*
+
+---
+
+## 11. Stage 0c Overview & Prebuilt Artifacts
+
+Stage 0c is built and ready in `shim/out/` (to be executed after Stage 0b):
+- Generates a ~20 MB uncommitted dummy ramdisk with known pattern (`out/ramdisk_20m.img`).
+- Tests if ABL accepts large ramdisks and verifies placement in `/chosen`.
+- Computes checksum of first 4 KB and last 4 KB of the ramdisk.
+- Performs a READ-ONLY scan in 4 KB steps (aligned 8-byte reads) for `"ANDROID!"` (`0x2144494F52444E41ULL`) across known-free ranges (`0x80000000-0x855FFFFF`, `0x88F00000-0x8ABFFFFF`, `0x95000000-0x9D3FFFFF`, `0x9F700000-0x9F8FEFFF`).
+
+### Stage 0c Built Artifacts:
+- `out/stage0c-boot-gz-ramdisk.img`: 21,499,904 bytes | SHA-256: `a4eb9bd00b47102c7373e6791a127a6ec369ef550afc95a3a828de71e2d73cfe`
+- `out/stage0c-boot-gz.img`: 528,384 bytes | SHA-256: `4cf1c0296dbcf5943478b57c7324fcdbf28161956a07f2b2cfbeef940aaac9ee`
+- `out/stage0c-boot-ramdisk.img`: 21,594,112 bytes | SHA-256: `c34dd2b88a8ba0dec2506d9d548388e3d38e607da2edd9634232b70cd5f0b506`
+- `out/stage0c-boot.img`: 622,592 bytes | SHA-256: `0578c44ef7463efc6c4af44cd45c24d7f7356f514a320b4e7423fcd5191d8a7e`
+
+---
+
+## 12. TEST_LOG_TEMPLATE (Stage 0b Report)
+
+Copy and fill this template after running Stage 0b:
 
 ```markdown
-### Stage 0 Test Report
+### Stage 0b Hardware Test Report
 - **Date / Time**: 
-- **Image Variant Tested**: [stage0-boot-gz-ramdisk.img / stage0-boot-gz.img / stage0-boot-ramdisk.img / stage0-boot.img]
-- **Host-side fastboot output**: [Paste exact stdout/stderr from fastboot boot command]
-- **fastboot boot result**: [PASS / FAIL / REJECTED]
-- **Visual Inspection**:
-  - Top Color Bars (Red/Green/Blue/White): [Solid & Uniform / Diagonal Banding / Colors Swapped]
-  - Alignment Grid: [Straight Vertical / Diagonal Tilt]
-  - Visual format conclusion: [CONFIRMED 4 bpp XRGB8888 / CONFIRMED 3 bpp RGB888]
-- **Diagnostic Register Values**:
-  - `ENTRY PC`: 0x________________
-  - `x0 (FDT pointer)`: 0x________________
-  - `x1`: 0x________________
-  - `x2`: 0x________________
-  - `x3`: 0x________________
-  - `CurrentEL`: [EL1 / EL2]
-  - `REGIME`: [EL1&0 / EL2]
-  - `DAIF`: 0x________________
-  - `SCTLR`: 0x________________
-  - `SCTLR M (MMU)`: 0x________________
-  - `SCTLR C (Cache)`: 0x________________
-  - `MIDR_EL1`: 0x________________
-  - `MPIDR_EL1`: 0x________________ (Boot Core: [Silver 0x000 / Gold 0x100])
-  - `ID_AA64MMFR0_EL1`: 0x________________ (TGran16: [0 = Unsupported / 1 = Supported])
-  - `ID_AA64ISAR0_EL1`: 0x________________
-  - `ID_AA64ISAR1_EL1`: 0x________________
-- **FDT Inspection**:
-  - Magic: [0xd00dfeed / None]
-  - `linux,initrd-start`: 0x________________
-  - `linux,initrd-end`: 0x________________
-- **Ramoops Recovery Verification**:
-  - `/sys/fs/pstore/console-ramoops-0` captured: [YES / NO]
-  - Redacted before pasting: [YES]
-  - Log contents match screen: [YES / NO]
+- **Image Variant Booted**: [stage0b-boot-gz-ramdisk.img / stage0b-boot-gz.img / other]
+- **Visual Display Check**:
+  - Any text running past right edge: [YES / NO]
+  - Second memory bank displayed as: [0x0000000100000000 / 0x0]
+- **Boot Core Architectural Registers**:
+  - `ID_AA64PFR0_EL1`: 0x________________
+  - `ID_AA64MMFR0_EL1`: 0x________________ (PARange: ___, TGran16: ___, TGran4: ___, TGran64: ___)
+  - `ID_AA64MMFR1_EL1`: 0x________________
+  - `ID_AA64MMFR2_EL1`: 0x________________
+  - `CTR_EL0`: 0x________________
+  - `CLIDR_EL1`: 0x________________
+  - `CNTFRQ_EL0`: 0x________________
+  - `CNTVCT_EL0 (t0 / t1 / delta)`: 0x________ / 0x________ / 0x________
+  - Timer advancing confirmed: [YES / NO]
+- **PSCI & FDT Probing**:
+  - `/psci` compatible: ________________
+  - `/psci` method: [smc / hvc]
+  - `PSCI_VERSION` return: 0x________________
+- **Gold Core (Core 4, reg 0x100) Bringup**:
+  - `CPU_ON_64` return code: 0x________________
+  - Wakeup status: [SUCCESS / TIMEOUT]
+  - `GOLD CURRENTEL`: [EL1 / EL2]
+  - `GOLD MIDR`: 0x________________
+  - `GOLD MPIDR`: 0x________________
+  - `GOLD SCTLR`: 0x________________
+  - `GOLD MMFR0`: 0x________________
+  - `GOLD TGran16`: [0 = Unsupported / 1 = Supported]
+  - `GOLD ISAR0 / ISAR1`: 0x________________ / 0x________________
+- **Pstore Readback Verification**:
+  - Pulled into new filename (`stage0b_ramoops.log`): [YES / NO]
+  - File size: ________ bytes (expected ~2–4 KB)
+  - Identifiers verified redacted before pasting: [YES]
+  - Final marker `=== STAGE 0B DONE ===` present: [YES / NO]
 ```
+

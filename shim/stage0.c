@@ -98,8 +98,9 @@ void stage0_main(uintptr_t dtb_from_abl)
 	uint32_t sctlr_m = (uint32_t)(sctlr & 1);         /* Bit 0: MMU enable */
 	uint32_t sctlr_c = (uint32_t)((sctlr >> 2) & 1);  /* Bit 2: Data cache enable */
 
-	con_hex2("CPU EL/D", "EL", (uint32_t)el, "DAIF", (uint32_t)daif);
-	con_hex2("CPU CTRL", (el == 2) ? "SCTLR_EL2" : "SCTLR_EL1", (uint32_t)sctlr, "MPIDR", (uint32_t)mpidr);
+	con_hex2("CPU EL/D", "EL", el, "DAIF", daif);
+	con_hex2("CPU CTRL", (el == 2) ? "SCTLR_EL2" : "SCTLR_EL1", sctlr, "C_bit", sctlr_c);
+	con_hex64("MPIDR_EL1", mpidr);
 	con_hex2("SCTLR BITS", "M (MMU)", sctlr_m, "C (Cache)", sctlr_c);
 	if (sctlr_m || sctlr_c) {
 		con_str("WARNING", "MMU/CACHE ON AT ENTRY - MAINTAINING BY VA");

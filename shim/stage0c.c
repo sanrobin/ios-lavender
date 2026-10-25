@@ -1,0 +1,198 @@
+/*
+ * Stage 0c Bare-Metal Diagnostic Entry for Xiaomi Redmi Note 7 (lavender)
+ *
+ * Diagnostic Focus:
+ * 1. 20 MB Large Ramdisk Ingestion:
+ *    - Prints linux,initrd-start and linux,initrd-end from /chosen.
+ *    - Verifies whether ABL accepted large 20 MB ramdisk.
+ *    - Computes 32-bit checksum of first 4 KB and last 4 KB of ramdisk.
+ * 2. Read-Only Scan for "ANDROID!" Magic:
+ *    - Scans in 4 KB steps with aligned 8-byte reads for "ANDROID!" (0x2144494F52444E41ULL).
+ *    - Confined strictly to known-free ranges:
+ *        Range 1: 0x80000000 - 0x855FFFFF
+ *        Range 2: 0x88F00000 - 0x8ABFFFFF
+ *        Range 3: 0x95000000 - 0x9D3FFFFF
+ *        Range 4: 0x9F700000 - 0x9F8FEFFF
+ *    - Never touches reserved/no-map firmware regions from FDT.
+ *    - Prints hit locations (capped at 16) to locate where ABL retains the downloaded
+ *      boot image and where it places a large ramdisk.
+ * 3. Diagnostic text rendered to framebuffer (0x9d400000) and pstore console (0xa0000000).
+ */
+#include <stdint.h>
+#include "console.h"
+#include "fdt.h"
+
+struct boot_info {
+	uint64_t entry_pc;
+	uint64_t x0;
+	uint64_t x1;
+	uint64_t x2;
+	uint64_t x3;
+};
+
+extern struct boot_info stage0c_boot_info;
+
+#define rsr(r) ({ uint64_t _v; __asm__ volatile("mrs %0, " r : "=r"(_v)); _v; })
+
+#define ANDROID_BOOT_MAGIC	0x2144494F52444E41ULL	/* "ANDROID!" in LE */
+
+struct scan_range {
+	char name[8];
+	uint64_t start;
+	uint64_t end;
+};
+
+static const struct scan_range free_ranges[] = {
+	{ "RANGE 1", 0x80000000ULL, 0x855FFFFFULL },
+	{ "RANGE 2", 0x88F00000ULL, 0x8ABFFFFFULL },
+	{ "RANGE 3", 0x95000000ULL, 0x9D3FFFFFULL },
+	{ "RANGE 4", 0x9F700000ULL, 0x9F8FEFFFULL },
+};
+
+void exc_handler(int slot, uint64_t *regs)
+{
+	(void)regs;
+	uint64_t el = (rsr("CurrentEL") >> 2) & 3;
+	con_clear(0x00800000U); /* Maroon panic screen */
+	con_str("PANIC", "UNEXPECTED EXCEPTION TRAP IN STAGE 0C");
+	con_hex("SLOT", (uint64_t)slot);
+	con_hex("EXCEPTION EL", el);
+	if (el == 2) {
+		con_hex("FAR_EL2", rsr("far_el2"));
+		con_hex("ESR_EL2", rsr("esr_el2"));
+		con_hex("ELR_EL2", rsr("elr_el2"));
+	} else {
+		con_hex("FAR_EL1", rsr("far_el1"));
+		con_hex("ESR_EL1", rsr("esr_el1"));
+		con_hex("ELR_EL1", rsr("elr_el1"));
+	}
+	con_flush_fb();
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+}
+
+void stage0c_main(uintptr_t dtb_from_abl)
+{
+	(void)dtb_from_abl;
+
+	/* 1. Initialize persistent ramoops log channel at base 0xa0000000 (2 MB) */
+	pstore_init();
+	pstore_write("=== LAVENDER STAGE 0C START ===\n");
+
+	/* 2. Initialize console with 4 bytes-per-pixel */
+	con_init(4);
+	con_clear(DARK_BG);
+
+	/* 3. Draw RGBW calibration bars & alignment grid */
+	con_draw_test_pattern();
+
+	con_str("STAGE 0C", "LAVENDER HARDWARE DIAGNOSTIC");
+	con_str("PHASE", "20MB RAMDISK & BOOTIMG SCAN");
+	con_skip();
+
+	/* =========================================================================
+	 * PHASE 1: Chosen Initrd Inspection & Size Verification
+	 * ========================================================================= */
+	pstore_write("[0C:1] CHOSEN INITRD INSPECTION\n");
+	con_str("PHASE 1", "20MB RAMDISK PLACEMENT");
+
+	uint64_t initrd_start = 0, initrd_end = 0;
+	int found_initrd = 0;
+
+	if (fdt_is_valid(stage0c_boot_info.x0)) {
+		found_initrd = fdt_chosen_initrd(stage0c_boot_info.x0, &initrd_start, &initrd_end);
+	}
+
+	if (found_initrd && initrd_end > initrd_start) {
+		uint64_t initrd_size = initrd_end - initrd_start;
+		con_hex2("INITRD BOUNDS", "start", initrd_start, "end", initrd_end);
+		con_hex("INITRD SIZE", initrd_size);
+
+		if (initrd_size >= 0x01300000ULL) { /* ~19-20 MB */
+			con_str("RAMDISK SIZE", "ACCEPTED (LARGE 20MB PLACED BY ABL)");
+		} else {
+			con_str("RAMDISK SIZE", "NOTICE: SIZE DIFFERS FROM 20MB");
+		}
+
+		/* =========================================================================
+		 * PHASE 2: Checksum of first 4 KB and last 4 KB
+		 * ========================================================================= */
+		pstore_write("[0C:2] RAMDISK CHECKSUM\n");
+		con_str("PHASE 2", "RAMDISK DATA INTEGRITY");
+
+		/* Invalidate range before reading */
+		clean_and_invalidate_range(initrd_start, initrd_start + 4096);
+		clean_and_invalidate_range(initrd_end - 4096, initrd_end);
+
+		uint32_t csum_first = 0;
+		volatile uint32_t *p_first = (volatile uint32_t *)initrd_start;
+		for (int i = 0; i < 1024; i++) {
+			csum_first += p_first[i];
+		}
+
+		uint32_t csum_last = 0;
+		volatile uint32_t *p_last = (volatile uint32_t *)(initrd_end - 4096);
+		for (int i = 0; i < 1024; i++) {
+			csum_last += p_last[i];
+		}
+
+		con_hex2("INITRD CSUM", "first_4k", (uint64_t)csum_first, "last_4k", (uint64_t)csum_last);
+		con_str("INTEGRITY", "FIRST/LAST 4KB CHECKSUMS COMPUTED");
+	} else {
+		con_str("INITRD", "NO INITRD FOUND IN /chosen");
+	}
+	con_skip();
+
+	/* =========================================================================
+	 * PHASE 3: Read-Only Scan for "ANDROID!" Boot Image Magic
+	 * ========================================================================= */
+	pstore_write("[0C:3] READ-ONLY BOOTIMG SCAN\n");
+	con_str("PHASE 3", "SCAN FOR 'ANDROID!' MAGIC");
+
+	int total_hits = 0;
+	const int max_hits = 16;
+
+	for (int r = 0; r < 4; r++) {
+		const struct scan_range *rng = &free_ranges[r];
+		int range_hits = 0;
+
+		con_hex2(rng->name, "start", rng->start, "end", rng->end);
+
+		/* 4 KB step, aligned 8-byte reads only */
+		for (uint64_t addr = rng->start; addr <= rng->end - 8; addr += 0x1000) {
+			/* Clean and invalidate cache line before reading Device RAM */
+			__asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
+			__asm__ volatile("dsb sy" ::: "memory");
+
+			volatile uint64_t *p = (volatile uint64_t *)addr;
+			if (*p == ANDROID_BOOT_MAGIC) {
+				range_hits++;
+				total_hits++;
+				if (total_hits <= max_hits) {
+					con_hex("HIT MAGIC", addr);
+				}
+			}
+		}
+		con_hex("RANGE HITS", (uint64_t)range_hits);
+	}
+
+	con_hex("TOTAL HITS", (uint64_t)total_hits);
+	if (total_hits > 0) {
+		con_str("SCAN RESULT", "BOOT IMAGE BUFFER LOCATED IN RAM");
+	} else {
+		con_str("SCAN RESULT", "ZERO HITS IN TESTED FREE RANGES");
+	}
+	con_skip();
+
+	con_str("STAGE 0C", "COMPLETE - CAPTURE PHOTO - HOLD POWER TO REBOOT");
+	pstore_write("=== STAGE 0C DONE ===\n");
+
+	/* Final full-framebuffer flush to PoC */
+	con_flush_fb();
+
+	/* Park core in wfe loop */
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+}
