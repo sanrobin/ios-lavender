@@ -86,9 +86,11 @@ graph TD
 ### 3.3 The 16 KB Page Granule Constraint
 - **Architectural Fact**:
   - Apple XNU (A10/A11 through M-series) is strictly hardcoded to a **16 KB page granule** (`ARM_PGBYTES = 16384`, `PAGE_SHIFT = 14`).
-  - **Redwood (Snapdragon 778G / SM7325)**: Cores are ARMv8.2-A / ARMv8.4-A (Cortex-A78 and Cortex-A55). In ARMv8.2+, the 16 KB granule (`TGran16`) is mandatory. Thus, both big and small cores support 16 KB pages natively.
+  - **Redwood (Snapdragon 778G / SM7325)**: Cores are ARMv8.2-A / ARMv8.4-A (Cortex-A78 and Cortex-A55). On A78/A55, the 16 KB granule (`TGran16`) is implemented (verify in the Arm TRM).
   - **Lavender (Snapdragon 660 / SDM660)**: Cores are ARMv8.0-A (Kryo 260 Silver based on Cortex-A53, Kryo 260 Gold based on Cortex-A73).
-  - **Confirmed Lavender Live Ground Truth**: Stage 0 on hardware proved `TGran16 = 0` on Core 0 (`0x80000000`). Silver cores **cannot** execute 16 KB page tables!
+  - **Confirmed Lavender Live Ground Truth**: Stage 0 on physical hardware proved `TGran16 = 0` on Core 0 (`0x80000000`). Silver cores **cannot** execute 16 KB page tables!
+  - **Scheduling Consequence**: Adopting HackiOS's `small_cores` scheduling or SMT pairing is moot on lavender if Silver cores cannot run 16 KB XNU: since Silver cores cannot execute 16 KB page tables at all, they cannot run XNU threads. If Gold cores support 16 KB, lavender must run strictly as a 4-core Gold-only system with Silver cores parked.
+  - **Code Isolation Confirmation**: Confirmed that zero lines of code or patches from HackiOS (`xnuloader/loader.c`, `xnu/redwood.patch`, or `common/devices/redwood.conf`) were copied into this repository. All code in `shim/` is either original `ios-topaz` / `ios-sweet` code or new bare-metal diagnostic code written specifically for lavender.
   - **Critical Lavender Gate**: Stage 0b tests whether Gold cores (`0x80000100`, Core 4) support `TGran16`. If Gold cores also report `TGran16 = 0`, XNU **cannot** run on SDM660 without either:
     1. A complex 4 KB page table backport in XNU (`UNVERIFIED` feasibility; XNU 8796 assumes 16 KB throughout VM, pmap, Mach-O pagers, and shared caches).
     2. Soft-fault page emulation.
@@ -156,61 +158,136 @@ graph TD
 
 ---
 
-## 7. Status of Mu-Silicium Support for SDM660 / lavender
+---
 
-- **Upstream Repository Investigation**:
-  - Investigation of `Project-Silicium/Mu-Silicium` and `Project-Silicium/Device-Binaries` reveals that **Xiaomi Redmi Note 7 (`lavender`, SDM660)** has an existing port branch (`Mu-Silicium-lavender` / `lavenderPkg`).
-  - **Verified Working Components in Mu-Silicium Lavender**:
-    - Display output (NT36672A Shenchao panel via GOP framebuffer at `0x9d400000`).
-    - Internal storage access (eMMC MMC host controller).
-    - Hardware volume/power buttons.
-  - **Unsupported / Known Broken in Mu-Silicium Lavender**:
-    - USB Host / Device Mode is unstable or unsupported in the lavender UEFI drivers.
-    - Status is marked as "Inactive Preview".
-  - **Assessment**: While Mu-Silicium lavender exists, its USB device stack is unstable, which would negate HackiOS's primary benefit (the fastboot USB command channel).
+## 7. Project Silicium UEFI Port for `lavender` (Verified Analysis)
+
+### 7.1 Verified Upstream Status
+- **Source**: [Project-Silicium/Mu-Silicium Status.md](https://github.com/Project-Silicium/Mu-Silicium/blob/main/Status.md)
+- **Target Device**: Xiaomi Redmi Note 7 (`lavender`, Snapdragon 660 / SDM660)
+- **Maintenance State**: **Inactive** (Preview)
+- **Lead Contributor**: `index986`
+- **Verified Hardware Feature Table**:
+  - **Display**: Working (✅)
+  - **Internal Storage**: Working (✅)
+  - **Side Buttons**: Working (✅)
+  - **USB Device Mode**: Working (✅)
+  - **Mass Storage**: Working (✅)
+  - **SD Card**: Working (✅)
+  - **USB Host Mode**: Not Working (❌)
+  - **USB Power Delivery**: Not Working (❌)
+  - **Linux Boot**: Not Working (❌)
+  - **Windows Boot**: Windows PE only (✅)
+- **SoC Constraint Note**: The Snapdragon 660 section explicitly records: *"Only 23H2 Windows Builds and Lower are able to Boot."*
+- **Correction of Earlier Assessment**: Previous working notes characterized USB on lavender UEFI as "unstable/unsupported". Inspection of `Status.md` and `Device-Binaries` clarifies the ground truth: **USB Device Mode and Mass Storage work**; **USB Host Mode and USB Power Delivery do not**.
 
 ---
 
-## 8. Strategic Recommendation for `ios-lavender`
+### 7.2 Read-Only Platform Package Architecture Analysis
+Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in `Project-Silicium/Mu-Silicium`:
 
-### Comparison Matrix
+1. **Memory Map (`MemoryMapLib.c`)**:
+   - `Kernel`: `0x80000000` - `0x857FFFFF` (88 MB) - [Reserv, WRITE_BACK_XN]
+   - `SMEM`: `0x86000000` - `0x861FFFFF` (2 MB) - [Reserv, UNCACHED_UNBUFFERED_XN]
+   - `DXE Heap`: `0x94000000` - `0x9D3FFFFF` (148 MB) - [Conv, WRITE_BACK_XN]
+   - `Display Reserved`: `0x9D400000` - `0x9F7FFFFF` (36 MB) - [Reserv, WRITE_THROUGH_XN]
+   - `FV Region`: `0x9F800000` - `0x9F9FFFFF` (2 MB) - [BsData, WRITE_BACK_XN]
+   - `ABOOT FV`: `0x9FA00000` - `0x9FBFFFFF` (2 MB) - [Reserv, WRITE_BACK_XN]
+   - `UEFI FD`: `0x9FC00000` - `0x9FEFFFFF` (3 MB) - [BsData, WRITE_BACK]
+   - `SEC Heap`: `0x9FF00000` - `0x9FF8BFFF` (560 KB) - [BsData, WRITE_BACK_XN]
+   - `MMU PageTables`: `0x9FF8D000` - `0x9FF8FFFF` (12 KB) - [BsData, WRITE_BACK_XN]
+2. **GIC, Timer, & PSCI Setup (`NazgulPkg.dsc.inc`, `APRIORI.inc`)**:
+   - Interrupt Controller: standard `ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf`.
+   - Physical Timer: `ArmPkg/Drivers/TimerDxe/TimerDxe.inf` with `USE_PHYSICAL_TIMER = 1` at 19.2 MHz (`0x124f800`).
+   - PSCI Quirks: `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1` (confirms firmware fails `MEM_PROTECT` SMC calls).
+3. **eMMC / SDHCI Driver (`ConfigurationMapLib.c`)**:
+   - Storage uses Qualcomm's proprietary `SdccDxe.efi` binary driving the SDC1 host controller at base `0x07C40000`.
+   - `ConfigurationMapLib.c` configures `Sdc1GpioConfigOn` and binds PMIC LDO regulators for VMMC (2.95V) and VQMMC (1.8V).
+4. **Display & GOP Setup (`DisplayDxe.efi`)**:
+   - Framebuffer base is mapped at `0x9D400000` (matching continuous splash set up by ABL).
+   - Format is 1080x2340 32-bit ARGB/XRGB (row stride 4320 bytes).
+5. **USB Device Driver (`UsbfnDwc3Dxe.efi`, `UsbDeviceDxe.efi`, `UsbMsdDxe.efi`)**:
+   - Synopsys DWC3 USB 3.0 controller operating in peripheral/device mode (`UsbFnIoRevNum = 0x00010001`).
+   - Implements USB Mass Storage class, providing the basis for host interaction.
+6. **Packaging and Launch**:
+   - Build system compiles UEFI FD via `DeviceBuild.py` and `lavender.fdf`.
+   - Packaged as an Android Linux boot image v0 replacing the kernel.
+   - Booted transiently via `fastboot boot <uefi.img>` without flashing to internal eMMC partitions.
 
-| Metric | Route A: `ios-topaz` Bare-Metal Shim | Route B: HackiOS UEFI Route | Route C: Hybrid (Recommended) |
+---
+
+### 7.3 Independent Hardware Cross-Check (`HARDWARE_MAP.md` vs `lavenderPkg`)
+
+| Parameter / Address | `HARDWARE_MAP.md` (FDT / sysfs / Stage 0) | `lavenderPkg` (Project Silicium) | Verdict & Notes |
 |---|---|---|---|
-| **Architecture** | Pure bare-metal AArch64 shim | Mu-Silicium UEFI + resident `xnuloader` | Bare-metal shim + HackiOS XNU scheduler patches |
-| **Complexity** | Minimal (~2,000 lines C/ASM) | High (EDK2 build system + vendor UEFI blobs) | Moderate |
-| **Hardware Fit (SDM660)** | Perfect fit for ARMv8.0-A ABL handoff | High risk on SDM660 UEFI USB stability | Perfect fit |
-| **Memory Overhead** | ~120 KB RAM total | ~64 MB RAM (UEFI runtime + drivers) | ~120 KB RAM total |
-| **Vendor Blob Reliance** | Zero (only stock DTB needed) | High (`xbl.img` UEFI drivers via UEFIReader) | Zero |
-| **Pstore / Log Channel** | **`CONFIRMED`** working on lavender hardware | Requires working UEFI USB stack | **`CONFIRMED`** pstore + USB CDC-ECM |
-| **SMP & Big Cores** | Stage 0b testing PSCI CPU_ON | PSCI CPU_ON on bootcpu=N | PSCI CPU_ON on bootcpu=N |
-| **16 KB Granule Feasibility** | Subject to Stage 0b Gold core verdict | Subject to Stage 0b Gold core verdict | Subject to Stage 0b Gold core verdict |
+| **DRAM Physical Base** | `0x80000000` | `0x80000000` | **Agreement**: Base of DDR Bank 0. |
+| **Display Framebuffer** | `0x9D400000` (`cont_splash_mem`) | `0x9D400000` (`Display Reserved`) | **Agreement**: Base of continuous splash buffer. |
+| **Framebuffer Size** | `0x02300000` (35 MB, FDT `splash_region`) | `0x02400000` (36 MB) | **Minor Discrepancy**: UEFI reserves 36 MB (1 MB padding before FV region). |
+| **Shared IMEM Base** | `0x146BF000` | `0x146BF000` (`SharedIMEMBaseAddr`) | **Agreement**: Identical IMEM base in SDM660. |
+| **Timer Clock Frequency**| `0x124f800` (19.2 MHz, `timer` node) | `USE_PHYSICAL_TIMER = 1` (19.2 MHz) | **Agreement**: Arm arch timer driven by XO clock. |
+| **Storage Technology** | eMMC 5.1 (`/sys/class/block/mmcblk0`) | eMMC via `SdccDxe` (contains unused `UFSDxe`) | **Discrepancy in Binaries**: Package includes `UFSDxe.efi` from Qualcomm's generic tree, but lavender physically uses eMMC 5.1 via `SdccDxe.efi`. |
+| **SDC1 Controller Base**| `0x07C40000` (SDHC v5) | `0x07C40000` (`Sdc1GpioConfigOn`) | **Agreement**: Physical eMMC controller base. |
+| **Active CPU Cores** | 8 Cores (4 Silver + 4 Gold) | `NumActiveCores = 8`, `NumCpus = 4` | **Agreement**: 8 total cores, 4 big Gold cores. |
 
-### Concrete Recommendation: Route C (Hybrid Approach)
+---
 
-1. **Stay on the Bare-Metal Boot Shim for Lavender Phase 2 & Phase 3**:
-   - The bare-metal boot shim is already **`CONFIRMED`** working on physical lavender hardware.
-   - Pstore readback (`0xa0000000`, 2 MB) is proven reliable and survives warm fastboot reboots.
-   - Mu-Silicium for lavender has broken USB device support and depends on vendor DXE blobs extracted from `xbl.img`, introducing substantial unnecessary instability.
-2. **Adopt Selected HackiOS Kernel Innovations into XNU**:
-   - **SMT Little Core Isolation**: Adopt the `small_cores` logic from `osfmk/arm64/machine_routines.c` to bind Kryo 260 Silver cores as low-priority SMT companions so they don't bottleneck Kryo 260 Gold cores.
-   - **Linux-Based Kernel Build System**: Adopt HackiOS's Theos/Clang build environment for compiling `xnu-8796` directly under Linux/WSL without requiring macOS or Xcode.
-   - **Boot-argument Parsing Patterns**: Use HackiOS's `bootcpu=` convention if Stage 0b proves that XNU must be booted directly on Gold Core 4.
+### 7.4 Proprietary Files & Licensing Analysis
+- **Extracted Proprietary Binaries** (`Project-Silicium/Device-Binaries/lavender`):
+  - Drivers: `DisplayDxe.efi`, `SdccDxe.efi`, `UFSDxe.efi`, `ClockDxe.efi`, `PmicDxe.efi`, `TLMMDxe.efi`, `UsbfnDwc3Dxe.efi`, `UsbDeviceDxe.efi`, `UsbConfigDxe.efi`, `UsbMsdDxe.efi`, `SmemDxe.efi`, `DALSYSDxe.efi`, `HWIODxe.efi`, `ChipInfoDxe.efi`, `PlatformInfoDxe.efi`, `ButtonsDxe.efi`, `TzDxeLA.efi`.
+  - Config Blobs: `SecParti.cfg`, `tracer_event.cfg`.
+- **Licensing Terms**:
+  - All `.efi` binaries above are proprietary Qualcomm firmware blobs extracted from stock Android `xbl.img` / `abl.img` images. They carry no public license and have unknown redistribution legality.
+  - The Project Mu wrapper code (`lavenderPkg`, `NazgulPkg`) is licensed under **BSD-2-Clause-Patent** / **MIT**.
+
+---
+
+### 7.5 Insights for Phase 3 Bare-Metal eMMC Driver
+- The lavender UEFI port confirms the exact SDC1 hardware configuration:
+  - Base Address: `0x07C40000`.
+  - Architecture: Qualcomm SDHC v5 (standard Arasan SDHCI register layout with Qualcomm vendor-specific registers at offset `0x100+`).
+  - Clocks & Power: Requires enabling `gcc_sdcc1_apps_clk` and powering VMMC / VQMMC regulators.
+- **Licensing & Clean-Room Path**:
+  - Rather than reusing Qualcomm's closed-source `SdccDxe.efi` binary, our Phase 3 bare-metal driver can implement an unencumbered open-source SDHCI driver modeled on U-Boot / NetBSD (`sdhc_sdm660.c`, BSD-2-Clause) or Linux (`drivers/mmc/host/sdhci-msm.c`, GPL-2.0 reference).
+
+---
+
+## 8. Strategic Decision Matrix & Route Evaluation
+
+| Evaluation Row | Route A: `ios-topaz` + Bare-Metal Shim | Route B: HackiOS + Lavender UEFI Port | Route C: Hybrid (Shim + HackiOS XNU Innovations) |
+|---|---|---|---|
+| **1. eMMC Initialization** | Bare-metal driver at `0x07C40000` (Phase 3) | Pre-initialized by Qualcomm `SdccDxe.efi` binary | Bare-metal driver in shim/XNU |
+| **2. Display Setup** | Direct 32-bit RGB writes to `0x9D400000` (proven) | GOP protocol over `DisplayDxe.efi` | Direct writes to `0x9D400000` in early boot; ADT GOP handoff to XNU |
+| **3. Gold-Core Boot** | Primary core wakes Gold core via SMC `CPU_ON_64` | UEFI stays on Core 0; wakes Gold core via PSCI | Bare-metal shim wakes Gold core; parks Silver cores |
+| **4. Large Payload Loading** | Large ramdisk ingested via ABL (`0x80000000`+) | Relocated by `BootShim.S` to `0xF0000000` | ABL ramdisk or Stage 0c direct memory buffer |
+| **5. Debug Channel** | Persistent ramoops pstore (`0xa0000000`, 2 MB) | Fastboot USB server via UEFI `UsbfnDwc3Dxe` | Pstore for early bringup; USB CDC-ECM post-boot |
+| **6. Build Burden** | Extremely light (single GCC cross-compiler) | Heavy (Full EDK2 build environment + BaseTools) | Light shim build + Theos/Clang XNU build |
+| **7. Maintenance Status** | Actively maintained in this repository | **Inactive** upstream (`index986`, preview) | Actively maintained locally |
+| **8. Licensing** | Clean MIT / BSD; zero proprietary blobs | Heavy dependency on closed Qualcomm `.efi` binaries | Clean MIT / BSD shim; open APSL 2.0 XNU |
+| **9. Risk to Phone** | Zero GPT risk; runs transiently via fastboot | Low (runs via fastboot); potential DXE hangs | Zero GPT risk; runs transiently via fastboot |
+
+### Strategic Recommendation
+> **Recommendation**: **Do not change routes at this stage.**  
+> Maintain **Route A (`ios-topaz` + bare-metal diagnostic shim)** as the active bring-up path through Stage 0b and Stage 0c.
+> 
+> **Rationale**:
+> 1. Stage 0 proved that the bare-metal shim and pstore readback (`0xa0000000`, 2 MB) work reliably on physical lavender hardware.
+> 2. Route B (Mu-Silicium lavender UEFI) is marked **Inactive** upstream, relies on over 20 proprietary Qualcomm DXE binaries with unknown licensing, and introduces complex EDK2 dependencies.
+> 3. Stage 0b hardware results (Gold core `TGran16` support) and Stage 0c results (large payload placement) are required before committing to any architectural route change.
 
 ---
 
 ## 9. References & Source Locations
 
-| Topic | Reference File in `oosexgang/hackios-xnu-kernel` |
+| Topic | Reference Link / Repository Path |
 |---|---|
-| Overview & Supported Hardware | `README.md` |
-| New Device Porting Workflow | `docs/PORTING.md` |
-| Methodology & False Failure Modes | `docs/checks.md` |
-| Mu-Silicium Port & BootShim.S | `uefi/README.md`, `uefi/mu-silicium.patch` |
-| XNU Kernel Build & Theos Setup | `xnu/README.md`, `xnu/apply.sh` |
-| POCO X5 Pro Target Profile | `common/devices/redwood.conf` |
-| Surrogate iBoot Application | `xnuloader/loader.c` |
-| Core SMT Pairing & Little Cores | `xnu/redwood.patch` (`osfmk/arm64/machine_routines.c`) |
-| Project-Silicium Lavender Port | `Project-Silicium/Mu-Silicium` (`lavenderPkg`), `Project-Silicium/Device-Binaries` |
+| Project Silicium Status Tracker | [Project-Silicium/Mu-Silicium Status.md](https://github.com/Project-Silicium/Mu-Silicium/blob/main/Status.md) |
+| Lavender Platform Package | `Project-Silicium/Mu-Silicium` (`Platforms/Xiaomi/lavenderPkg`) |
+| Nazgul / SDM660 Silicon Package | `Project-Silicium/Mu-Silicium` (`Silicon/Qualcomm/NazgulPkg`) |
+| Lavender Extracted EFI Binaries | `Project-Silicium/Device-Binaries` (`lavender/`) |
+| HackiOS Surrogate iBoot Application | `oosexgang/hackios-xnu-kernel` (`xnuloader/loader.c`) |
+| HackiOS Redwood Target Config | `oosexgang/hackios-xnu-kernel` (`common/devices/redwood.conf`) |
+| HackiOS SMT Pairing & Little Cores | `oosexgang/hackios-xnu-kernel` (`xnu/redwood.patch`) |
+| Lavender Hardware Map | [HARDWARE_MAP.md](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/HARDWARE_MAP.md) |
+| Stage 0 Hardware Runbook | [STAGE0_RUNBOOK.md](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/STAGE0_RUNBOOK.md) |
 
 *End of HackiOS Comparative Analysis.*

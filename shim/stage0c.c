@@ -37,17 +37,21 @@ extern struct boot_info stage0c_boot_info;
 #define ANDROID_BOOT_MAGIC	0x2144494F52444E41ULL	/* "ANDROID!" in LE */
 
 struct scan_range {
-	char name[8];
+	char name[36];
+	char bank[16];
 	uint64_t start;
 	uint64_t end;
 };
 
 static const struct scan_range free_ranges[] = {
-	{ "RANGE 1", 0x80000000ULL, 0x855FFFFFULL },
-	{ "RANGE 2", 0x88F00000ULL, 0x8ABFFFFFULL },
-	{ "RANGE 3", 0x95000000ULL, 0x9D3FFFFFULL },
-	{ "RANGE 4", 0x9F700000ULL, 0x9F8FEFFFULL },
+	{ "RANGE 1 (0x80000000-0x855FFFFF)", "BANK 1 LOW",  0x80000000ULL,  0x855FFFFFULL },
+	{ "RANGE 2 (0x88F00000-0x8ABFFFFF)", "BANK 1 MID",  0x88F00000ULL,  0x8ABFFFFFULL },
+	{ "RANGE 3 (0x95000000-0x9D3FFFFF)", "BANK 1 HIGH", 0x95000000ULL,  0x9D3FFFFFULL },
+	{ "RANGE 4 (0x9F700000-0x9F8FEFFF)", "BANK 1 DFPS", 0x9F700000ULL,  0x9F8FEFFFULL },
+	{ "RANGE 5 (0xA0400000-0xFFFFFFFF)", "BANK 1 UP",   0xA0400000ULL,  0xFFFFFFFFULL },
+	{ "RANGE 6 (0x100000000-0x17E4BFFFF)", "BANK 2",    0x100000000ULL, 0x17E4BFFFFULL },
 };
+#define NUM_FREE_RANGES 6
 
 void exc_handler(int slot, uint64_t *regs)
 {
@@ -147,19 +151,27 @@ void stage0c_main(uintptr_t dtb_from_abl)
 	/* =========================================================================
 	 * PHASE 3: Read-Only Scan for "ANDROID!" Boot Image Magic
 	 * ========================================================================= */
-	pstore_write("[0C:3] READ-ONLY BOOTIMG SCAN\n");
-	con_str("PHASE 3", "SCAN FOR 'ANDROID!' MAGIC");
+	pstore_write("[0C:3] READ-ONLY BOOTIMG SCAN (EXTENDED)\n");
+	con_str("PHASE 3", "SCAN FOR 'ANDROID!' MAGIC (EXTENDED)");
 
 	int total_hits = 0;
-	const int max_hits = 16;
+	const int max_hits = 32;
 
-	for (int r = 0; r < 4; r++) {
+	for (int r = 0; r < NUM_FREE_RANGES; r++) {
 		const struct scan_range *rng = &free_ranges[r];
 		int range_hits = 0;
 
-		con_hex2(rng->name, "start", rng->start, "end", rng->end);
+		/* Progress marker per bank / range */
+		pstore_write("[0C:SCAN] START ");
+		pstore_write(rng->bank);
+		pstore_write(" : ");
+		pstore_write(rng->name);
+		pstore_write("\n");
 
-		/* 4 KB step, aligned 8-byte reads only */
+		con_str("SCANNING", rng->name);
+		con_hex2(rng->bank, "start", rng->start, "end", rng->end);
+
+		/* 4 KB step, aligned 8-byte reads only, strictly within free range */
 		for (uint64_t addr = rng->start; addr <= rng->end - 8; addr += 0x1000) {
 			/* Clean and invalidate cache line before reading Device RAM */
 			__asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
@@ -174,9 +186,14 @@ void stage0c_main(uintptr_t dtb_from_abl)
 				}
 			}
 		}
+
 		con_hex("RANGE HITS", (uint64_t)range_hits);
+		pstore_write("[0C:SCAN] DONE ");
+		pstore_write(rng->name);
+		pstore_write("\n");
 	}
 
+	con_hex("TOTAL RANGES", (uint64_t)NUM_FREE_RANGES);
 	con_hex("TOTAL HITS", (uint64_t)total_hits);
 	if (total_hits > 0) {
 		con_str("SCAN RESULT", "BOOT IMAGE BUFFER LOCATED IN RAM");

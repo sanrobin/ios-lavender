@@ -33,7 +33,7 @@ struct boot_info {
 extern struct boot_info stage0b_boot_info;
 
 struct stage0b_shared {
-	uint64_t magic;          /* 0x00: 0x5354473042474c44 ("STG0BGLD") */
+	uint64_t magic;          /* 0x00: 0x5354473042474c44 ("STG0BGLD") or 0x5354473042455843 ("STG0BEXC") */
 	uint64_t current_el;     /* 0x08 */
 	uint64_t midr;           /* 0x10 */
 	uint64_t mpidr;          /* 0x18 */
@@ -45,10 +45,16 @@ struct stage0b_shared {
 	uint64_t isar1;          /* 0x48 */
 	uint64_t daif;           /* 0x50 */
 	uint64_t cntvct;         /* 0x58 */
-	uint64_t pad[4];
+	uint64_t exc_slot;       /* 0x60 */
+	uint64_t exc_esr;        /* 0x68 */
+	uint64_t exc_far;        /* 0x70 */
+	uint64_t exc_elr;        /* 0x78 */
 };
 
-#define STG0B_GOLD_MAGIC	0x5354473042474c44ULL
+#define STG0B_GOLD_MAGIC	0x5354473042474c44ULL	/* "STG0BGLD" */
+#define STG0B_EXC_MAGIC		0x5354473042455843ULL	/* "STG0BEXC" */
+
+#define FDT_TIMER_CLK_FREQ	0x124f800ULL		/* 19.2 MHz from live.dts timer / xo_board */
 
 extern uint64_t get_secondary_entry_pa(void);
 extern uint64_t get_shared_struct_pa(void);
@@ -66,30 +72,22 @@ static int streq(const char *a, const char *b)
 }
 
 /*
- * Low-level PSCI invocation.
- * Strict compliance with Allowed SMC rule:
- * Only PSCI_VERSION (0x84000000) and CPU_ON_64 (0xC4000003) may be invoked.
+ * Low-level PSCI invocation via SMC conduit.
+ * Strict compliance: execute ONLY the conduit named by the /psci node ("smc").
+ * Never fall through to hvc.
  */
-static int64_t psci_call(int use_hvc, uint32_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
+static __attribute__((noinline)) int64_t psci_call(uint32_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
 {
 	register uint64_t r0 __asm__("x0") = fid;
 	register uint64_t r1 __asm__("x1") = a1;
 	register uint64_t r2 __asm__("x2") = a2;
 	register uint64_t r3 __asm__("x3") = a3;
 
-	if (use_hvc) {
-		__asm__ volatile("hvc #0"
-				 : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
-				 :
-				 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-				   "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-	} else {
-		__asm__ volatile("smc #0"
-				 : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
-				 :
-				 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-				   "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-	}
+	__asm__ volatile("smc #0"
+			 : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
+			 :
+			 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+			   "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 	return (int64_t)r0;
 }
 
@@ -184,9 +182,14 @@ void stage0b_main(uintptr_t dtb_from_abl)
 	con_hex2("MMFR0 DECODE", "TGran4", tgran4, "TGran64", tgran64);
 	con_hex("ID_AA64ISAR0", isar0);
 	con_hex("ID_AA64ISAR1", isar1);
+	uint64_t fdt_timer_freq = FDT_TIMER_CLK_FREQ;
+	uint64_t eff_timer_freq = (cntfrq > 0) ? cntfrq : fdt_timer_freq;
+
 	con_hex("CTR_EL0", ctr);
 	con_hex("CLIDR_EL1", clidr);
 	con_hex("CNTFRQ_EL0", cntfrq);
+	con_hex("FDT_TIMER_FREQ", fdt_timer_freq);
+	con_hex("EFF_TIMER_FREQ", eff_timer_freq);
 	con_hex2("CNTVCT TIMER", "vct0", vct0, "vct1", vct1);
 	con_hex("CNTVCT DELTA", vct_delta);
 	if (vct_delta > 0) {
@@ -203,7 +206,7 @@ void stage0b_main(uintptr_t dtb_from_abl)
 	con_str("PHASE 2", "FDT & PSCI INTERFACE PROBE");
 
 	struct fdt_psci_info psci_info;
-	int use_hvc = 0;
+	int psci_smc_valid = 0;
 
 	if (fdt_is_valid(stage0b_boot_info.x0)) {
 		con_str("FDT", "VALID FDT MAGIC (0xd00dfeed)");
@@ -213,27 +216,37 @@ void stage0b_main(uintptr_t dtb_from_abl)
 		if (fdt_get_psci(stage0b_boot_info.x0, &psci_info)) {
 			con_str("PSCI COMPAT", psci_info.compatible);
 			con_str("PSCI METHOD", psci_info.method);
-			if (streq(psci_info.method, "hvc"))
-				use_hvc = 1;
+			if (streq(psci_info.method, "smc")) {
+				psci_smc_valid = 1;
+			} else {
+				con_str("PSCI SKIP", "METHOD NOT SMC (SKIPPING CALLS)");
+				con_str("PSCI FOUND", psci_info.method);
+				pstore_write("[0B:2] PSCI METHOD NOT SMC - SKIPPED\n");
+			}
 		} else {
-			con_str("PSCI NODE", "NOT FOUND IN FDT (ASSUMING SMC)");
+			con_str("PSCI NODE", "NOT FOUND IN FDT (SKIPPING CALLS)");
+			pstore_write("[0B:2] PSCI NODE NOT FOUND - SKIPPED\n");
 		}
 
 		/* Enumerate CPU nodes from FDT */
 		fdt_dump_cpus(stage0b_boot_info.x0);
 	} else {
-		con_str("FDT", "INVALID FDT AT X0");
+		con_str("FDT", "INVALID FDT AT X0 (SKIPPING CALLS)");
 	}
 
-	/* Call PSCI_VERSION */
-	int64_t psci_ver = psci_call(use_hvc, PSCI_0_2_FN_PSCI_VERSION, 0, 0, 0);
-	con_hex("PSCI_VERSION", (uint64_t)psci_ver);
-	if (psci_ver >= 0) {
-		uint32_t maj = (uint32_t)((psci_ver >> 16) & 0xffff);
-		uint32_t min = (uint32_t)(psci_ver & 0xffff);
-		con_hex2("PSCI VER DECODE", "Major", maj, "Minor", min);
+	/* Call PSCI_VERSION only if conduit is exactly "smc" */
+	if (psci_smc_valid) {
+		int64_t psci_ver = psci_call(PSCI_0_2_FN_PSCI_VERSION, 0, 0, 0);
+		con_hex("PSCI_VERSION", (uint64_t)psci_ver);
+		if (psci_ver >= 0) {
+			uint32_t maj = (uint32_t)((psci_ver >> 16) & 0xffff);
+			uint32_t min = (uint32_t)(psci_ver & 0xffff);
+			con_hex2("PSCI VER DECODE", "Major", maj, "Minor", min);
+		} else {
+			con_str("PSCI STATUS", "PSCI_VERSION RETURNED ERROR");
+		}
 	} else {
-		con_str("PSCI STATUS", "PSCI_VERSION RETURNED ERROR");
+		con_str("PSCI_VERSION", "SKIPPED (CONDUIT NOT EXACTLY SMC)");
 	}
 	con_skip();
 
@@ -257,34 +270,69 @@ void stage0b_main(uintptr_t dtb_from_abl)
 	con_hex("SEC ENTRY PA", sec_entry);
 	con_hex("SHARED STRUCT PA", (uint64_t)(uintptr_t)shared);
 
-	/* Target CPU: reg 0x100 (Aff1=1, Aff0=0, Core 4 in Kryo 260 Gold cluster) */
-	uint64_t target_cpu = 0x100;
-	int64_t cpu_on_ret = psci_call(use_hvc, PSCI_0_2_FN64_CPU_ON, target_cpu, sec_entry, (uint64_t)(uintptr_t)shared);
+	int64_t cpu_on_ret = -1;
+	if (psci_smc_valid) {
+		/* Target CPU: reg 0x100 (Aff1=1, Aff0=0, Core 4 in Kryo 260 Gold cluster) */
+		uint64_t target_cpu = 0x100;
+		cpu_on_ret = psci_call(PSCI_0_2_FN64_CPU_ON, target_cpu, sec_entry, (uint64_t)(uintptr_t)shared);
 
-	con_hex("CPU_ON_64 RET", (uint64_t)cpu_on_ret);
+		con_hex("CPU_ON_64 RET", (uint64_t)cpu_on_ret);
+		switch ((int32_t)cpu_on_ret) {
+		case 0:
+			con_str("PSCI DECODE", "0: PSCI_SUCCESS");
+			break;
+		case -1:
+			con_str("PSCI DECODE", "-1 (0xFFFFFFFFFFFFFFFF): NOT_SUPPORTED");
+			break;
+		case -2:
+			con_str("PSCI DECODE", "-2 (0xFFFFFFFFFFFFFFFE): INVALID_PARAMETERS");
+			break;
+		case -3:
+			con_str("PSCI DECODE", "-3 (0xFFFFFFFFFFFFFFFD): DENIED");
+			break;
+		case -4:
+			con_str("PSCI DECODE", "-4 (0xFFFFFFFFFFFFFFFC): ALREADY_ON (WAITING ANYWAY)");
+			break;
+		case -5:
+			con_str("PSCI DECODE", "-5 (0xFFFFFFFFFFFFFFFB): ON_PENDING");
+			break;
+		case -6:
+			con_str("PSCI DECODE", "-6 (0xFFFFFFFFFFFFFFFA): INTERNAL_FAILURE");
+			break;
+		default:
+			con_str("PSCI DECODE", "OTHER RETURN VALUE");
+			break;
+		}
+	} else {
+		con_str("CPU_ON_64", "SKIPPED (CONDUIT NOT EXACTLY SMC)");
+	}
 
 	/*
 	 * Bounded wait loop based on CNTVCT_EL0:
-	 * Wait up to ~3 seconds for the secondary core to write its payload and magic.
+	 * If CNTFRQ_EL0 was 0, eff_timer_freq defaults to FDT timer clock-frequency (0x124f800 = 19.2MHz).
+	 * Wait up to ~3 seconds for the secondary core to write its payload or exception trap.
+	 * Even if CPU_ON returned ALREADY_ON (-4), wait for the shared struct anyway!
 	 */
-	uint64_t timeout_ticks = (cntfrq > 0) ? (cntfrq * 3) : 57600000ULL; /* ~3 seconds at 19.2MHz */
+	uint64_t timeout_ticks = eff_timer_freq * 3;
 	uint64_t wait_start = rsr("CNTVCT_EL0");
 	int woke = 0;
 
-	while ((rsr("CNTVCT_EL0") - wait_start) < timeout_ticks) {
-		/* Invalidate cache line over shared struct to see DRAM update from secondary */
-		clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
+	if (psci_smc_valid) {
+		while ((rsr("CNTVCT_EL0") - wait_start) < timeout_ticks) {
+			/* Invalidate cache line over shared struct to see DRAM update from secondary */
+			clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
 
-		if (shared->magic == STG0B_GOLD_MAGIC) {
-			woke = 1;
-			break;
+			if (shared->magic == STG0B_GOLD_MAGIC || shared->magic == STG0B_EXC_MAGIC) {
+				woke = 1;
+				break;
+			}
+
+			/* Low-power wait for secondary's sev event */
+			__asm__ volatile("wfe");
 		}
-
-		/* Low-power wait for secondary's sev event */
-		__asm__ volatile("wfe");
 	}
 
-	if (woke) {
+	if (woke && shared->magic == STG0B_GOLD_MAGIC) {
 		con_str("GOLD CORE STATUS", "WAKEUP SUCCESS");
 		con_hex("GOLD CURRENTEL", shared->current_el);
 		con_hex("GOLD MIDR", shared->midr);
@@ -303,9 +351,15 @@ void stage0b_main(uintptr_t dtb_from_abl)
 		} else {
 			con_str("TGRAN16 VERDICT", "CONFIRMED: 16KB GRANULE NOT SUPPORTED ON GOLD CORE");
 		}
+	} else if (woke && shared->magic == STG0B_EXC_MAGIC) {
+		con_str("GOLD CORE STATUS", "SECONDARY TRAPPED IN EXCEPTION");
+		con_hex("SEC EXC SLOT", shared->exc_slot);
+		con_hex("SEC ESR", shared->exc_esr);
+		con_hex("SEC FAR", shared->exc_far);
+		con_hex("SEC ELR", shared->exc_elr);
 	} else {
 		con_str("GOLD CORE STATUS", "TIMEOUT: GOLD CORE FAILED TO ARRIVE");
-		con_hex("CPU_ON RETRY", (uint64_t)cpu_on_ret);
+		con_hex("CPU_ON RET", (uint64_t)cpu_on_ret);
 	}
 	con_skip();
 

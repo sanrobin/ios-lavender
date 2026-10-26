@@ -59,9 +59,13 @@ fi
 smc_count=$(grep -E "\ssmc\s" out/stage0b.dis | wc -l || true)
 hvc_count=$(grep -E "\shvc\s" out/stage0b.dis | wc -l || true)
 svc_count=$(grep -E "\ssvc\s" out/stage0b.dis | wc -l || true)
-echo "  SMC calls: $smc_count (allowed: psci_call smc)"
-echo "  HVC calls: $hvc_count (allowed: psci_call hvc)"
+echo "  SMC calls: $smc_count (allowed: psci_call smc only)"
+echo "  HVC calls: $hvc_count (must be 0 - smc only)"
 echo "  SVC calls: $svc_count (must be 0)"
+if [ "$hvc_count" -ne 0 ]; then
+	echo "error: unexpected HVC hypervisor call found in Stage 0b binary (conduit must be SMC only)!" >&2
+	exit 1
+fi
 if [ "$svc_count" -ne 0 ]; then
 	echo "error: unexpected SVC supervisor call found in binary!" >&2
 	exit 1

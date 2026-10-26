@@ -174,10 +174,15 @@ fastboot boot inputs/recovery_test.img
 Wait 15–20 seconds for recovery to boot.
 
 ### Step 3: Read and Save the Persistent Ramoops Log
-Confirm root adb access and read the console zone buffer:
+Confirm root adb access and pull the console zone buffer:
 
 ```powershell
-adb shell cat /sys/fs/pstore/console-ramoops-0 > stage0_ramoops.log
+adb pull /sys/fs/pstore/console-ramoops-0 stage0_ramoops.log
+```
+
+Privacy check (never paste its output):
+```powershell
+Select-String -Path stage0_ramoops.log -Pattern 'serial|imei|PARTUUID|androidboot\.|MAC address'
 ```
 
 *(Expected size: a few kilobytes containing the `=== LAVENDER STAGE 0 DIAGNOSTIC START ===` banner and identical register values to the on-screen console).*
@@ -262,20 +267,29 @@ fastboot boot shim/out/stage0b-boot-gz-ramdisk.img
 
 *(If refused by ABL, try `stage0b-boot-gz.img`, then `stage0b-boot-ramdisk.img`)*.
 
-### 10.3 What to Do on Specific Failure Modes
+### 10.3 What to Do on Specific Failure Modes & PSCI Return Decoding
 
-1. **On TIMEOUT (`GOLD CORE STATUS: TIMEOUT`)**:
-   - The primary core waited ~3 seconds but the secondary core did not set the magic marker (`0x5354473042474c44`).
-   - Look at `CPU_ON_64 RET`:
-     - `0x00000000` (`PSCI_SUCCESS`): Firmware accepted the call, but the core failed to start or trapped in secondary entry. Inspect pstore log for any secondary exception.
-     - `0xFFFFFFFFFFFFFE` (`-2`, `PSCI_INVALID_PARAMETERS`): MPIDR affinity `0x100` rejected.
-     - `0xFFFFFFFFFFFFFF` (`-1`, `PSCI_NOT_SUPPORTED`): PSCI `CPU_ON_64` function ID not supported by ABL/firmware.
+1. **PSCI Return Value Decoding (`CPU_ON_64 RET`)**:
+   Standard PSCI error return codes (signed 32-bit return values in 64-bit register `x0`):
+   - `0x0000000000000000` (`0`): **`PSCI_SUCCESS`** — Firmware accepted the request and released the target core from reset.
+   - `0xFFFFFFFFFFFFFFFF` (`-1`): **`PSCI_NOT_SUPPORTED`** — Function ID (`0xC4000003`) not implemented or disallowed by EL3 secure monitor.
+   - `0xFFFFFFFFFFFFFFFE` (`-2`): **`PSCI_INVALID_PARAMETERS`** — Affinity/MPIDR target (`0x100`) or entry point address rejected.
+   - `0xFFFFFFFFFFFFFFFD` (`-3`): **`PSCI_DENIED`** — Access denied or core cannot be turned on in current security state.
+   - `0xFFFFFFFFFFFFFFFC` (`-4`): **`PSCI_ALREADY_ON`** — **INFORMATIVE (NOT FAILURE)**. The target core is already awake or out of reset. The shim treats this as informative and waits for the shared struct anyway.
+   - `0xFFFFFFFFFFFFFFFB` (`-5`): **`PSCI_ON_PENDING`** — Target core is transitioning state.
+   - `0xFFFFFFFFFFFFFFFA` (`-6`): **`PSCI_INTERNAL_FAILURE`** — Power controller / firmware internal error.
+
+2. **On TIMEOUT (`GOLD CORE STATUS: TIMEOUT`)**:
+   - The primary core waited ~3 seconds (timed via `CNTVCT_EL0` using `CNTFRQ_EL0` or FDT clock-frequency `0x124f800`) but the secondary core did not set `STG0B_GOLD_MAGIC` (`0x5354473042474c44`).
+   - If `CPU_ON_64 RET` was `0` or `-4` (`ALREADY_ON`), check whether `magic` was set to `STG0B_EXC_MAGIC` (`0x5354473042455843`). If the secondary core took an early exception trap, its dedicated vector handler recorded `exc_slot`, `exc_esr`, `exc_far`, and `exc_elr` into the shared struct.
    - Photograph the screen and proceed immediately to Pstore Readback (§10.4).
-2. **On a PANIC (Maroon Screen)**:
-   - Indicates an early exception trap was caught by the vector table.
+
+3. **On a PANIC (Maroon Screen on Primary Core)**:
+   - Indicates an unexpected exception was caught by the primary core vector table.
    - Note the displayed `FAR_ELx`, `ESR_ELx`, and `SLOT`.
    - Hold Power + Volume Down into fastboot, boot recovery, and pull the log.
-3. **On Screen Blank / Unchanged**:
+
+4. **On Screen Blank / Unchanged**:
    - Hold Power + Volume Down continuously until the orange FASTBOOT logo appears.
    - Boot recovery (`fastboot boot inputs/recovery_test.img`) and check if `console-ramoops-0` exists. If it exists, the shim executed but display failed; if absent, ABL did not execute the image.
 
@@ -289,24 +303,24 @@ fastboot boot shim/out/stage0b-boot-gz-ramdisk.img
 
 Steps:
 1. From the Stage 0b screen, **hold Power + Volume Down** until the orange FASTBOOT screen appears.
-2. Boot recovery:
+2. Boot recovery from RAM:
    ```powershell
    fastboot boot inputs/recovery_test.img
    ```
 3. Once booted into recovery, pull the log to a **new file**:
    ```powershell
-   adb shell cat /sys/fs/pstore/console-ramoops-0 > stage0b_ramoops.log
+   adb pull /sys/fs/pstore/console-ramoops-0 stage0b_ramoops.log
    ```
 4. Verify file size:
    ```powershell
    (Get-Item stage0b_ramoops.log).Length
    ```
    *(Expected: ~2,000 to ~4,000 bytes)*.
-5. Check for sensitive identifiers before inspecting or pasting:
+5. Privacy check (never paste its output):
    ```powershell
-   Select-String -Path stage0b_ramoops.log -Pattern "serial|imei|mac|androidboot"
+   Select-String -Path stage0b_ramoops.log -Pattern 'serial|imei|PARTUUID|androidboot\.|MAC address'
    ```
-   *(Do NOT paste the output of this grep!)*
+   *(Confirm zero unexpected leaks; NEVER paste this grep output).*
 
 ---
 

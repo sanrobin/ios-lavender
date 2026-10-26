@@ -40,7 +40,7 @@ stage0b_boot_info:
 	.balign 128
 	.globl stage0b_shared
 stage0b_shared:
-	.quad	0	/* 0x00: magic (0x5354473042474c44 "STG0BGLD") */
+	.quad	0	/* 0x00: magic (0x5354473042474c44 "STG0BGLD" or 0x5354473042455843 "STG0BEXC") */
 	.quad	0	/* 0x08: current_el */
 	.quad	0	/* 0x10: midr */
 	.quad	0	/* 0x18: mpidr */
@@ -52,10 +52,10 @@ stage0b_shared:
 	.quad	0	/* 0x48: isar1 */
 	.quad	0	/* 0x50: daif */
 	.quad	0	/* 0x58: cntvct */
-	.quad	0	/* 0x60: reserved / pad */
-	.quad	0	/* 0x68: reserved / pad */
-	.quad	0	/* 0x70: reserved / pad */
-	.quad	0	/* 0x78: reserved / pad */
+	.quad	0	/* 0x60: exc_slot */
+	.quad	0	/* 0x68: exc_esr */
+	.quad	0	/* 0x70: exc_far */
+	.quad	0	/* 0x78: exc_elr */
 
 	.text
 	.globl get_secondary_entry_pa
@@ -135,8 +135,8 @@ secondary_entry:
 	/* Preserve shared struct physical pointer in x19 */
 	mov	x19, x0
 
-	/* 3. Install exception vectors for secondary core at active EL */
-	adr	x1, vectors
+	/* 3. Install dedicated secondary exception vectors at active EL */
+	adr	x1, sec_vectors
 	mrs	x2, CurrentEL
 	lsr	x2, x2, #2
 	cmp	x2, #2
@@ -197,7 +197,85 @@ sec_park:
 	b	sec_park
 
 /*
- * Exception vectors for diagnosing unexpected traps
+ * Dedicated Secondary Core Exception Vectors & Handler
+ *
+ * Secondary core exception vectors write ESR/FAR/ELR and vector slot into
+ * the shared handshake struct and park in a wfe loop.
+ *
+ * CRITICAL RULE: Absolutely NO calls to console, framebuffer, or pstore.
+ */
+.macro sec_vent slot
+	.balign	0x80
+	mov	x18, #\slot
+	b	sec_exc_handler
+.endm
+
+	.balign	0x800
+	.globl sec_vectors
+sec_vectors:
+	sec_vent 0
+	sec_vent 1
+	sec_vent 2
+	sec_vent 3
+	sec_vent 4
+	sec_vent 5
+	sec_vent 6
+	sec_vent 7
+	sec_vent 8
+	sec_vent 9
+	sec_vent 10
+	sec_vent 11
+	sec_vent 12
+	sec_vent 13
+	sec_vent 14
+	sec_vent 15
+
+	.globl sec_exc_handler
+sec_exc_handler:
+	/* Locate shared struct PA using PC-relative adr */
+	adr	x19, stage0b_shared
+	str	x18, [x19, #0x60]	/* exc_slot */
+
+	mrs	x16, CurrentEL
+	lsr	x16, x16, #2
+	cmp	x16, #2
+	b.ne	1f
+	mrs	x17, esr_el2
+	str	x17, [x19, #0x68]	/* exc_esr */
+	mrs	x17, far_el2
+	str	x17, [x19, #0x70]	/* exc_far */
+	mrs	x17, elr_el2
+	str	x17, [x19, #0x78]	/* exc_elr */
+	b	2f
+1:
+	mrs	x17, esr_el1
+	str	x17, [x19, #0x68]	/* exc_esr */
+	mrs	x17, far_el1
+	str	x17, [x19, #0x70]	/* exc_far */
+	mrs	x17, elr_el1
+	str	x17, [x19, #0x78]	/* exc_elr */
+2:
+	dsb	sy
+
+	/* Magic marker indicating secondary exception: STG0BEXC (0x5354473042455843) */
+	ldr	x17, =0x5354473042455843
+	str	x17, [x19, #0x00]
+
+	/* Clean shared struct (128 bytes) to Point of Coherency (PoC) */
+	dc	civac, x19
+	add	x17, x19, #64
+	dc	civac, x17
+	dsb	sy
+
+	/* Signal primary core */
+	sev
+
+sec_exc_park:
+	wfe
+	b	sec_exc_park
+
+/*
+ * Primary core exception vectors for diagnosing unexpected traps
  */
 .macro vent slot
 	.balign	0x80
