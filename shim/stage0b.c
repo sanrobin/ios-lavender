@@ -250,6 +250,9 @@ void stage0b_main(uintptr_t dtb_from_abl)
 	}
 	con_skip();
 
+	/* Explicit page transition before Phase 3 so Gold Core results are never clipped */
+	con_page(2500);
+
 	/* =========================================================================
 	 * PHASE 3: Gold Core Bringup via PSCI CPU_ON_64
 	 * ========================================================================= */

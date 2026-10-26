@@ -13,7 +13,7 @@ _head:
 	b	_start			/* code0 */
 	.long	0			/* code1 */
 	.quad	0x80000			/* text_offset = 0x80000 */
-	.quad	_end			/* image_size (linked at 0) */
+	.quad	0x1a000			/* image_size = 0x1a000 (106,496 bytes, matches _end) */
 	.quad	0xa			/* flags: LE, 4K pages, place anywhere */
 	.quad	0			/* res2 */
 	.quad	0			/* res3 */

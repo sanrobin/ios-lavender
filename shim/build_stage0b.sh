@@ -24,13 +24,16 @@ $CC $CFLAGS -c stage0b.c -o out/stage0b.o
 $CC $CFLAGS -c console.c -o out/console.o
 $CC $CFLAGS -c fdt.c -o out/fdt.o
 
-echo "[2/7] Checking for absolute relocations in C objects..."
-abs=$($READELF -r out/stage0b.o out/console.o out/fdt.o | grep -c ABS64 || true)
-if [ "$abs" != 0 ]; then
-	echo "error: $abs absolute relocations found in Stage 0b objects!" >&2
-	exit 1
-fi
-echo "  Passed: 0 ABS64 relocations (code is link-agnostic & PC-relative)."
+echo "[2/7] Checking for absolute relocations in all Stage 0b objects..."
+for obj in out/start_stage0b.o out/stage0b.o out/console.o out/fdt.o; do
+	abs=$($READELF -r "$obj" | grep -c ABS64 || true)
+	if [ "$abs" != 0 ]; then
+		echo "error: $abs absolute relocations found in $obj!" >&2
+		exit 1
+	fi
+	echo "  $obj: 0 ABS64 relocations."
+done
+echo "  Passed: 0 ABS64 relocations across all objects (link-agnostic & PC-relative)."
 
 echo "[3/7] Linking Stage 0b ELF..."
 $CC $CFLAGS -static -T shim.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N \
@@ -47,13 +50,22 @@ echo "  Raw Stage 0b Image size: $size bytes"
 echo "  Auditing instructions and system registers in stage0b.elf..."
 $OBJDUMP -d out/stage0b.elf > out/stage0b.dis
 
-# Check exclusive instructions (ldxr, stxr, ldadd, etc)
-excl_count=$(grep -E "ldxr|stxr|ldaxr|stlxr|ldadd|swp|cas" out/stage0b.dis | grep -v "<" | wc -l || true)
-echo "  Exclusive instructions in binary: $excl_count (must be 0)"
+# Check broadened exclusive/atomic instructions without filter
+excl_count=$(grep -E "ldxr|stxr|ldaxr|stlxr|ldxp|stxp|ldaxp|stlxp|ldadd|ldclr|ldset|ldeor|ldsmax|ldsmin|ldumax|ldumin|swp|cas|stadd|stclr|stset|steor" out/stage0b.dis | wc -l || true)
+echo "  Exclusive/atomic instructions in binary: $excl_count (must be 0)"
 if [ "$excl_count" -ne 0 ]; then
 	echo "error: exclusive / atomic instructions detected in Stage 0b binary!" >&2
 	exit 1
 fi
+
+# Check sec_vectors alignment (must be 2048 / 0x800 byte aligned)
+sec_vec_addr=$($NM out/stage0b.elf | awk '$3=="sec_vectors"{print $1}')
+sec_vec_dec=$((16#$sec_vec_addr))
+if [ $((sec_vec_dec % 2048)) -ne 0 ]; then
+	echo "error: sec_vectors address $sec_vec_addr is NOT 2 KB aligned!" >&2
+	exit 1
+fi
+echo "  sec_vectors address: 0x$sec_vec_addr (2 KB aligned confirmed)."
 
 # Check SMC / HVC instructions
 smc_count=$(grep -E "\ssmc\s" out/stage0b.dis | wc -l || true)

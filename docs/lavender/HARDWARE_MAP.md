@@ -379,18 +379,40 @@ Direct physical execution on the device via `fastboot boot shim/out/stage0-boot-
 
 ---
 
-## 11. Remaining Inventory of UNKNOWN & UNVERIFIED Items
+## 11. Live Stage 0b Hardware Verification Results (`CONFIRMED`)
+
+Direct physical execution on the device via `fastboot boot shim/out/stage0b-boot-gz-ramdisk.img` (2026-10-26) verified the following ground truths, recorded in `/sys/fs/pstore/console-ramoops-0` (extracted as `stage0b_ramoops.log`, 2,622 bytes, 77 lines):
+
+| Parameter | Observed Live Value | Status | Technical Significance & Evidence |
+|---|---|---|---|
+| **PSCI Interface** | PSCI 1.0 (`0x00010000`), conduit **`smc`** | **`CONFIRMED`** | `/psci` compatible `arm,psci-1.0`, method `smc`. `enable-method = "psci"` on `cpu@0-3` and `cpu@100-103`. Calling `PSCI_VERSION` via SMC returned `0x10000`. |
+| **Gold Core CPU_ON** | `CPU_ON_64` for `0x100` returned **`0`** (`PSCI_SUCCESS`) | **`CONFIRMED`** | Firmware powers up Gold Core 4 (`MPIDR 0x80000100`) via standard 64-bit PSCI call `0xc4000003`. |
+| **Secondary Entry State**| Entry at `0x800808c0`, EL: **`EL1`**, SCTLR: **`0x00c00800`** | **`CONFIRMED`** | Gold core wakes directly at EL1 with MMU (`M=0`), D-Cache (`C=0`), and I-Cache (`I=0`) completely disabled. |
+| **Gold Core Identity** | `MIDR = 0x51af8002`, `MPIDR = 0x80000100` | **`CONFIRMED`** | Kryo 260 Gold (part `0x800`, Cortex-A73 derivative r0p2, implementer `0x51` Qualcomm). |
+| **Gold Core 16 KB Granule**| `ID_AA64MMFR0 = 0x00101122` => **`TGran16 = 1`** | **`CONFIRMED`** | **CRITICAL ARCHITECTURAL MILESTONE**: 16 KB translation granule is **FULLY SUPPORTED** in hardware on the Gold cores! Enables native 16 KB Apple XNU kernel bringup. |
+| **Boot Core 16 KB Granule**| `ID_AA64MMFR0 = 0x00001122` => **`TGran16 = 0`** | **`CONFIRMED`** | Silver cores (Cortex-A53) DO NOT support 16 KB granule. XNU must run exclusively on the 4 Gold cores (`0x100..0x103`, `cpus=4`) with Silver cores parked. |
+| **Instruction Features** | `ISAR0 = 0x00011120`, `ISAR1 = 0` (Both Cores) | **`CONFIRMED`** | Both Silver and Gold cores conform to ARMv8.0-A baseline. **No LSE atomics** (`ldadd`/`cas`/`swp` absent in hardware; load-linked/store-exclusive or soft-atomic emulation required). |
+| **Cache Architecture** | `CTR_EL0 = 0x84448004`, `CLIDR_EL1 = 0x0a200023` | **`CONFIRMED`** | 64-byte D-cache and I-cache line sizes. Cache level 1 separate I/D, level 2 unified. |
+| **Arch Timer Frequency** | `CNTFRQ_EL0 = 0x0124f800` (19,200,000 Hz / 19.2 MHz) | **`CONFIRMED`** | Exactly matches FDT `/timer` and `/clocks/xo_board`. `CNTVCT_EL0` virtual counter verified advancing (delta `0xc5548` ticks). |
+| **Secondary Handshake** | Plain aligned stores into `stage0b_shared` (`0x80085f00`) | **`CONFIRMED`** | MMU-off handshake with PoC cache clean (`dc civac`) and `sev`/`wfe` signaling worked reliably without contention or deadlocks. |
+| **Display Overflow** | On-screen console overflowed after line ~45 (`PSCI METHOD: smc`) | **`CONFIRMED`** | Framebuffer height (2340 px) with scale-3 font allows 45 rows. Pstore at `0xa0000000` captured 100% of all 77 lines through `=== STAGE 0B DONE ===`. (Paging fix implemented in `console.c`). |
+
+---
+
+## 12. Remaining Inventory of UNKNOWN & UNVERIFIED Items
 
 | Item | Status | Impact | Verification Action |
 |---|---|---|---|
-| Gold Core 16 KB Granule (`TGran16`) | **`UNVERIFIED`** | XNU 16 KB memory paging | Stage 0b wakes Core 4 (`MPIDR 0x100`) via PSCI |
-| Gold Core ISA & Capabilities | **`UNVERIFIED`** | Compiler target / atomics | Stage 0b reads `ID_AA64*` registers on Core 4 |
-| PSCI Functionality & Conduit | **`UNVERIFIED`** | CPU bringup & core parking | Stage 0b tests `PSCI_VERSION` and `CPU_ON_64` |
+| Gold Companion Cores (`0x101..0x103`) | **`UNVERIFIED`** | Multi-core XNU SMP (`cpus=4`) | Stage 1 wakes Cores 0x101..0x103 via PSCI |
+| Gold Core 16 KB MMU Identity Mapping | **`UNVERIFIED`** | Transition into 16 KB virtual memory | Stage 1 builds 16 KB page tables and tests MMU |
+| Large Ramdisk Ingestion by ABL (~20 MB)| **`UNVERIFIED`** | Bundling XNU Mach-O payload as ramdisk | Stage 0c boots 20 MB dummy ramdisk |
+| Boot Image Buffer RAM Location | **`UNKNOWN`** | Alternate payload location | Stage 0c scans free DRAM for `"ANDROID!"` magic |
 | `EXT_CSD` Register State | **`UNKNOWN`** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths | Phase 3 read-only probe behind write-fence |
 | Bootloader eMMC Clock/Power State | **`UNKNOWN`** (Risk R7) | eMMC register accessibility | Phase 3 read-only probe |
+| Physical Timer vs Virtual Timer (EL1) | **`UNVERIFIED`** | XNU timer subsystem bringup | Register-only timer test (`CNTV` vs `CNTP` poll) |
 | Anti-Rollback (ARB) Fuse Index | **`UNVERIFIED`** | Downgrade protection | Never flash MIUI older than 12.5.3 |
 | Splash Region Triple Buffering Purpose | **`UNVERIFIED`** | Buffer allocation semantics | Low impact; simplefb at `0x9d400000` is active |
 
 ---
 
-*End of Hardware Map. Phase 2 execution approved for Stage 0b / Stage 0c diagnostic images only.*
+*End of Hardware Map. Stage 0b verification complete: Gold cores support 16 KB pages; Stage 1 MMU test designed.*

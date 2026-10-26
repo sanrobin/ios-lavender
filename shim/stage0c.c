@@ -173,10 +173,6 @@ void stage0c_main(uintptr_t dtb_from_abl)
 
 		/* 4 KB step, aligned 8-byte reads only, strictly within free range */
 		for (uint64_t addr = rng->start; addr <= rng->end - 8; addr += 0x1000) {
-			/* Clean and invalidate cache line before reading Device RAM */
-			__asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
-			__asm__ volatile("dsb sy" ::: "memory");
-
 			volatile uint64_t *p = (volatile uint64_t *)addr;
 			if (*p == ANDROID_BOOT_MAGIC) {
 				range_hits++;

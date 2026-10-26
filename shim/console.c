@@ -118,6 +118,51 @@ void con_clear(uint32_t bg)
 	row = 0;
 }
 
+static void timer_delay_ms(uint32_t ms)
+{
+	uint64_t freq;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	if (freq == 0)
+		freq = 19200000ULL; /* 19.2 MHz fallback */
+	uint64_t target_ticks = (freq * ms) / 1000ULL;
+	uint64_t start;
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
+	while (1) {
+		uint64_t now;
+		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+		if ((now - start) >= target_ticks)
+			break;
+	}
+}
+
+void con_clear_text(void)
+{
+	for (int y = TEXT_START_Y; y < FB_H; y++) {
+		for (int x = 0; x < FB_W; x++) {
+			set_pixel(x, y, con_bg);
+		}
+	}
+	uintptr_t stride = (con_bpp == 4) ? FB_STRIDE_4BPP : FB_STRIDE_3BPP;
+	clean_and_invalidate_range((uintptr_t)con_fb_base + (uintptr_t)TEXT_START_Y * stride,
+				   (uintptr_t)con_fb_base + (uintptr_t)FB_H * stride);
+	row = 0;
+}
+
+void con_page(uint32_t delay_ms)
+{
+	if (delay_ms > 0)
+		timer_delay_ms(delay_ms);
+	con_clear_text();
+}
+
+void con_check_page(void)
+{
+	if (row >= MAX_ROWS) {
+		timer_delay_ms(2500); /* 2.5 second pause before clearing page */
+		con_clear_text();
+	}
+}
+
 void con_draw_test_pattern(void)
 {
 	/* 1. Top Section (y: 0..59): 4 Solid Primary Color Bars across full width */
@@ -218,12 +263,14 @@ static int str_len(const char *s)
 
 void con_skip(void)
 {
+	con_check_page();
 	pstore_write("\n");
 	row++;
 }
 
 void con_str(const char *label, const char *s)
 {
+	con_check_page();
 	pstore_write(label);
 	pstore_write(": ");
 	pstore_write(s);
@@ -235,6 +282,7 @@ void con_str(const char *label, const char *s)
 		if (col >= MAX_COLS) {
 			flush_row(row);
 			row++;
+			con_check_page();
 			col = LABEL_COLS;
 		}
 		put_char(col++, *s++, WHITE);
@@ -268,6 +316,7 @@ void con_hex(const char *label, uint64_t v)
 
 void con_hex2(const char *label, const char *a, uint64_t va, const char *b, uint64_t vb)
 {
+	con_check_page();
 	char buf_a[19], buf_b[19];
 	buf_a[0] = '0'; buf_a[1] = 'x';
 	if (va > 0xffffffffULL)
@@ -303,6 +352,7 @@ void con_hex2(const char *label, const char *a, uint64_t va, const char *b, uint
 		if (col + need > MAX_COLS) {
 			flush_row(row);
 			row++;
+			con_check_page();
 			col = LABEL_COLS;
 		} else {
 			col = put_str(col, " ", WHITE);
@@ -320,6 +370,7 @@ void con_hexdump_64(const char *label, uintptr_t addr)
 {
 	con_str(label, "");
 	for (int line = 0; line < 4; line++) {
+		con_check_page();
 		char lbuf[11];
 		lbuf[0] = '+';
 		fmt_hex(lbuf + 1, line * 16, 2);

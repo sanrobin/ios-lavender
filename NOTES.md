@@ -2,52 +2,81 @@
 
 ## Agent handoff / active work (2026-10-26, latest)
 
-### >>> UPDATE 2026-10-26: Stage 0b Fixes & Secondary Vector Isolation, Stage 0c Extended Scan, HackiOS Corrections, & Project Silicium UEFI Port Verification <<<
+### >>> UPDATE 2026-10-26 (MILESTONE): Stage 0b Hardware Confirmation (TGran16=1 on Gold Core), Stage 1 Gold Core MMU & Multi-Core Design/Build, Stage 0c Plain-Load Audit, Console Paging Fix, & Phase 2 Plan <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
-- **Milestones Completed**:
-  1. **Stage 0b Pre-Execution Fixes & Instruction Audit (`CONFIRMED & BUILT`)**:
-     - **PSCI Conduit Strict Enforcement**: `psci_call` disassembly strictly consists of 3 instructions (`mov w0, w0; smc #0x0; ret`). It executes ONLY the conduit named by the `/psci` node (`live.dts` says "smc"). If method is not exactly "smc", the call is skipped, the detected method is printed, and execution never falls through to `hvc`. Disassembly verified in `out/stage0b.dis`.
-     - **Timer Fallback & Progression**: If `CNTFRQ_EL0` reads 0, the shim falls back to the FDT timer `clock-frequency` (`0x124f800` = 19.2 MHz from `live.dts` `/timer` and `/clocks/xo_board`) for the ~3 second timeout. Both `CNTFRQ_EL0`, `FDT_TIMER_FREQ`, and `EFF_TIMER_FREQ` are printed to screen and pstore.
-     - **Secondary Core Vector Isolation**: The secondary core installs dedicated exception vectors (`sec_vectors`). If an exception traps on the secondary core, `sec_exc_handler` records `exc_slot`, `exc_esr`, `exc_far`, and `exc_elr` into `stage0b_shared`, writes `STG0B_EXC_MAGIC` (`0x5354473042455843`), cleans cache to PoC, sends `sev`, and parks in `wfe`. **Crucially, the secondary core never calls any console, framebuffer, or pstore function.**
-     - **PSCI Return Decoding in Code & Runbook**: Implemented full 64-bit return decoding for `CPU_ON_64`: `0` SUCCESS, `-1` (`0xFFFFFFFFFFFFFFFF`) NOT_SUPPORTED, `-2` (`0xFFFFFFFFFFFFFFFE`) INVALID_PARAMETERS, `-3` (`0xFFFFFFFFFFFFFFFD`) DENIED, `-4` (`0xFFFFFFFFFFFFFFFC`) ALREADY_ON, `-5` (`0xFFFFFFFFFFFFFFFB`) ON_PENDING, `-6` (`0xFFFFFFFFFFFFFFFA`) INTERNAL_FAILURE. Treated `ALREADY_ON` (`-4`) as informative (primary proceeds to wait for shared struct anyway), not as failure.
-     - **Readback Command Modernization**: Replaced every `adb shell cat ... > file` with `adb pull /sys/fs/pstore/console-ramoops-0 <filename>`. Added mandatory privacy check: `Select-String -Pattern 'serial|imei|PARTUUID|androidboot\.|MAC address'`.
-     - **Progress Markers & Hang Visibility**: Implemented explicit progress markers before each phase (`[0B:1]`, `[0B:2]`, `[0B:3]`) and final `=== STAGE 0B DONE ===` line to guarantee any hang is visible from the last line in `console-ramoops-0`.
-     - **Stage 0b Build Audit Passed**:
-       - 0 ABS64 relocations (code is link-agnostic & PC-relative).
-       - 0 exclusive / atomic instructions (`ldxr`, `stxr`, `swp`, `cas`, etc.).
-       - SMC calls: Exactly 1 (`smc #0` inside `psci_call`).
-       - HVC calls: Exactly 0 (no HVC instruction in binary).
-       - SVC calls: Exactly 0.
-       - Arm64 boot header `image_size = 0x1e000` (122,880 bytes) matches `_end = 0x1e000` to the byte.
-       - Stacks: primary stack top `0x9fa0`, secondary stack top `0xdfa0`, both fully enclosed within the image reservation.
-       - Image artifacts:
-         - `out/stage0b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256 `6a2671e0cc4416a89206bb69a3bc69b48714ac2067a6061c92becf4efce6f8a3` (Recommended #1)
-         - `out/stage0b-boot-gz.img`: 532,480 bytes | SHA-256 `299dddbced10174e3d18c873ac9afb57f0432cb26a5c282dd7aef282a9ba3d78`
-         - `out/stage0b-boot-ramdisk.img`: 647,168 bytes | SHA-256 `f88688601ce1d94a887c4774588f596cc414acb16d4fe803f4ac34fb1cb05ba5`
-         - `out/stage0b-boot.img`: 643,072 bytes | SHA-256 `2568aba4980ba97cbd8e13bebaf0103735584053cc1458ffa22d5da205fda302`
-  2. **Stage 0c Extended Memory Scan (`CONFIRMED & BUILT`)**:
-     - Extended read-only scan to 6 free DRAM ranges covering everything above `0xA0400000` up to `0xFFFFFFFF` (Bank 1 upper, 1532 MB) and `0x100000000` to `0x17E4BFFFF` (Bank 2, 2020 MB).
-     - Strictly avoids all FDT reserved-memory regions (`wlan_msa`, `removed_regions`, `modem`, `adsp`, `pil_mba`, `cdsp`, `splash_region` framebuffer, `dfps_data_mem`, `pstore_reserve_mem`).
-     - Aligned 8-byte reads, 4 KB steps, `dc civac` cache clean.
-     - Progress marker per bank / range logged to screen and pstore.
-     - Hit reporting capped at 32. Total ranges scanned reported.
-     - 0 ABS64 relocations (inline character arrays used in `struct scan_range`), 0 exclusive instructions, 0 SMC/HVC/SVC calls.
-     - Image artifacts:
-       - `out/stage0c-boot-gz-ramdisk.img`: 21,499,904 bytes | SHA-256 `3f38a27556fddac3533cd1b87b5edb442f4681d900fd41eafa7e9f945f13b1f1`
-  3. **HackiOS Comparative Analysis Corrections (`HACKIOS_COMPARISON.md`)**:
-     - Updated Section 3.3: Changed "16 KB granule is mandatory in hardware" on A78/A55 to "implemented (verify in the Arm TRM)".
-     - Explained that adopting HackiOS's `small_cores` scheduling or SMT pairing is moot on lavender if Silver cores cannot run 16 KB XNU: since Stage 0 proved `TGran16 = 0` on Core 0, Silver cores cannot participate in 16 KB XNU execution at all. If Gold cores support 16 KB, lavender must run as a 4-core Gold-only system with Silver cores parked.
-     - Confirmed zero lines of code from HackiOS `loader.c` or `redwood.patch` were copied into the repo.
-  4. **Project Silicium UEFI Port for Lavender (Verified Upstream & Read-Only Analysis)**:
-     - Documented Status.md URL: `https://github.com/Project-Silicium/Mu-Silicium/blob/main/Status.md`.
-     - Verified status: Xiaomi Redmi Note 7 (`lavender`, Snapdragon 660), State: **Inactive** (contributor `index986`).
-     - Corrected earlier text: Display, internal storage, side buttons, USB DEVICE mode, mass storage and SD card work; USB host mode, USB PD and Linux boot do not. Windows boot boots Windows PE only (restricted to 23H2 and older Windows builds).
-     - Read-only analysis of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg`:
-       - Memory Map: `MemoryMapLib.c` defines Kernel (0x80000000, 88MB), SMEM (0x86000000, 2MB), DXE Heap (0x94000000, 148MB), Display Reserved (0x9D400000, 36MB), FV (0x9F800000, 2MB), ABOOT FV (0x9FA00000, 2MB), UEFI FD (0x9FC00000, 3MB), SEC Heap (0x9FF00000, 560KB), MMU PageTables (0x9FF8D000, 12KB).
-       - GIC / Timer / PSCI: `ArmPkg/Drivers/ArmGicDxe`, `TimerDxe` (`USE_PHYSICAL_TIMER = 1` at 19.2 MHz), `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1`.
-       - eMMC / SDHCI Driver: Relies on Qualcomm's proprietary closed-source `SdccDxe.efi` binary driving the SDC1 controller at `0x07C40000` with `Sdc1GpioConfigOn`.
-       - Display / GOP Setup: Framebuffer at `0x9D400000` (1080x2340 32-bit ARGB/XRGB) via Qualcomm's proprietary `DisplayDxe.efi` binary.
+- **Physical Hardware Ground Truths Confirmed (Source: `stage0b_ramoops.log`, 2026-10-26)**:
+  1. **Gold Core 16 KB Granule SUPPORTED (`TGran16 = 1`)**:
+     - `ID_AA64MMFR0 = 0x00101122` on Gold Core 0x100 (`MPIDR 0x80000100`, `MIDR 0x51AF8002`, Kryo 260 Gold r0p2).
+     - **CRITICAL ARCHITECTURAL VERDICT**: Native 16 KB Apple XNU kernel bringup is **FEASIBLE IN HARDWARE** on lavender's Gold cluster!
+  2. **Silver Core 16 KB Granule UNSUPPORTED (`TGran16 = 0`)**:
+     - `ID_AA64MMFR0 = 0x00001122` on Boot Core 0 (`MPIDR 0x80000000`, `MIDR 0x51AF8014`, Kryo 260 Silver r0p4).
+     - Silver cores cannot execute 16 KB-granule XNU code. Lavender must run as a **4-core Gold-only system (`cpus=4`, Gold 0x100..0x103)** with Silver cores permanently parked in `wfe`.
+  3. **PSCI 1.0 (version `0x10000`) & SMC Conduit Confirmed**:
+     - FDT `/psci` specifies `method = "smc"`. `enable-method = "psci"` on `cpu@0-3` and `cpu@100-103`.
+     - `CPU_ON_64` (`0xc4000003`) for `0x100` returned `0` (`PSCI_SUCCESS`). Gold core entered at EL1 with MMU and caches off (`SCTLR = 0x00C00800`).
+  4. **Architectural Register Dump (Both Clusters)**:
+     - Both cores: ARMv8.0-A baseline (`ID_AA64ISAR0 = 0x00011120`, `ISAR1 = 0`). **No LSE atomics** (`ldadd`/`cas`/`swp` absent in hardware).
+     - `CTR_EL0 = 0x84448004` (64-byte lines), `CLIDR_EL1 = 0x0A200023`.
+     - `CNTFRQ_EL0 = 0x0124F800` (19.2 MHz, matching FDT). Virtual counter `CNTVCT_EL0` runs cleanly (delta `0xC5548` ticks).
+  5. **Secondary Handshake Confirmed**:
+     - Aligned plain stores into `stage0b_shared` (`0x80085F00`) with MMU off, PoC cache clean (`dc civac`), and `sev`/`wfe` signaling worked reliably without deadlock.
+  6. **On-Screen Display Overflow Documented & Fixed**:
+     - On-screen console overflowed at ~45 lines; text after `PSCI METHOD: smc` clipped on display. Persistent ramoops pstore at `0xA0000000` captured 100% of all 77 lines through `=== STAGE 0B DONE ===`.
+- **Milestones Completed & Artifacts Built**:
+  1. **Console Paging / Anti-Overflow Implementation (`shim/console.c`, `shim/console.h`)**:
+     - Implemented `con_clear_text()` (clears `TEXT_START_Y` to `FB_H`, flushes FB cache, resets `row = 0`).
+     - Implemented `con_page(uint32_t delay_ms)` (delays via virtual timer before clearing text area).
+     - Implemented `con_check_page()` (triggers automatic 2.5s pause and page clear when `row >= MAX_ROWS (40)`).
+     - Pstore logging channel is NEVER cleared and continuously preserves 100% of the log.
+  2. **Stage 0c Scan Hardening & Audit (`shim/stage0c.c`, `shim/build_stage0c.sh`)**:
+     - Removed `dc civac` and `dsb sy` from the read-only memory scan loop. Scan is now 100% plain aligned 64-bit loads only.
+     - Broadened exclusive/atomic scan to 24 atomic instructions (`ldxr|stxr|ldaxr|stlxr|ldxp|stxp|ldaxp|stlxp|ldadd|ldclr|ldset|ldeor|ldsmax|ldsmin|ldumax|ldumin|swp|cas|stadd|stclr|stset|steor`) without filter: **0 atomics**.
+     - Fixed `start_stage0c.S` `image_size` (`0x1a000`) to eliminate `R_AARCH64_ABS64`.
+     - Verified 0 ABS64 relocations across `start_stage0c.o`, `stage0c.o`, `console.o`, `fdt.o`.
+     - Rebuilt artifacts:
+       - `out/stage0c-boot-gz-ramdisk.img`: 21,499,904 bytes | SHA-256 `d6c178ce7be022e05e46a1e32cec95185d497f478219fa5492f0297480917358`
+  3. **Stage 1 Gold Core MMU & Multi-Core Test Designed & Built (`DO NOT RUN`)**:
+     - Files: `shim/start_stage1.S`, `shim/stage1.c`, `shim/build_stage1.sh`.
+     - Primary Silver core verifies SMC conduit, invokes `CPU_ON_64` for Gold Core 0x100.
+     - Gold Core 0x100 builds identity-mapped 16 KB-granule page tables (5 tables = 80 KB in `pt_pool`) covering ONLY:
+       - Shim image, stacks, and shared struct (`0x80080000 - 0x800C0000`, Normal WB Inner Shareable)
+       - Framebuffer continuous splash (`0x9D400000 - 0x9F700000`, Normal Non-Cacheable)
+       - Persistent ramoops pstore (`0xA0000000 - 0xA03FFFFF`, Device-nGnRnE)
+       - All other L2 32 MB blocks are UNMAPPED (fault) to eliminate any speculative access to firmware carveouts.
+     - Gold Core installs `MAIR_EL1` (`0x44FF00UL`), `TCR_EL1` (`T0SZ=28`, `TG0=16KB`, `IPS=40bit`), `TTBR0_EL1`, enables MMU with caches justified via PoC clean/invalidate, verifies identity execution, records success, disables MMU, and signals primary.
+     - Phase 2 wakes companion cores `0x101`, `0x102`, `0x103` one at a time via `CPU_ON_64`, verifying `MIDR` and `TGran16` with bounded timeouts.
+     - Full Audit Passed:
+       - 0 ABS64 relocations across `start_stage1.o`, `stage1.o`, `console.o`, `fdt.o`.
+       - Broadened exclusive/atomic scan: 0 across binary.
+       - `sec_vectors` address `0x0000000000001000` (2 KB aligned confirmed).
+       - Secondary entry is 100% PC-relative (`adr` / literal pool / register-relative stores).
+       - SMC = 1 (`psci_call smc`), HVC = 0, SVC = 0.
+       - Header `image_size = 0x35000` matches `_end = 0x35000` (217,088 bytes) to the byte.
+       - Artifacts:
+         - `out/stage1-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256 `f9dd13a220310d42f3dc278e5113d811f700c0c097eef5e2204f67404642cb33`
+  4. **Phase 2 Implementation Plan Written (`docs/lavender/PHASE2_PLAN.md`)**:
+     - Comprehensive blueprint from Stage 0b to XNU `start_first_cpu`.
+     - Covers Silver->Gold handoff protocol, Gold-only `cpus=4` SMP topology, Silver core `wfe` parking, Gold early register setup, payload placement at `PHYS_BASE = 0xa4000000` (`MEM_SIZE = 0xd8000000`), `mkadt.py` hardware constants, `boot-args`, and code reuse.
+  5. **HackiOS & Mu-Silicium Corrections (`docs/lavender/HACKIOS_COMPARISON.md`)**:
+     - Quoted Mu-Silicium `ConfigurationMapLib.c` for `0x07C40000`.
+     - Corrected SDC1 base `0x07C40000` from "Agreement" to **`DISCREPANCY`**: `HARDWARE_MAP.md` (`live.dts`, `bootdevice.txt`, `iomem.txt`) proves lavender's eMMC controller is at `0x0c0c4000`. `0x07C40000` in Mu-Silicium refers to SDC2 (MicroSD slot) or legacy MSM8996 template.
+     - Marked `gcc_sdcc1_apps_clk` and `VMMC/VQMMC` as **`UNVERIFIED`**.
+     - Added open architecture question and register-only timer diagnostic plan for physical timer (`CNTP_*`) vs virtual timer (`CNTV_*`) at EL1.
+- **Inventory of UNKNOWN / UNVERIFIED**:
+  1. Gold Companion Cores (`0x101..0x103`): `UNVERIFIED` (Stage 1 verifies).
+  2. Gold Core 16 KB MMU Transition: `UNVERIFIED` (Stage 1 verifies).
+  3. Large Ramdisk Ingestion by ABL (~20 MB): `UNVERIFIED` (Stage 0c decides).
+  4. Boot Image Buffer RAM Location: `UNKNOWN` (Stage 0c decides).
+  5. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
+  6. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
+  7. Physical Timer (`CNTP_*`) at EL1: `UNVERIFIED` (register-only timer test).
+  8. Anti-Rollback (ARB) Fuse Index: `UNVERIFIED`.
+- **Next Concrete Actions**:
+  - User reviews Stage 0c and Stage 1 design artifacts.
+  - User executes Stage 0c on device (`fastboot boot shim/out/stage0c-boot-gz-ramdisk.img`) to verify 20 MB ramdisk ingestion and scan for boot image RAM buffer.
+  - Pull and verify `stage0c_ramoops.log`.
+  - When approved, user executes Stage 1 on device (`fastboot boot shim/out/stage1-boot-gz-ramdisk.img`) to test Gold core 16 KB MMU and wake companion cores 0x101..0x103.
        - USB Device Driver: Synopsys DWC3 USB peripheral controller via Qualcomm's proprietary `UsbfnDwc3Dxe.efi` + `UsbDeviceDxe.efi` + `UsbMsdDxe.efi`.
        - Packaging & Launch: Packaged into boot image via `DeviceBuild.py` and `lavender.fdf`, booted via `fastboot boot` without touching eMMC partitions.
      - Cross-check against `HARDWARE_MAP.md`: Agreements confirmed on DRAM base (`0x80000000`), Framebuffer base (`0x9D400000`), Shared IMEM (`0x146BF000`), Timer frequency (19.2 MHz), SDC1 controller base (`0x07C40000`), and 8 active cores. Discrepancies noted: package includes leftover generic `UFSDxe.efi` (lavender is eMMC 5.1), Display buffer is 36 MB in UEFI vs 35 MB in FDT, and UEFI FD links at `0x9FC00000`.

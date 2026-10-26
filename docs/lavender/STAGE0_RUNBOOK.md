@@ -340,45 +340,72 @@ Stage 0c is built and ready in `shim/out/` (to be executed after Stage 0b):
 
 ---
 
-## 12. TEST_LOG_TEMPLATE (Stage 0b Report)
+## 12. Verified Stage 0b Hardware Test Report (`CONFIRMED`)
 
-Copy and fill this template after running Stage 0b:
+Source: `stage0b_ramoops.log` (2,622 bytes, 77 lines) read back from `/sys/fs/pstore/console-ramoops-0`:
 
 ```markdown
 ### Stage 0b Hardware Test Report
-- **Date / Time**: 
-- **Image Variant Booted**: [stage0b-boot-gz-ramdisk.img / stage0b-boot-gz.img / other]
+- **Date / Time**: 2026-10-26
+- **Image Variant Booted**: stage0b-boot-gz-ramdisk.img (Recommended Variant 1)
 - **Visual Display Check**:
-  - Any text running past right edge: [YES / NO]
-  - Second memory bank displayed as: [0x0000000100000000 / 0x0]
-- **Boot Core Architectural Registers**:
-  - `ID_AA64PFR0_EL1`: 0x________________
-  - `ID_AA64MMFR0_EL1`: 0x________________ (PARange: ___, TGran16: ___, TGran4: ___, TGran64: ___)
-  - `ID_AA64MMFR1_EL1`: 0x________________
-  - `ID_AA64MMFR2_EL1`: 0x________________
-  - `CTR_EL0`: 0x________________
-  - `CLIDR_EL1`: 0x________________
-  - `CNTFRQ_EL0`: 0x________________
-  - `CNTVCT_EL0 (t0 / t1 / delta)`: 0x________ / 0x________ / 0x________
-  - Timer advancing confirmed: [YES / NO]
+  - Any text running past right edge: NO (all labels and hex values aligned within 43 columns)
+  - Second memory bank displayed as: 0x0000000100000000 (Base: 0x100000000, Size: 0x7E4C0000)
+  - Screen Overflow: Overflowed after line ~45 ("PSCI METHOD: smc"); pstore log had 100% of the output.
+- **Boot Core Architectural Registers (Core 0, Silver)**:
+  - `EL`: 0x00000001, `DAIF`: 0x000003C0, `SCTLR`: 0x00C00800
+  - `MPIDR_EL1`: 0x0000000080000000
+  - `MIDR_EL1`: 0x0000000051AF8014 (part 0x801, Kryo 260 Silver r0p4)
+  - `ID_AA64PFR0_EL1`: 0x0000000001002222 (all ELs AArch64+AArch32, FP/AdvSIMD implemented, GIC sysreg = 1)
+  - `ID_AA64MMFR0_EL1`: 0x0000000000001122 (PARange: 2 = 40-bit, TGran16: 0 = UNSUPPORTED, TGran4: 0, TGran64: 0)
+  - `ID_AA64MMFR1_EL1`: 0x0000000000000000
+  - `ID_AA64MMFR2_EL1`: 0x0000000000000000
+  - `ID_AA64ISAR0_EL1`: 0x0000000000011120
+  - `ID_AA64ISAR1_EL1`: 0x0000000000000000 (ARMv8.0-A baseline: no PAN, VHE, LSE atomics, HAFDBS)
+  - `CTR_EL0`: 0x0000000084448004 (64-byte lines)
+  - `CLIDR_EL1`: 0x000000000A200023
+  - `CNTFRQ_EL0`: 0x000000000124F800 (19.2 MHz)
+  - `CNTVCT_EL0 (vct0 / vct1 / delta)`: 0x2EA8DD73 / 0x2EB532BB / 0x000C5548
+  - Timer advancing confirmed: YES (CNTVCT RUNS PROVEN)
 - **PSCI & FDT Probing**:
-  - `/psci` compatible: ________________
-  - `/psci` method: [smc / hvc]
-  - `PSCI_VERSION` return: 0x________________
+  - `/psci` compatible: arm,psci-1.0
+  - `/psci` method: smc
+  - CPU nodes: cpu@0-3 and cpu@100-103 all specify enable-method = "psci"
+  - `PSCI_VERSION` return: 0x0000000000010000 (PSCI 1.0)
 - **Gold Core (Core 4, reg 0x100) Bringup**:
-  - `CPU_ON_64` return code: 0x________________
-  - Wakeup status: [SUCCESS / TIMEOUT]
-  - `GOLD CURRENTEL`: [EL1 / EL2]
-  - `GOLD MIDR`: 0x________________
-  - `GOLD MPIDR`: 0x________________
-  - `GOLD SCTLR`: 0x________________
-  - `GOLD MMFR0`: 0x________________
-  - `GOLD TGran16`: [0 = Unsupported / 1 = Supported]
-  - `GOLD ISAR0 / ISAR1`: 0x________________ / 0x________________
+  - `CPU_ON_64` return code: 0x0000000000000000 (0: PSCI_SUCCESS)
+  - Wakeup status: WAKEUP SUCCESS
+  - `GOLD CURRENTEL`: 0x0000000000000001 (EL1)
+  - `GOLD MIDR`: 0x0000000051AF8002 (part 0x800, Kryo 260 Gold r0p2)
+  - `GOLD MPIDR`: 0x0000000080000100
+  - `GOLD SCTLR`: 0x0000000000C00800 (MMU and caches off)
+  - `GOLD MMFR0`: 0x0000000000101122
+  - `GOLD TGran16`: 0x0000000000000001 (**CONFIRMED: 16KB GRANULE SUPPORTED ON GOLD CORE!**)
+  - `GOLD ISAR0 / ISAR1`: 0x0000000000011120 / 0x0000000000000000
 - **Pstore Readback Verification**:
-  - Pulled into new filename (`stage0b_ramoops.log`): [YES / NO]
-  - File size: ________ bytes (expected ~2–4 KB)
-  - Identifiers verified redacted before pasting: [YES]
-  - Final marker `=== STAGE 0B DONE ===` present: [YES / NO]
+  - Pulled into new filename (`stage0b_ramoops.log`): YES
+  - File size: 2,622 bytes (expected ~2–4 KB)
+  - Identifiers verified redacted: YES (Select-String privacy check clean)
+  - Final marker `=== STAGE 0B DONE ===` present: YES
 ```
+
+---
+
+## 13. Stage 1 Overview & Prebuilt Artifacts (MMU Test)
+
+Stage 1 is designed and built in `shim/out/` (DO NOT RUN until approved):
+- Gold Core 0x100 builds identity-mapped 16 KB-granule page tables covering ONLY:
+  - Shim image, stacks, and shared struct (`0x80080000 - 0x800C0000`, Normal WB Inner Shareable)
+  - Continuous splash framebuffer (`0x9D400000 - 0x9F700000`, Normal Non-Cacheable)
+  - Persistent ramoops pstore (`0xA0000000 - 0xA03FFFFF`, Device-nGnRnE)
+  - All other 32 MB blocks are UNMAPPED (fault) to eliminate any speculative access to firmware carveouts.
+- Installs `MAIR_EL1`, `TCR_EL1` (`T0SZ=28`, `TG0=16KB`, `IPS=40bit`), `TTBR0_EL1`, enables MMU (`SCTLR_M | SCTLR_I | SCTLR_C`), runs routine under MMU, verifies identity execution, disables MMU, and signals primary core.
+- Phase 2 wakes companion cores `0x101`, `0x102`, and `0x103` one at a time via PSCI `CPU_ON_64`, verifying `MIDR` and `TGran16` with bounded timeouts.
+
+### Stage 1 Built Artifacts:
+- `out/stage1-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `f9dd13a220310d42f3dc278e5113d811f700c0c097eef5e2204f67404642cb33` (Recommended #1)
+- `out/stage1-boot-gz.img`: 532,480 bytes | SHA-256: `5c389a09368a72c2d6f2d5273c6bf668a4f42a612da30028008b1334815da130`
+- `out/stage1-boot-ramdisk.img`: 741,376 bytes | SHA-256: `08f3b1d58f43a2b52193dd34e112fe56fc37fa986fa446847e96fe07ea21cfe4`
+- `out/stage1-boot.img`: 737,280 bytes | SHA-256: `6be595bdb6bdbaf3bd647f28968790c3cda681262ac02e460eaafcabedb78d13`
+
 

@@ -24,12 +24,16 @@
 #define PSTORE_CAPACITY	(PSTORE_SIZE - 12UL) /* Header takes 12 bytes */
 
 #define MAX_COLS	43
+#define MAX_ROWS	40
 
 extern int con_bpp;
 extern volatile uint8_t *con_fb_base;
 
 void con_init(int bpp);
 void con_clear(uint32_t bg);
+void con_clear_text(void);
+void con_page(uint32_t delay_ms);
+void con_check_page(void);
 void con_skip(void);
 void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);

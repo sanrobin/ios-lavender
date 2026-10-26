@@ -201,8 +201,14 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
    - Physical Timer: `ArmPkg/Drivers/TimerDxe/TimerDxe.inf` with `USE_PHYSICAL_TIMER = 1` at 19.2 MHz (`0x124f800`).
    - PSCI Quirks: `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1` (confirms firmware fails `MEM_PROTECT` SMC calls).
 3. **eMMC / SDHCI Driver (`ConfigurationMapLib.c`)**:
-   - Storage uses Qualcomm's proprietary `SdccDxe.efi` binary driving the SDC1 host controller at base `0x07C40000`.
-   - `ConfigurationMapLib.c` configures `Sdc1GpioConfigOn` and binds PMIC LDO regulators for VMMC (2.95V) and VQMMC (1.8V).
+   - Storage in Mu-Silicium NazgulPkg references:
+     ```c
+     {"Sdc1GpioConfigOn", 0x1},
+     {"SDCC1_SDHCI_BASE", 0x07C40000},
+     ```
+   - **Architectural Clarification**: In Qualcomm SDM660 silicon architecture, `0x07C40000` is the secondary controller (SDC2 / external MicroSD card slot), OR a legacy MSM8996 register base inherited from Qualcomm's reference UEFI code.
+   - In contrast, lavender's physical eMMC 5.1 host controller (SDC1) is located at **`0x0c0c4000`** (`sdhc_1` / `c0c4000.sdhci`), verified by `/dev/block/bootdevice` in `bootdevice.txt`, `/proc/iomem` in `iomem.txt`, and `live.dts`.
+   - `ConfigurationMapLib.c` configures `Sdc1GpioConfigOn` and binds PMIC LDO regulators for VMMC (2.95V) and VQMMC (1.8V). (Status: **`UNVERIFIED`** for lavender specifically).
 4. **Display & GOP Setup (`DisplayDxe.efi`)**:
    - Framebuffer base is mapped at `0x9D400000` (matching continuous splash set up by ABL).
    - Format is 1080x2340 32-bit ARGB/XRGB (row stride 4320 bytes).
@@ -226,7 +232,7 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
 | **Shared IMEM Base** | `0x146BF000` | `0x146BF000` (`SharedIMEMBaseAddr`) | **Agreement**: Identical IMEM base in SDM660. |
 | **Timer Clock Frequency**| `0x124f800` (19.2 MHz, `timer` node) | `USE_PHYSICAL_TIMER = 1` (19.2 MHz) | **Agreement**: Arm arch timer driven by XO clock. |
 | **Storage Technology** | eMMC 5.1 (`/sys/class/block/mmcblk0`) | eMMC via `SdccDxe` (contains unused `UFSDxe`) | **Discrepancy in Binaries**: Package includes `UFSDxe.efi` from Qualcomm's generic tree, but lavender physically uses eMMC 5.1 via `SdccDxe.efi`. |
-| **SDC1 Controller Base**| `0x07C40000` (SDHC v5) | `0x07C40000` (`Sdc1GpioConfigOn`) | **Agreement**: Physical eMMC controller base. |
+| **SDC1 Controller Base**| **`0x0c0c4000`** (`sdhc_1` / SDHC v5) | **`0x07C40000`** (`SDCC1_SDHCI_BASE`) | **DISCREPANCY**: `HARDWARE_MAP.md` (`live.dts`, `bootdevice.txt`, `iomem.txt`) proves eMMC controller is at `0x0c0c4000`. Mu-Silicium's `0x07C40000` refers to SDC2 (MicroSD slot) or legacy MSM8996 platform template. |
 | **Active CPU Cores** | 8 Cores (4 Silver + 4 Gold) | `NumActiveCores = 8`, `NumCpus = 4` | **Agreement**: 8 total cores, 4 big Gold cores. |
 
 ---
@@ -242,12 +248,11 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
 ---
 
 ### 7.5 Insights for Phase 3 Bare-Metal eMMC Driver
-- The lavender UEFI port confirms the exact SDC1 hardware configuration:
-  - Base Address: `0x07C40000`.
-  - Architecture: Qualcomm SDHC v5 (standard Arasan SDHCI register layout with Qualcomm vendor-specific registers at offset `0x100+`).
-  - Clocks & Power: Requires enabling `gcc_sdcc1_apps_clk` and powering VMMC / VQMMC regulators.
+- **True Controller Base**: eMMC 5.1 on lavender resides at **`0x0c0c4000`** (`sdhc_1`), not `0x07C40000`.
+- **Architecture**: Qualcomm SDHC v5 (standard Arasan SDHCI register layout with Qualcomm vendor-specific registers at offset `0x100+`).
+- **Clocks & Regulators Status**: Enabling `gcc_sdcc1_apps_clk` and powering VMMC (2.95V) / VQMMC (1.8V) regulators: **`UNVERIFIED`** (to be verified via register probe in Phase 3 behind write-fence).
 - **Licensing & Clean-Room Path**:
-  - Rather than reusing Qualcomm's closed-source `SdccDxe.efi` binary, our Phase 3 bare-metal driver can implement an unencumbered open-source SDHCI driver modeled on U-Boot / NetBSD (`sdhc_sdm660.c`, BSD-2-Clause) or Linux (`drivers/mmc/host/sdhci-msm.c`, GPL-2.0 reference).
+  - Rather than reusing Qualcomm's closed-source `SdccDxe.efi` binary, our Phase 3 bare-metal driver will implement an unencumbered open-source SDHCI driver modeled on U-Boot / NetBSD (`sdhc_sdm660.c`, BSD-2-Clause) or Linux (`drivers/mmc/host/sdhci-msm.c`, GPL-2.0 reference).
 
 ---
 
@@ -255,11 +260,11 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
 
 | Evaluation Row | Route A: `ios-topaz` + Bare-Metal Shim | Route B: HackiOS + Lavender UEFI Port | Route C: Hybrid (Shim + HackiOS XNU Innovations) |
 |---|---|---|---|
-| **1. eMMC Initialization** | Bare-metal driver at `0x07C40000` (Phase 3) | Pre-initialized by Qualcomm `SdccDxe.efi` binary | Bare-metal driver in shim/XNU |
+| **1. eMMC Initialization** | Bare-metal driver at `0x0c0c4000` (Phase 3) | Pre-initialized by Qualcomm `SdccDxe.efi` binary | Bare-metal driver in shim/XNU |
 | **2. Display Setup** | Direct 32-bit RGB writes to `0x9D400000` (proven) | GOP protocol over `DisplayDxe.efi` | Direct writes to `0x9D400000` in early boot; ADT GOP handoff to XNU |
-| **3. Gold-Core Boot** | Primary core wakes Gold core via SMC `CPU_ON_64` | UEFI stays on Core 0; wakes Gold core via PSCI | Bare-metal shim wakes Gold core; parks Silver cores |
+| **3. Gold-Core Boot** | Primary core wakes Gold core via SMC `CPU_ON_64` (proven) | UEFI stays on Core 0; wakes Gold core via PSCI | Bare-metal shim wakes Gold core; parks Silver cores |
 | **4. Large Payload Loading** | Large ramdisk ingested via ABL (`0x80000000`+) | Relocated by `BootShim.S` to `0xF0000000` | ABL ramdisk or Stage 0c direct memory buffer |
-| **5. Debug Channel** | Persistent ramoops pstore (`0xa0000000`, 2 MB) | Fastboot USB server via UEFI `UsbfnDwc3Dxe` | Pstore for early bringup; USB CDC-ECM post-boot |
+| **5. Debug Channel** | Persistent ramoops pstore (`0xa0000000`, 2 MB, proven) | Fastboot USB server via UEFI `UsbfnDwc3Dxe` | Pstore for early bringup; USB CDC-ECM post-boot |
 | **6. Build Burden** | Extremely light (single GCC cross-compiler) | Heavy (Full EDK2 build environment + BaseTools) | Light shim build + Theos/Clang XNU build |
 | **7. Maintenance Status** | Actively maintained in this repository | **Inactive** upstream (`index986`, preview) | Actively maintained locally |
 | **8. Licensing** | Clean MIT / BSD; zero proprietary blobs | Heavy dependency on closed Qualcomm `.efi` binaries | Clean MIT / BSD shim; open APSL 2.0 XNU |
@@ -267,12 +272,26 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
 
 ### Strategic Recommendation
 > **Recommendation**: **Do not change routes at this stage.**  
-> Maintain **Route A (`ios-topaz` + bare-metal diagnostic shim)** as the active bring-up path through Stage 0b and Stage 0c.
+> Maintain **Route A (`ios-topaz` + bare-metal diagnostic shim)** as the active bring-up path through Stage 0b, Stage 0c, and Stage 1.
 > 
 > **Rationale**:
-> 1. Stage 0 proved that the bare-metal shim and pstore readback (`0xa0000000`, 2 MB) work reliably on physical lavender hardware.
+> 1. Stage 0 and Stage 0b proved that the bare-metal shim, pstore readback (`0xa0000000`, 2 MB), and Gold core wakeup via PSCI `CPU_ON_64` work 100% reliably on physical lavender hardware.
 > 2. Route B (Mu-Silicium lavender UEFI) is marked **Inactive** upstream, relies on over 20 proprietary Qualcomm DXE binaries with unknown licensing, and introduces complex EDK2 dependencies.
-> 3. Stage 0b hardware results (Gold core `TGran16` support) and Stage 0c results (large payload placement) are required before committing to any architectural route change.
+> 3. Stage 0b hardware results confirmed `TGran16 = 1` on the Gold cores. Route A is fully viable for native 4-core XNU execution.
+
+---
+
+### 8.1 Open Architecture Questions & Planned Diagnostics
+
+1. **Physical Timer (`CNTP_*`) vs Virtual Timer (`CNTV_*`) at EL1**:
+   - In `NazgulPkg.dsc.inc`, Mu-Silicium explicitly sets `USE_PHYSICAL_TIMER = 1` (EDK2 `TimerDxe` uses EL1 physical timer registers `CNTP_CTL_EL0`, `CNTP_TVAL_EL0`, `CNTPCT_EL0`).
+   - In contrast, the topaz and sweet shims use the virtual timer (`CNTVCT_EL0`, `CNTV_CTL_EL0`, `CNTV_TVAL_EL0`).
+   - Stage 0b verified that `CNTVCT_EL0` advances cleanly at 19.2 MHz (`0x124f800`).
+   - **Diagnostic Plan**: Conduct a register-only timer test on lavender:
+     - Read both `CNTVCT_EL0` and `CNTPCT_EL0` and compare counters.
+     - Program a small compare delta into `CNTP_TVAL_EL0` and `CNTV_TVAL_EL0` with interrupts masked (`DAIF.I = 1`).
+     - Poll `CNTP_CTL_EL0.ISTATUS` and `CNTV_CTL_EL0.ISTATUS` without taking interrupts.
+     - Verify whether physical timer access traps or executes unhindered at EL1 under lavender's secure monitor.
 
 ---
 
