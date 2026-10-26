@@ -252,10 +252,10 @@ Stage 0b evaluates CPU capabilities on the performance cluster (Kryo 260 Gold / 
 
 | Priority | Image File | Payload | Ramdisk | Size (Bytes) | SHA-256 |
 |---|---|---|---|---|---|
-| **1 (TRY FIRST)** | **`shim/out/stage0b-boot-gz-ramdisk.img`** | `Image_0b.gz-dtb` | 44-byte dummy | 532,480 | `a32b430b92d0ca7b441b5f40b4bec4b75624cdbd22b45f71bacb24256687bfd9` |
-| **2** | **`shim/out/stage0b-boot-gz.img`** | `Image_0b.gz-dtb` | None | 528,384 | `325abcd4b71272052afd7d1773108fcf032213f0a78cc84e622707fb14e76b11` |
-| **3** | **`shim/out/stage0b-boot-ramdisk.img`** | Raw `Image-dtb_0b` | 44-byte dummy | 647,168 | `f6ec4e1263824ba8020568d118dca87a4e9ec10944cf19c5ef50b253edaab570` |
-| **4** | **`shim/out/stage0b-boot.img`** | Raw `Image-dtb_0b` | None | 643,072 | `bb938c265f410f73d008fdac114fd0bdd4dde66e4bce3b5409b4ce6830c1bad9` |
+| **1 (TRY FIRST)** | **`shim/out/stage0b-boot-gz-ramdisk.img`** | `Image_0b.gz-dtb` | 44-byte dummy | 536,576 | `6a2671e0cc4416a89206bb69a3bc69b48714ac2067a6061c92becf4efce6f8a3` |
+| **2** | **`shim/out/stage0b-boot-gz.img`** | `Image_0b.gz-dtb` | None | 532,480 | `299dddbced10174e3d18c873ac9afb57f0432cb26a5c282dd7aef282a9ba3d78` |
+| **3** | **`shim/out/stage0b-boot-ramdisk.img`** | Raw `Image-dtb_0b` | 44-byte dummy | 647,168 | `f88688601ce1d94a887c4774588f596cc414acb16d4fe803f4ac34fb1cb05ba5` |
+| **4** | **`shim/out/stage0b-boot.img`** | Raw `Image-dtb_0b` | None | 643,072 | `2568aba4980ba97cbd8e13bebaf0103735584053cc1458ffa22d5da205fda302` |
 
 ### 10.2 HUMAN ONLY Execution Command
 
