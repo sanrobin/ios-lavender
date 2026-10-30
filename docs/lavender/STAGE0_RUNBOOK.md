@@ -391,21 +391,51 @@ Source: `stage0b_ramoops.log` (2,622 bytes, 77 lines) read back from `/sys/fs/ps
 
 ---
 
-## 13. Stage 1 Overview & Prebuilt Artifacts (MMU Test)
+## 13. Stage 1a Overview & Prebuilt Artifacts (Companion Cores Wakeup, No MMU)
 
-Stage 1 is designed and built in `shim/out/` (DO NOT RUN until approved):
-- Gold Core 0x100 builds identity-mapped 16 KB-granule page tables covering ONLY:
+Stage 1a is designed and built in `shim/out/` (DO NOT RUN until approved):
+- Primary Silver Core 0 wakes companion Gold cores `0x101`, `0x102`, and `0x103` sequentially via PSCI `CPU_ON_64` (conduit: `smc`).
+- Cores execute at EL1 with MMU and caches disabled.
+- Each core reads and records:
+  - `MIDR_EL1`
+  - `MPIDR_EL1`
+  - `ID_AA64MMFR0_EL1` (extracting `TGran16` from bits [23:20])
+  - `CurrentEL`
+  - `SCTLR_EL1`
+- Writes values to dedicated fields in `stage1a_shared`, cleans to PoC (`dc civac`), signals `sev`, and parks in `wfe`.
+- Uses console paging with at least 8.0-second pauses; finishes with a final summary page that stays on screen indefinitely.
+
+### Stage 1a Built Artifacts:
+- `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `6b156c3d68e815d01cd286fe252f27ce630821cdcf82dfdd9f223d8bd0acfff3` (Recommended #1)
+- `out/stage1a-boot-gz.img`: 532,480 bytes | SHA-256: `660c04205a27c23313bfcece7ce8e5a7e969f9b22af14a49ef79398971d4727f`
+- `out/stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256: `a0a8a8f5ca1087bab672d470a13b574394d286b1cdd47911bb213fdd548b5652`
+- `out/stage1a-boot.img`: 643,072 bytes | SHA-256: `7ee64b3177b74c92a7ad5ee2868db3981c70da78e5a89f5e8802163522772c44`
+
+---
+
+## 14. Stage 1b Overview & Prebuilt Artifacts (Gold Core 16 KB MMU Diagnostic)
+
+Stage 1b is designed and built in `shim/out/` (DO NOT RUN until approved):
+- Tests 16 KB translation granule identity MMU operation exclusively on Gold Core `0x100`.
+- Gate: Checks `TGran16` first; if 0, aborts immediately with `STAGE_1B_ABORT_NO_TG16` marker without touching MMU registers.
+- Builds 16 KB page tables (Root L2 table + 4 L3 page tables) identity-mapping ONLY:
   - Shim image, stacks, and shared struct (`0x80080000 - 0x800C0000`, Normal WB Inner Shareable)
   - Continuous splash framebuffer (`0x9D400000 - 0x9F700000`, Normal Non-Cacheable)
-  - Persistent ramoops pstore (`0xA0000000 - 0xA03FFFFF`, Device-nGnRnE)
+  - Persistent ramoops pstore (`0xA0000000 - 0xA0400000`, Device-nGnRnE)
   - All other 32 MB blocks are UNMAPPED (fault) to eliminate any speculative access to firmware carveouts.
-- Installs `MAIR_EL1`, `TCR_EL1` (`T0SZ=28`, `TG0=16KB`, `IPS=40bit`), `TTBR0_EL1`, enables MMU (`SCTLR_M | SCTLR_I | SCTLR_C`), runs routine under MMU, verifies identity execution, disables MMU, and signals primary core.
-- Phase 2 wakes companion cores `0x101`, `0x102`, and `0x103` one at a time via PSCI `CPU_ON_64`, verifying `MIDR` and `TGran16` with bounded timeouts.
+- Installs `MAIR_EL1` (`0x000000000044ff00`), `TCR_EL1` (`0x00000002759cb51c`, `T0SZ=28`, `TG0=16KB`, `EPD1=1`, `TG1=16KB`, `IPS=40bit`), `TTBR0_EL1`.
+- Stepwise progression markers and register read-backs in `stage1b_shared`:
+  - Step A: Tables built and flushed to PoC (`STAGE_1B_TABLES_BUILT`)
+  - Step B: Registers programmed and read back (`STAGE_1B_REGS_SET`)
+  - Step C: MMU enabled (`SCTLR_EL1 = 0x00C01805`, `I=1, C=1, M=1`), execution under translation (`STAGE_1B_MMU_ON`)
+  - Step D: MMU disabled cleanly (`SCTLR_EL1 = 0x00C00800`, `STAGE_1B_MMU_OFF`)
+  - Step E: Done (`STAGE_1B_DONE`)
+- Uses console paging with at least 8.0-second pauses; finishes with a final summary page that stays on screen indefinitely.
 
-### Stage 1 Built Artifacts:
-- `out/stage1-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `f9dd13a220310d42f3dc278e5113d811f700c0c097eef5e2204f67404642cb33` (Recommended #1)
-- `out/stage1-boot-gz.img`: 532,480 bytes | SHA-256: `5c389a09368a72c2d6f2d5273c6bf668a4f42a612da30028008b1334815da130`
-- `out/stage1-boot-ramdisk.img`: 741,376 bytes | SHA-256: `08f3b1d58f43a2b52193dd34e112fe56fc37fa986fa446847e96fe07ea21cfe4`
-- `out/stage1-boot.img`: 737,280 bytes | SHA-256: `6be595bdb6bdbaf3bd647f28968790c3cda681262ac02e460eaafcabedb78d13`
+### Stage 1b Built Artifacts:
+- `out/stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `5a95c8193f58c6839dee3db28eebae4e7e901fe3173744ac946c643ea551e839` (Recommended #1)
+- `out/stage1b-boot-gz.img`: 532,480 bytes | SHA-256: `2726cdd957a202e314469dbbbb939e28037cb123beacbd46980a238620447d96`
+- `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `fa8a12537662dd7184b4a725089cbceeb89b5435cc672f858c7fcfc906845be5`
+- `out/stage1b-boot.img`: 737,280 bytes | SHA-256: `9ae5750514a12f61ac35fbdbc8c491c5901906db3ddd5625abd2fbd47f1a5763`
 
 

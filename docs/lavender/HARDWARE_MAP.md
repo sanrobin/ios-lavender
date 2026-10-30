@@ -403,8 +403,8 @@ Direct physical execution on the device via `fastboot boot shim/out/stage0b-boot
 
 | Item | Status | Impact | Verification Action |
 |---|---|---|---|
-| Gold Companion Cores (`0x101..0x103`) | **`UNVERIFIED`** | Multi-core XNU SMP (`cpus=4`) | Stage 1 wakes Cores 0x101..0x103 via PSCI |
-| Gold Core 16 KB MMU Identity Mapping | **`UNVERIFIED`** | Transition into 16 KB virtual memory | Stage 1 builds 16 KB page tables and tests MMU |
+| Gold Companion Cores (`0x101..0x103`) | **`UNVERIFIED`** | Multi-core XNU SMP (`cpus=4`) | Stage 1a wakes Cores 0x101..0x103 via PSCI (no MMU) |
+| Gold Core 16 KB MMU Identity Mapping | **`UNVERIFIED`** | Transition into 16 KB virtual memory | Stage 1b builds 16 KB page tables and tests MMU on Core 0x100 |
 | Large Ramdisk Ingestion by ABL (~20 MB)| **`UNVERIFIED`** | Bundling XNU Mach-O payload as ramdisk | Stage 0c boots 20 MB dummy ramdisk |
 | Boot Image Buffer RAM Location | **`UNKNOWN`** | Alternate payload location | Stage 0c scans free DRAM for `"ANDROID!"` magic |
 | `EXT_CSD` Register State | **`UNKNOWN`** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths | Phase 3 read-only probe behind write-fence |
@@ -415,4 +415,4 @@ Direct physical execution on the device via `fastboot boot shim/out/stage0b-boot
 
 ---
 
-*End of Hardware Map. Stage 0b verification complete: Gold cores support 16 KB pages; Stage 1 MMU test designed.*
+*End of Hardware Map. Stage 0b verification complete: Gold cores support 16 KB pages; Stage 1 split into Stage 1a (companion core wakeup) and Stage 1b (16 KB MMU diagnostic).*

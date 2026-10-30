@@ -1,60 +1,81 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Agent handoff / active work (2026-10-26, latest)
+## Agent handoff / active work (2026-10-30, latest)
 
-### >>> UPDATE 2026-10-26 (MILESTONE): Stage 0b Hardware Confirmation (TGran16=1 on Gold Core), Stage 1 Gold Core MMU & Multi-Core Design/Build, Stage 0c Plain-Load Audit, Console Paging Fix, & Phase 2 Plan <<<
+### >>> UPDATE 2026-10-30 (MILESTONE): Stage 1 Split (Stage 1a Companion Cores / Stage 1b 16KB MMU), TCR_EL1 Field Macros & _Static_asserts, SCTLR=0x00C01805 (I=1), Stage Progression Markers, >=8s Paging, & Phase 2 Plan Corrections <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
-- **Physical Hardware Ground Truths Confirmed (Source: `stage0b_ramoops.log`, 2026-10-26)**:
-  1. **Gold Core 16 KB Granule SUPPORTED (`TGran16 = 1`)**:
-     - `ID_AA64MMFR0 = 0x00101122` on Gold Core 0x100 (`MPIDR 0x80000100`, `MIDR 0x51AF8002`, Kryo 260 Gold r0p2).
-     - **CRITICAL ARCHITECTURAL VERDICT**: Native 16 KB Apple XNU kernel bringup is **FEASIBLE IN HARDWARE** on lavender's Gold cluster!
-  2. **Silver Core 16 KB Granule UNSUPPORTED (`TGran16 = 0`)**:
-     - `ID_AA64MMFR0 = 0x00001122` on Boot Core 0 (`MPIDR 0x80000000`, `MIDR 0x51AF8014`, Kryo 260 Silver r0p4).
-     - Silver cores cannot execute 16 KB-granule XNU code. Lavender must run as a **4-core Gold-only system (`cpus=4`, Gold 0x100..0x103)** with Silver cores permanently parked in `wfe`.
-  3. **PSCI 1.0 (version `0x10000`) & SMC Conduit Confirmed**:
-     - FDT `/psci` specifies `method = "smc"`. `enable-method = "psci"` on `cpu@0-3` and `cpu@100-103`.
-     - `CPU_ON_64` (`0xc4000003`) for `0x100` returned `0` (`PSCI_SUCCESS`). Gold core entered at EL1 with MMU and caches off (`SCTLR = 0x00C00800`).
-  4. **Architectural Register Dump (Both Clusters)**:
-     - Both cores: ARMv8.0-A baseline (`ID_AA64ISAR0 = 0x00011120`, `ISAR1 = 0`). **No LSE atomics** (`ldadd`/`cas`/`swp` absent in hardware).
-     - `CTR_EL0 = 0x84448004` (64-byte lines), `CLIDR_EL1 = 0x0A200023`.
-     - `CNTFRQ_EL0 = 0x0124F800` (19.2 MHz, matching FDT). Virtual counter `CNTVCT_EL0` runs cleanly (delta `0xC5548` ticks).
-  5. **Secondary Handshake Confirmed**:
-     - Aligned plain stores into `stage0b_shared` (`0x80085F00`) with MMU off, PoC cache clean (`dc civac`), and `sev`/`wfe` signaling worked reliably without deadlock.
-  6. **On-Screen Display Overflow Documented & Fixed**:
-     - On-screen console overflowed at ~45 lines; text after `PSCI METHOD: smc` clipped on display. Persistent ramoops pstore at `0xA0000000` captured 100% of all 77 lines through `=== STAGE 0B DONE ===`.
-- **Milestones Completed & Artifacts Built**:
-  1. **Console Paging / Anti-Overflow Implementation (`shim/console.c`, `shim/console.h`)**:
-     - Implemented `con_clear_text()` (clears `TEXT_START_Y` to `FB_H`, flushes FB cache, resets `row = 0`).
-     - Implemented `con_page(uint32_t delay_ms)` (delays via virtual timer before clearing text area).
-     - Implemented `con_check_page()` (triggers automatic 2.5s pause and page clear when `row >= MAX_ROWS (40)`).
-     - Pstore logging channel is NEVER cleared and continuously preserves 100% of the log.
-  2. **Stage 0c Scan Hardening & Audit (`shim/stage0c.c`, `shim/build_stage0c.sh`)**:
-     - Removed `dc civac` and `dsb sy` from the read-only memory scan loop. Scan is now 100% plain aligned 64-bit loads only.
-     - Broadened exclusive/atomic scan to 24 atomic instructions (`ldxr|stxr|ldaxr|stlxr|ldxp|stxp|ldaxp|stlxp|ldadd|ldclr|ldset|ldeor|ldsmax|ldsmin|ldumax|ldumin|swp|cas|stadd|stclr|stset|steor`) without filter: **0 atomics**.
-     - Fixed `start_stage0c.S` `image_size` (`0x1a000`) to eliminate `R_AARCH64_ABS64`.
-     - Verified 0 ABS64 relocations across `start_stage0c.o`, `stage0c.o`, `console.o`, `fdt.o`.
-     - Rebuilt artifacts:
-       - `out/stage0c-boot-gz-ramdisk.img`: 21,499,904 bytes | SHA-256 `d6c178ce7be022e05e46a1e32cec95185d497f478219fa5492f0297480917358`
-  3. **Stage 1 Gold Core MMU & Multi-Core Test Designed & Built (`DO NOT RUN`)**:
-     - Files: `shim/start_stage1.S`, `shim/stage1.c`, `shim/build_stage1.sh`.
-     - Primary Silver core verifies SMC conduit, invokes `CPU_ON_64` for Gold Core 0x100.
-     - Gold Core 0x100 builds identity-mapped 16 KB-granule page tables (5 tables = 80 KB in `pt_pool`) covering ONLY:
-       - Shim image, stacks, and shared struct (`0x80080000 - 0x800C0000`, Normal WB Inner Shareable)
-       - Framebuffer continuous splash (`0x9D400000 - 0x9F700000`, Normal Non-Cacheable)
-       - Persistent ramoops pstore (`0xA0000000 - 0xA03FFFFF`, Device-nGnRnE)
-       - All other L2 32 MB blocks are UNMAPPED (fault) to eliminate any speculative access to firmware carveouts.
-     - Gold Core installs `MAIR_EL1` (`0x44FF00UL`), `TCR_EL1` (`T0SZ=28`, `TG0=16KB`, `IPS=40bit`), `TTBR0_EL1`, enables MMU with caches justified via PoC clean/invalidate, verifies identity execution, records success, disables MMU, and signals primary.
-     - Phase 2 wakes companion cores `0x101`, `0x102`, `0x103` one at a time via `CPU_ON_64`, verifying `MIDR` and `TGran16` with bounded timeouts.
-     - Full Audit Passed:
-       - 0 ABS64 relocations across `start_stage1.o`, `stage1.o`, `console.o`, `fdt.o`.
-       - Broadened exclusive/atomic scan: 0 across binary.
-       - `sec_vectors` address `0x0000000000001000` (2 KB aligned confirmed).
-       - Secondary entry is 100% PC-relative (`adr` / literal pool / register-relative stores).
-       - SMC = 1 (`psci_call smc`), HVC = 0, SVC = 0.
-       - Header `image_size = 0x35000` matches `_end = 0x35000` (217,088 bytes) to the byte.
-       - Artifacts:
-         - `out/stage1-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256 `f9dd13a220310d42f3dc278e5113d811f700c0c097eef5e2204f67404642cb33`
+- **Core Milestone Changes**:
+  1. **TCR_EL1 Decoded, Corrected, and Verified**:
+     - Earlier value `0x00000002B51C351C` had lower bits `0x351C`, where bits [15:14] = `0b00` (4 KB granule, NOT 16 KB).
+     - User calculation `0x00000002759CB51C` independently derived and confirmed bit-by-bit:
+       - `T0SZ = 28` (bits [5:0]): 36-bit VA (`2^(64-28) = 64 GB`), walk starts at Level 2 (2048 x 32 MB blocks).
+       - `EPD0 = 0` (bit 7): TTBR0 table walks enabled.
+       - `IRGN0 = 0b01` (bits [9:8]): Normal memory, Inner WB-WA-IS.
+       - `ORGN0 = 0b01` (bits [11:10]): Normal memory, Outer WB-WA-IS.
+       - `SH0 = 0b11` (bits [13:12]): Inner Shareable.
+       - `TG0 = 0b10` (bits [15:14]): 16 KB translation granule for TTBR0_EL1.
+       - `T1SZ = 28` (bits [21:16]): 36-bit VA.
+       - `A1 = 0` (bit 22): ASID in TTBR0.
+       - `EPD1 = 1` (bit 23): TTBR1 table walks DISABLED (unmapped accesses fault).
+       - `IRGN1 = 0b01` (bits [25:24]): Normal memory, Inner WBWA.
+       - `ORGN1 = 0b01` (bits [27:26]): Normal memory, Outer WBWA.
+       - `SH1 = 0b11` (bits [29:28]): Inner Shareable.
+       - `TG1 = 0b01` (bits [31:30]): 16 KB translation granule for TTBR1_EL1 (ARMv8 TG1 encoding: `0b01` = 16 KB).
+       - `IPS = 0b010` (bits [34:32]): 40-bit Intermediate Physical Address (1 TB), matching `ID_AA64MMFR0_EL1.PARange = 2`.
+     - Built using named C field macros with 13 `_Static_assert` checks verifying each field and the overall value at compile time.
+     - Decoded fields printed on framebuffer screen and written to persistent ramoops pstore.
+  2. **SCTLR Value Decision and Justification**:
+     - Value: `0x00C01805` (`M=1, C=1, I=1`).
+     - Justification: `I=1` (Instruction cache enable, bit 12) is explicitly set alongside `C=1` (Data cache enable, bit 2) and `M=1` (MMU enable, bit 0) to establish the execution environment required by Apple XNU EL1 kernel startup. Preceded by `ic iallu; dsb sy; isb` to invalidate any stale instruction cache lines.
+     - Disabled back to `0x00C00800` (`M=0, C=0, I=0`) before parking.
+  3. **Gold Core Stage Progression Markers and Read-backs**:
+     - Shared struct `stage1b_shared` updated with sequential stage markers:
+       - `STAGE_1B_TABLES_BUILT` (`0x314254424C53`): Step A, tables built and cleaned to PoC.
+       - `STAGE_1B_REGS_SET` (`0x314252454753`): Step B, MAIR, TCR, TTBR0 written and read back into struct.
+       - `STAGE_1B_MMU_ON` (`0x31424D4D5531`): Step C, MMU enabled (`0x00C01805`), test execution succeeded.
+       - `STAGE_1B_MMU_OFF` (`0x31424D4D5530`): Step D, MMU cleanly disabled back to `0x00C00800`.
+       - `STAGE_1B_DONE` (`0x3142444F4E45`): Step E, test complete before parking.
+     - Even if a fault occurs during MMU bringup, the primary core reads the last stage marker and register readbacks.
+     - Gold core verifies its own `TGran16` first; if 0, aborts immediately with `STAGE_1B_ABORT_NO_TG16` marker.
+  4. **Work Split into Separate Stage 1a and Stage 1b Images**:
+     - **Stage 1a (`shim/start_stage1a.S`, `shim/stage1a.c`, `shim/build_stage1a.sh`)**:
+       - Sequentially wakes companion Gold cores `0x101`, `0x102`, and `0x103` via PSCI `CPU_ON_64` (conduit: `smc`).
+       - No MMU: Cores execute at EL1 with MMU and caches off.
+       - Reports `MIDR`, `MPIDR`, `ID_AA64MMFR0` (`TGran16`), `CurrentEL`, and `SCTLR`.
+       - Pauses at least 8.0s between pages; ends with a final summary page that stays on screen indefinitely (`for (;;) wfe`).
+       - Artifacts built:
+         - `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256 `6b156c3d68e815d01cd286fe252f27ce630821cdcf82dfdd9f223d8bd0acfff3`
+         - `out/stage1a-boot-gz.img`: 532,480 bytes | SHA-256 `660c04205a27c23313bfcece7ce8e5a7e969f9b22af14a49ef79398971d4727f`
+         - `out/stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256 `a0a8a8f5ca1087bab672d470a13b574394d286b1cdd47911bb213fdd548b5652`
+         - `out/stage1a-boot.img`: 643,072 bytes | SHA-256 `7ee64b3177b74c92a7ad5ee2868db3981c70da78e5a89f5e8802163522772c44`
+     - **Stage 1b (`shim/start_stage1b.S`, `shim/stage1b.c`, `shim/build_stage1b.sh`)**:
+       - Tests 16 KB translation granule identity MMU exclusively on Gold Core `0x100`.
+       - Page tables (5 tables of 16 KB = 80 KB in `pt_pool`, 16 KB aligned):
+         - `0x80080000 - 0x800C0000`: Shim image, stacks, shared struct (`WB_FLAGS | D_PAGE`, Normal WB Inner Shareable, UXN).
+         - `0x9D400000 - 0x9F700000`: Continuous splash framebuffer (`NC_FLAGS | D_PAGE`, Normal Non-Cacheable, PXN/UXN).
+         - `0xA0000000 - 0xA0400000`: Persistent ramoops pstore (`DEV_FLAGS | D_PAGE`, Device-nGnRnE, PXN/UXN).
+         - All other address ranges strictly UNMAPPED (translation fault).
+       - Pauses at least 8.0s between pages; ends with a final summary page that stays on screen indefinitely (`for (;;) wfe`).
+       - Artifacts built:
+         - `out/stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256 `5a95c8193f58c6839dee3db28eebae4e7e901fe3173744ac946c643ea551e839`
+         - `out/stage1b-boot-gz.img`: 532,480 bytes | SHA-256 `2726cdd957a202e314469dbbbb939e28037cb123beacbd46980a238620447d96`
+         - `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256 `fa8a12537662dd7184b4a725089cbceeb89b5435cc672f858c7fcfc906845be5`
+         - `out/stage1b-boot.img`: 737,280 bytes | SHA-256 `9ae5750514a12f61ac35fbdbc8c491c5901906db3ddd5625abd2fbd47f1a5763`
+     - **Audits on Both Stages**:
+       - 0 ABS64 relocations across all objects (`start_*.o`, `stage*.o`, `console.o`, `fdt.o`).
+       - 0 exclusive/atomic instructions in binary disassembly (broadened regex).
+       - `sec_vectors` address strictly 2,048-byte aligned (`0x0000000000001000`).
+       - SMC calls: 1 (psci_call only); HVC calls: 0; SVC calls: 0.
+  5. **Console Paging Updates (`shim/console.c`, `shim/console.h`)**:
+     - Enforced at least 8.0-second timer delay (`timer_delay_ms(8000)`) in `con_page()` and `con_check_page()`.
+     - Final summary pages freeze in an infinite `wfe` loop, keeping diagnostic results visible on screen.
+  6. **`PHASE2_PLAN.md` Corrections**:
+     - Topaz comparisons cited with exact files and lines: `README.md:105, 112` (`cpus=4`); `shim/shim.c:172-176, 512-526` (Silver->Gold handoff with `wfi`). Removed erroneous 8-core SMP / EL2 drop claims.
+     - Marked the `PSCI_CPU_OFF` / RPM watchdog hypothesis explicitly as **`UNVERIFIED`**.
+     - Removed "Device-nGnRnE survives power loss" (DRAM retention is physical property of DRAM/PMIC).
+     - Clarified that `rd=emmcroot0` and `fb=...` in boot-args are **placeholders**; real root comes from sweet/topaz UFS patches (0028/0031 `rd=ufsroot0`), and real FB geometry comes from ADT `/arm-io/framebuffer` plus `sweetfb_*` arguments (patches 0046, 0056, 0092-0103).
+     - Mu-Silicium SDC1 `0x07C40000` cited with exact path: `Silicon/Qualcomm/NazgulPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c`, lines 57-58; marked "SDC2 or legacy base" as **`UNVERIFIED speculation`**.
   4. **Phase 2 Implementation Plan Written (`docs/lavender/PHASE2_PLAN.md`)**:
      - Comprehensive blueprint from Stage 0b to XNU `start_first_cpu`.
      - Covers Silver->Gold handoff protocol, Gold-only `cpus=4` SMP topology, Silver core `wfe` parking, Gold early register setup, payload placement at `PHYS_BASE = 0xa4000000` (`MEM_SIZE = 0xd8000000`), `mkadt.py` hardware constants, `boot-args`, and code reuse.

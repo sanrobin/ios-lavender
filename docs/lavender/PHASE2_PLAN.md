@@ -29,12 +29,12 @@ Transition execution from the primary Silver Core 0, configure early hardware st
 | Architectural Dimension | `ios-topaz` (Snapdragon 680 / SM6225) | `ios-lavender` (Snapdragon 660 / SDM660) |
 |---|---|---|
 | **Entry Core** | Enters on Core 0 (A53 Little Core) | Enters on Core 0 (Silver, Kryo 260 Silver r0p4) |
-| **Initial Exception Level** | EL2 or EL1 | **`EL1`** (`CurrentEL = 0x1`, verified in Stage 0b) |
-| **Translation Granule** | Both Little and Big cores support 4K/64K | **Silver cores: 4K only (`TGran16 = 0`)**<br>**Gold cores: 4K + 16K (`TGran16 = 1`)** |
-| **XNU Core Participation**| All 8 cores run XNU (`small_cores` patch) | **4 Gold cores only (`cpus=4`, Gold 0x100..0x103)** |
-| **Handoff Mechanism** | Little cores drop to EL1 and participate in SMP | **Silver Core 0 acts purely as a bootloader proxy**, wakes Gold Core 0x100 via PSCI, then permanently parks |
-| **PSCI Conduit** | SMC conduit | **SMC conduit strictly enforced** (`live.dts` says "smc") |
-| **Handoff Verification** | Hyp drop / PSCI | **Verified live**: `CPU_ON_64` returned `0` (SUCCESS) |
+| **Initial Exception Level** | EL1 (ABL hands off at EL1) | **`EL1`** (`CurrentEL = 0x1`, verified in Stage 0b) |
+| **Translation Granule** | Silver cores: `TGran16 = 0` (`shim/shim.c:172-176, 513-516`)<br>Gold cores: `TGran16 = 1` (`shim/shim.c:275-276`) | **Silver cores: 4K only (`TGran16 = 0`)**<br>**Gold cores: 4K + 16K (`TGran16 = 1`)** |
+| **XNU Core Participation**| **4 Gold cores only (`cpus=4`, Gold 0x100..0x103)**<br>*(Citations: `README.md:105, 112`; `shim/shim.c:172-176, 188`)* | **4 Gold cores only (`cpus=4`, Gold 0x100..0x103)** |
+| **Handoff Mechanism** | Silver Core 0 detects `TGran16 == 0`, wakes Gold CPU `0x100` via PSCI `CPU_ON`, and Silver Core 0 parks with `wfi` (`shim/shim.c:516-526`) | **Silver Core 0 acts purely as a bootloader proxy**, wakes Gold Core 0x100 via PSCI, then permanently parks in `wfe` |
+| **PSCI Conduit** | SMC conduit (`shim/shim.c:522`) | **SMC conduit strictly enforced** (`live.dts` says "smc") |
+| **Handoff Verification** | Proven in topaz repo (`shim/shim.c:522-526`) | **Verified live**: `CPU_ON_64` returned `0` (`stage0b_ramoops.log`) |
 
 ### 2.2 Detailed Handoff Sequence
 
@@ -72,7 +72,7 @@ sequenceDiagram
       b   1b
   ```
 - **Companion Silver Cores (`0x001..0x003`)**: Never awakened by PSCI. They remain in hardware-gated low-power retention or power-collapse as left by ABL.
-- **Why NOT `PSCI_CPU_OFF`**: In Qualcomm SDM660 firmware, calling `PSCI_CPU_OFF` on Core 0 (the primary architectural boot core) can trigger a system-wide watchdog or power-collapse reset in RPM. Keeping Core 0 parked in `wfe` with MMU off consumes nominal leakage power (<1 mW) and guarantees zero risk to firmware stability.
+- **Why NOT `PSCI_CPU_OFF`**: The hypothesis that calling `PSCI_CPU_OFF` on Core 0 (the primary architectural boot core) triggers an RPM watchdog reset is **`UNVERIFIED`** for lavender. However, keeping Core 0 parked in `wfe` with MMU off is confirmed safe, consumes nominal power (<1 mW), and guarantees zero risk to firmware stability.
 
 ---
 
@@ -112,31 +112,43 @@ Before transferring execution to XNU `start_first_cpu`, Gold Core 0x100 must ini
   - **Attr2 (`0x44`)**: Normal Memory, Inner & Outer Non-Cacheable (Continuous splash framebuffer).
 
 ### 4.2 Translation Control: `TCR_EL1`
-- Value: **`0x00000002B51C351C`** (`T0SZ=28`, `TG0=16KB`, `IPS=40bit`, `SH0=Inner`, `IRGN0/ORGN0=WBWA`):
-  - `T0SZ = 28`: 36-bit Virtual Address space (`2^(64-28) = 64 GB`). Translation walk starts at **Level 2** (`2048 x 32 MB` blocks).
-  - `TG0 = 0b10`: **16 KB translation granule for TTBR0_EL1**.
-  - `IPS = 0b010`: 40-bit Physical Address space (matches hardware `PARange = 2`, 1 TB).
-  - `SH0 = 0b11`: Inner Shareable coherency.
-  - `IRGN0 = 0b01`, `ORGN0 = 0b01`: Normal Write-Back Read-Allocate Write-Allocate Cacheable.
-  - `EPD1 = 1`: TTBR1_EL1 translation table walks disabled during early identity stage.
+- Value: **`0x00000002759CB51C`** (Constructed with named macros and compile-time `_Static_assert` checks):
+  - `T0SZ = 28` (bits [5:0] = `0x1c`): 36-bit Virtual Address space (`2^(64-28) = 64 GB`). Translation walk starts at **Level 2** (`2048 x 32 MB` blocks).
+  - `EPD0 = 0` (bit 7): Translation table walks enabled for TTBR0_EL1.
+  - `IRGN0 = 0b01` (bits [9:8] = 1): Normal memory, Inner Write-Back Read-Allocate Write-Allocate Cacheable.
+  - `ORGN0 = 0b01` (bits [11:10] = 1): Normal memory, Outer Write-Back Read-Allocate Write-Allocate Cacheable.
+  - `SH0 = 0b11` (bits [13:12] = 3): Inner Shareable coherency.
+  - `TG0 = 0b10` (bits [15:14] = 2): **16 KB translation granule for TTBR0_EL1**.
+  - `T1SZ = 28` (bits [21:16] = `0x1c`): 36-bit Virtual Address space.
+  - `A1 = 0` (bit 22): ASID defined by TTBR0_EL1.
+  - `EPD1 = 1` (bit 23 = 1): **Translation table walks DISABLED for TTBR1_EL1** (unmapped accesses trap).
+  - `IRGN1 = 0b01` (bits [25:24] = 1): Normal memory, Inner WBWA.
+  - `ORGN1 = 0b01` (bits [27:26] = 1): Normal memory, Outer WBWA.
+  - `SH1 = 0b11` (bits [29:28] = 3): Inner Shareable.
+  - `TG1 = 0b01` (bits [31:30] = 1): **16 KB translation granule for TTBR1_EL1** (in ARMv8 TG1 encoding: `0b01` = 16 KB, `0b10` = 4 KB, `0b11` = 64 KB).
+  - `IPS = 0b010` (bits [34:32] = 2): 40-bit Physical Address space (1 TB), matching hardware `ID_AA64MMFR0_EL1.PARange = 2`.
 
 ### 4.3 Page Tables (`TTBR0_EL1`)
 - Built in DRAM and flushed to Point of Coherency (`dc civac`) before MMU enable.
 - Early Identity Map covers:
-  1. `0x80080000 - 0x800C0000`: Shim code, stacks, boot_args (Normal WB Inner Shareable).
+  1. `0x80080000 - 0x800C0000`: Shim code, stacks, boot_args, and shared structs (Normal WB Inner Shareable).
   2. `0x9D400000 - 0x9F700000`: Display framebuffer (Normal Non-Cacheable).
-  3. `0xA0000000 - 0xA03FFFFF`: Persistent ramoops pstore (Device-nGnRnE).
+  3. `0xA0000000 - 0xA03FFFFF`: Persistent ramoops pstore (Device-nGnRnE). Strongly ordered, unbuffered memory accesses guarantee immediate observability at PoC. (DRAM retention across warm reset is an electrical property of the DRAM power rails and PMIC state, not determined by the memory attribute descriptor).
   4. `0xA4000000 - 0x17C000000`: Physical DRAM pool for XNU (Normal WB Inner Shareable).
   5. Peripheral MMIO windows: GIC distributor (`0x17A00000`), SDC1 (`0x0C0C4000`) as Device-nGnRnE.
   - **All other address ranges strictly UNMAPPED (fault)** to eliminate speculative access to Qualcomm secure carveouts.
 
 ### 4.4 System Control: `SCTLR_EL1`
-- Gold Core enters with `SCTLR_EL1 = 0x00C00800` (MMU, D-Cache, I-Cache off).
+- Gold Core enters with `SCTLR_EL1 = 0x00C00800` (MMU `M=0`, D-Cache `C=0`, I-Cache `I=0`).
+- Enabled value: **`0x00C01805`** (`M=1, C=1, I=1`):
+  - `M=1` (bit 0): MMU enable.
+  - `C=1` (bit 2): Data and unified cacheability enable.
+  - `I=1` (bit 12): **Instruction access cacheability enable**. Explicitly enabled to establish full caching matching Apple XNU EL1 kernel execution requirements, preceded by `ic iallu; dsb sy; isb` to guarantee a clean instruction cache.
 - Enable sequence:
   ```c
   uint64_t sctlr = rsr("sctlr_el1");
-  sctlr &= ~(SCTLR_A | SCTLR_WXN);    /* Disable strict alignment & WXN */
-  sctlr |= SCTLR_M | SCTLR_I | SCTLR_C; /* Enable MMU, I-Cache, D-Cache */
+  sctlr &= ~(SCTLR_A | SCTLR_WXN);      /* Disable strict alignment & WXN */
+  sctlr |= SCTLR_M | SCTLR_I | SCTLR_C; /* 0x00C01805: Enable MMU, I-Cache, D-Cache */
   wsr("sctlr_el1", sctlr);
   __asm__ volatile("isb" ::: "memory");
   ```
@@ -193,15 +205,29 @@ The Apple Device Tree generator (`tools/mkadt.py`) constructs the serialized bin
 | `/arm-io/storage` | `reg = <0x0c0c4000 0x1000>` | **`CONFIRMED`** | SDC1 eMMC controller (`bootdevice.txt`, `iomem.txt`). |
 | `/memory` | `reg = <0xa4000000 0xd8000000>` | **`CONFIRMED`** | 3.375 GB contiguous pool above pstore. |
 
+> [!NOTE]
+> **Mu-Silicium Storage Address Discrepancy**:  
+> In `Project-Silicium/Mu-Silicium` (`Silicon/Qualcomm/NazgulPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c`, lines 57-58), the configuration map sets:
+> ```c
+> {"Sdc1GpioConfigOn", 0x1},
+> {"SDCC1_SDHCI_BASE", 0x07C40000},
+> ```
+> In contrast, `HARDWARE_MAP.md` proves through `live.dts`, `bootdevice.txt`, and `iomem.txt` that lavender's physical eMMC 5.1 host controller resides at **`0x0c0c4000`** (`sdhc_1`). The hypothesis that `0x07C40000` represents SDC2 (external MicroSD card) or an unedited legacy MSM8996 base is **`UNVERIFIED speculation`**.
+
 ---
 
 ## 7. Boot Arguments (`boot-args`)
 
-The boot string passed to `boot_args->command_line` contains:
+The proposed baseline boot string for Phase 2:
 
 ```text
 debug=0x14e serial=0x0 cpus=4 -v keepsyms=1 rd=emmcroot0 fb=0x9d400000:1080:2340:4320
 ```
+
+> [!IMPORTANT]
+> **Placeholders vs Upstream Patch Origin**:
+> 1. **`rd=emmcroot0` is a PLACEHOLDER**: In upstream `ios-sweet` and `ios-topaz`, root filesystem mounting is handled by UFS patches 0028 (`sweet-ufs-root-device.patch`) and 0031 (`sweet-read-write-root.patch`), which parse `rd=ufsroot0 ufsrw=1 rootrw=1` (`README.md:105, 111`). For lavender, an equivalent eMMC 5.1 block root driver and matching argument will be authored in Phase 3.
+> 2. **`fb=0x9d400000:1080:2340:4320` is a PLACEHOLDER**: Upstream `ios-sweet` and `ios-topaz` do not parse framebuffer addresses or geometry from `boot-args`. Instead, framebuffer base, dimensions, and row stride are published directly to XNU via the Apple Device Tree (`ADT`) `/arm-io/framebuffer` node, while display refresh and console suppression are controlled by `sweetfb_noconsole=1` and `sweetfb_hz=30` (patches 0046, 0056, and 0092-0103).
 
 ### Argument Breakdown & Rationale:
 1. `debug=0x14e`:
@@ -212,11 +238,11 @@ debug=0x14e serial=0x0 cpus=4 -v keepsyms=1 rd=emmcroot0 fb=0x9d400000:1080:2340
    - `DB_PANICLOG_DUMP` (`0x40`): Write panic log to persistent ramoops.
    - `DB_VERBOSE` (`0x100`): Verbose boot logging.
 2. `serial=0x0`: Disable serial console output (UART not initialized; display console and pstore are active).
-3. `cpus=4`: Restricts XNU to the 4 Gold cores (`0x100..0x103`).
+3. `cpus=4`: Restricts XNU to the 4 Gold cores (`0x100..0x103`), matching `README.md:105, 112`.
 4. `-v`: Verbose boot mode (text output rendered to framebuffer).
 5. `keepsyms=1`: Retains kernel symbol names in memory for readable panic stack traces.
-6. `rd=emmcroot0`: Designates internal eMMC partition (`userdata`) as the root filesystem.
-7. `fb=0x9d400000:1080:2340:4320`: Passes physical framebuffer base, resolution, and row stride.
+6. `rd=emmcroot0`: (Placeholder) Designates internal eMMC partition (`userdata`) as the root filesystem.
+7. `fb=0x9d400000:1080:2340:4320`: (Placeholder) Passes physical framebuffer base, resolution, and row stride.
 
 ---
 
@@ -238,8 +264,8 @@ debug=0x14e serial=0x0 cpus=4 -v keepsyms=1 rd=emmcroot0 fb=0x9d400000:1080:2340
 
 | Item / Subsystem | Status | Risk Assessment | Verification Gate / Action |
 |---|---|---|---|
-| **Gold Companion Cores (`0x101..0x103`)** | **`UNVERIFIED`** | Low: Qualcomm firmware typically treats all Gold cores identically. | **Stage 1 (Phase 2)**: Wake Cores 0x101..0x103 via PSCI and verify `MIDR` and `TGran16`. |
-| **Gold Core 16 KB MMU Transition** | **`UNVERIFIED`** | Medium: Page table descriptors or cache flushes could fault if incorrectly configured. | **Stage 1 (Phase 1)**: Identity MMU test with strict unmapping of firmware carveouts. |
+| **Gold Companion Cores (`0x101..0x103`)** | **`UNVERIFIED`** | Low: Qualcomm firmware typically treats all Gold cores identically. | **Stage 1a Diagnostic**: Wake Cores 0x101..0x103 via PSCI (no MMU) and verify `MIDR` and `TGran16`. |
+| **Gold Core 16 KB MMU Transition** | **`UNVERIFIED`** | Medium: Page table descriptors or cache flushes could fault if incorrectly configured. | **Stage 1b Diagnostic**: Identity MMU test on Core 0x100 with strict unmapping of firmware carveouts. |
 | **Large 20 MB Ramdisk Ingestion** | **`UNVERIFIED`** | Medium: ABL could reject ramdisks >16 MB or relocate them over image buffers. | **Stage 0c**: Boot `stage0c-boot-gz-ramdisk.img` and inspect `/chosen` bounds. |
 | **Physical Timer Access at EL1** | **`UNVERIFIED`** | Low: If physical timer traps, virtual timer (`CNTVCT_EL0`) is proven functional. | Register-only timer diagnostic: poll `CNTV` vs `CNTP` ISTATUS. |
 | **GIC Distributor / Redistributor Base** | **`UNVERIFIED`** | Medium: Incorrect GIC base will stall XNU interrupt initialization. | Live register probe in shim or DTS cross-check. |

@@ -150,15 +150,15 @@ void con_clear_text(void)
 
 void con_page(uint32_t delay_ms)
 {
-	if (delay_ms > 0)
-		timer_delay_ms(delay_ms);
+	uint32_t wait_ms = (delay_ms >= 8000) ? delay_ms : 8000;
+	timer_delay_ms(wait_ms);
 	con_clear_text();
 }
 
 void con_check_page(void)
 {
 	if (row >= MAX_ROWS) {
-		timer_delay_ms(2500); /* 2.5 second pause before clearing page */
+		timer_delay_ms(8000); /* At least 8-second pause before clearing page */
 		con_clear_text();
 	}
 }
