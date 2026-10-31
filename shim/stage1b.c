@@ -39,33 +39,50 @@ extern struct stage1b_boot_info stage1b_boot_info;
 #define STAGE_1B_ABORT_NO_TG16		0x31424E4F3136ULL	/* "1BNO16" */
 #define STAGE_1B_TABLES_BUILT		0x314254424C53ULL	/* "1BTBLS" */
 #define STAGE_1B_REGS_SET		0x314252454753ULL	/* "1BREGS" */
-#define STAGE_1B_MMU_ON			0x31424D4D5531ULL	/* "1BMMU1" */
-#define STAGE_1B_MMU_OFF		0x31424D4D5530ULL	/* "1BMMU0" */
 #define STAGE_1B_DONE			0x3142444F4E45ULL	/* "1BDONE" */
 #define STAGE_1B_EXC			0x5354473145584350ULL	/* "STG1EXCP" */
 
 struct stage1b_shared {
-	uint64_t stage_marker;
-	uint64_t current_el;
-	uint64_t midr;
-	uint64_t mpidr;
-	uint64_t sctlr_before;
-	uint64_t mmfr0;
-	uint64_t tgran16;
-	uint64_t mair_readback;
-	uint64_t tcr_readback;
-	uint64_t ttbr0_readback;
-	uint64_t sctlr_after_mmu;
-	uint64_t mmu_test_result;
-	uint64_t exc_slot;
-	uint64_t exc_esr;
-	uint64_t exc_far;
-	uint64_t exc_elr;
+	uint64_t stage_marker;    /* 0x00 */
+	uint64_t current_el;      /* 0x08 */
+	uint64_t midr;            /* 0x10 */
+	uint64_t mpidr;           /* 0x18 */
+	uint64_t sctlr_before;    /* 0x20 */
+	uint64_t mmfr0;           /* 0x28 */
+	uint64_t tgran16;         /* 0x30 */
+	uint64_t mair_readback;   /* 0x38 */
+	uint64_t tcr_readback;    /* 0x40 */
+	uint64_t ttbr0_readback;  /* 0x48 */
+	uint64_t sctlr_after_mmu; /* 0x50 */
+	uint64_t mmu_test_result; /* 0x58 */
+	uint64_t exc_slot;        /* 0x60 */
+	uint64_t exc_esr;         /* 0x68 */
+	uint64_t exc_far;         /* 0x70 */
+	uint64_t exc_elr;         /* 0x78 */
 };
+
+_Static_assert(__builtin_offsetof(struct stage1b_shared, stage_marker)    == 0x00, "stage_marker offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, current_el)      == 0x08, "current_el offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, midr)            == 0x10, "midr offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, mpidr)           == 0x18, "mpidr offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, sctlr_before)    == 0x20, "sctlr_before offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, mmfr0)           == 0x28, "mmfr0 offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, tgran16)         == 0x30, "tgran16 offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, mair_readback)   == 0x38, "mair_readback offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, tcr_readback)    == 0x40, "tcr_readback offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, ttbr0_readback)  == 0x48, "ttbr0_readback offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, sctlr_after_mmu) == 0x50, "sctlr_after_mmu offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, mmu_test_result) == 0x58, "mmu_test_result offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, exc_slot)        == 0x60, "exc_slot offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, exc_esr)         == 0x68, "exc_esr offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, exc_far)         == 0x70, "exc_far offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1b_shared, exc_elr)         == 0x78, "exc_elr offset mismatch");
+_Static_assert(sizeof(struct stage1b_shared) == 0x80, "stage1b_shared size mismatch");
 
 extern struct stage1b_shared stage1b_shared;
 extern uint64_t get_stage1b_secondary_entry_pa(void);
 extern uint64_t get_stage1b_shared_pa(void);
+extern void gold_mmu_enable_and_park(struct stage1b_shared *shared) __attribute__((noreturn));
 
 extern char _head[], _end[];
 
@@ -365,40 +382,8 @@ void gold_core_mmu_test(struct stage1b_shared *shared)
 	clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
 	__asm__ volatile("dsb sy; sev" ::: "memory");
 
-	/* Invalidate I-cache before MMU enable */
-	__asm__ volatile("ic iallu; dsb sy; isb" ::: "memory");
-
-	/* 4. Enable MMU and Caches (I=1, C=1, M=1 -> 0x00c01805) */
-	uint64_t sctlr = sctlr_init;
-	sctlr &= ~(SCTLR_A | SCTLR_WXN);
-	sctlr |= (SCTLR_M | SCTLR_I | SCTLR_C);
-	wsr("sctlr_el1", sctlr);
-	__asm__ volatile("isb" ::: "memory");
-
-	/* 5. Short test routine under active MMU */
-	uint64_t sctlr_active = rsr("sctlr_el1");
-	shared->sctlr_after_mmu = sctlr_active;
-	shared->mmu_test_result = 1;
-
-	/* Step C: Signal MMU is active and test succeeded */
-	shared->stage_marker = STAGE_1B_MMU_ON;
-	clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
-	__asm__ volatile("dsb sy; sev" ::: "memory");
-
-	/* 6. Turn MMU off to park in clean architectural state */
-	sctlr &= ~(SCTLR_M | SCTLR_C | SCTLR_I);
-	wsr("sctlr_el1", sctlr);
-	__asm__ volatile("isb; tlbi vmalle1; dsb sy; isb" ::: "memory");
-
-	/* Step D: Signal MMU turned off */
-	shared->stage_marker = STAGE_1B_MMU_OFF;
-	clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
-	__asm__ volatile("dsb sy; sev" ::: "memory");
-
-	/* Step E: Mark final completion */
-	shared->stage_marker = STAGE_1B_DONE;
-	clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
-	__asm__ volatile("dsb sy; sev" ::: "memory");
+	/* Step C: Transition to MMU-on and park directly in assembly WFE loop (NEVER RETURNS TO C) */
+	gold_mmu_enable_and_park(shared);
 }
 
 void exc_handler(int slot, uint64_t *regs)
@@ -550,9 +535,11 @@ void stage1b_main(uintptr_t dtb_from_abl)
 		con_hex("TTBR0 READBACK", shared->ttbr0_readback);
 		con_hex("SCTLR AFTER MMU", shared->sctlr_after_mmu);
 		con_hex("MMU RESULT", shared->mmu_test_result);
+		con_str("MMU TRANSLATION", "ACTIVE & PRESERVED (NO TEARDOWN)");
+		con_str("GOLD CORE 0x100", "PARKED IN MMU-ENABLED WFE LOOP");
 		con_skip();
 		con_str("VERDICT", "16KB MMU IDENTITY TRANSLATION PROVEN!");
-		pstore_write("[1B] 16KB MMU TEST PASSED on Gold Core 0x100!\n");
+		pstore_write("[1B] 16KB MMU TEST PASSED on Gold Core 0x100 (MMU active, parked in WFE)!\n");
 	} else {
 		con_str("STATUS", "TIMEOUT WAITING FOR GOLD CORE");
 		con_hex("LAST STAGE", shared->stage_marker);
@@ -568,3 +555,4 @@ void stage1b_main(uintptr_t dtb_from_abl)
 		__asm__ volatile("wfe");
 	}
 }
+

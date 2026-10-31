@@ -205,15 +205,6 @@ The Apple Device Tree generator (`tools/mkadt.py`) constructs the serialized bin
 | `/arm-io/storage` | `reg = <0x0c0c4000 0x1000>` | **`CONFIRMED`** | SDC1 eMMC controller (`bootdevice.txt`, `iomem.txt`). |
 | `/memory` | `reg = <0xa4000000 0xd8000000>` | **`CONFIRMED`** | 3.375 GB contiguous pool above pstore. |
 
-> [!NOTE]
-> **Mu-Silicium Storage Address Discrepancy**:  
-> In `Project-Silicium/Mu-Silicium` (`Silicon/Qualcomm/NazgulPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c`, lines 57-58), the configuration map sets:
-> ```c
-> {"Sdc1GpioConfigOn", 0x1},
-> {"SDCC1_SDHCI_BASE", 0x07C40000},
-> ```
-> In contrast, `HARDWARE_MAP.md` proves through `live.dts`, `bootdevice.txt`, and `iomem.txt` that lavender's physical eMMC 5.1 host controller resides at **`0x0c0c4000`** (`sdhc_1`). The hypothesis that `0x07C40000` represents SDC2 (external MicroSD card) or an unedited legacy MSM8996 base is **`UNVERIFIED speculation`**.
-
 ---
 
 ## 7. Boot Arguments (`boot-args`)

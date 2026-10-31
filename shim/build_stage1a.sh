@@ -44,6 +44,15 @@ size=$((16#$($NM out/stage1a.elf | awk '$3=="_end"{print $1}')))
 truncate -s "$size" out/Image_1a
 echo "  Raw Stage 1a Image size: $size bytes"
 
+# Verify arm64 header image_size vs _end
+hdr_size=$(od -j 16 -N 8 -t x8 -An out/Image_1a | tr -d ' ')
+hdr_size_dec=$((16#$hdr_size))
+if [ "$hdr_size_dec" -ne "$size" ]; then
+	echo "error: arm64 header image_size ($hdr_size_dec) does not match _end ($size)!" >&2
+	exit 1
+fi
+echo "  arm64 header image_size: $hdr_size_dec bytes (matches _end 0x$hdr_size)."
+
 # Disassembly write audit & instruction verification
 echo "  Auditing instructions and system registers in stage1a.elf..."
 $OBJDUMP -d out/stage1a.elf > out/stage1a.dis

@@ -147,22 +147,68 @@ secondary_entry:
 	msr	vbar_el1, x1
 	isb
 2:
-	/* 4. Call C MMU test routine with shared struct pointer in x0 */
+	/* 4. Call C MMU setup routine with shared struct pointer in x0 */
 	mov	x0, x19
 	bl	gold_core_mmu_test
 
-	/* Clean shared struct to PoC and notify primary */
+	/* If gold_core_mmu_test returns (e.g. on abort), park here */
+1:	wfe
+	b	1b
+
+/*
+ * Gold Core MMU Enable and Permanent Parking Sequence
+ * Called from C: gold_mmu_enable_and_park(shared) with x0 = pointer to stage1b_shared.
+ * (Under identity mapping, VA == PA).
+ *
+ * This routine NEVER returns to C. It activates translation, verifies MMU-on
+ * execution, writes results into stage1b_shared, cleans to PoC, notifies the
+ * primary Silver core via sev, and parks in an infinite WFE loop with the MMU
+ * and caches still fully operational.
+ */
+	.globl gold_mmu_enable_and_park
+gold_mmu_enable_and_park:
+	/* 1. Invalidate instruction cache before MMU enable */
+	ic	iallu
 	dsb	sy
-	dc	civac, x19
-	add	x1, x19, #64
-	dc	civac, x1
-	add	x1, x19, #128
-	dc	civac, x1
+	isb
+
+	/* 2. Enable MMU and Caches: M=1 (bit 0), C=1 (bit 2), I=1 (bit 12) -> 0x00c01805 */
+	mrs	x1, sctlr_el1
+	mov	x2, #((1 << 0) | (1 << 2) | (1 << 12))	/* M=1, C=1, I=1 */
+	bic	x1, x1, #(1 << 1)			/* clear A (alignment fault check) */
+	bic	x1, x1, #(1 << 19)			/* clear WXN (write-execute-never) */
+	orr	x1, x1, x2
+	msr	sctlr_el1, x1
+	isb
+
+	/* === TRANSLATION ACTIVE: Running under 16 KB Granule Identity MMU === */
+
+	/* 3. Read back active SCTLR_EL1 under MMU-on state */
+	mrs	x2, sctlr_el1
+	str	x2, [x0, #0x50]		/* shared->sctlr_after_mmu */
+
+	/* 4. Write successful MMU test result (1 = success) */
+	mov	x3, #1
+	str	x3, [x0, #0x58]		/* shared->mmu_test_result = 1 */
+
+	/* 5. Mark final stage completion: STAGE_1B_DONE */
+	ldr	x4, =0x3142444F4E45	/* "1BDONE" */
+	str	x4, [x0, #0x00]		/* shared->stage_marker */
+
+	/* 6. Clean shared struct to Point of Coherency (PoC) under active MMU */
 	dsb	sy
+	dc	civac, x0
+	add	x5, x0, #64
+	dc	civac, x5
+	dsb	sy
+
+	/* 7. Notify primary Silver core waiting in WFE */
 	sev
-gold_park:
+
+	/* 8. Park permanently in assembly WFE loop with MMU still enabled (NO RETURN TO C) */
+gold_mmu_park:
 	wfe
-	b	gold_park
+	b	gold_mmu_park
 
 /*
  * Dedicated Secondary Core Exception Vectors & Handler

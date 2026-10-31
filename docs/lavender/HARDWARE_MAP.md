@@ -157,6 +157,25 @@ In the stock Android boot header:
 | **Node Naming / Schema** | Upstream Linux schema (`mmc@c0c4000`, `pinctrl@3000000`) | Qualcomm downstream schema (`sdhci@c0c4000`, `pinctrl@03000000`, `qcom,mdss_mdp@c900000`). | Compatible strings matched by downstream identifiers (`qcom,sdhci-msm-v5`, `qcom,spmi-pmic-arb`). |
 | **IMEM Restart Reason** | Often omitted | `qcom,msm-imem@146bf000/restart_reason@65c` -> **`0x146bf65c`**. | Confirms restart reason address matches sweet's value (`0x146bf65c`). Used by shim for warm reboot to fastboot. |
 
+### 4.2 Secondary Source Corroboration: Mu-Silicium Lavender `MemoryMapLib.c`
+As a secondary reference (independent of Android kernel DTBs and `/proc/iomem`), the UEFI platform implementation for lavender in Project Mu (`Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`, raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/master/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`) provides an explicit MMIO descriptor table for SDM660 peripherals.
+
+> [!WARNING]
+> **Verification Status**: All entries below from `MemoryMapLib.c` serve as corroborating secondary evidence from community UEFI firmware and are explicitly marked **`NOT HARDWARE VERIFIED`** until verified directly on hardware via live register probe or execution.
+
+| Peripheral / Subsystem | Physical Base / Range | `MemoryMapLib.c` Descriptor | Downstream `live.dts` / `iomem.txt` Baseline | Hardware Verification Status | Notes |
+|---|---|---|---|---|---|
+| **GICD (GIC Distributor)** | `0x17A00000` | `0x17A00000` (Length `0x00010000`, Device) | `intc@17a00000` | **NOT HARDWARE VERIFIED** | ARM GICv3 Distributor register base. |
+| **GICR (GIC Redistributors)** | `0x17B00000` | `0x17B00000` (Length `0x00100000`, Device) | `intc@17a00000` (redistributor region) | **NOT HARDWARE VERIFIED** | Covers redistributors for 8 cores (stride `0x20000`). |
+| **PSHOLD (Power Sequence Hold)** | `0x010AC000` | `0x010AC000` (Length `0x00001000`, Device) | `qcom,pshold@10ac000` | **NOT HARDWARE VERIFIED** | Standard Qualcomm hardware power-off / reset trigger register. |
+| **SPMI Region** | `0x08000000` | `0x08000000` (Length `0x02800000`, Device) | `/soc/qcom,spmi@800f000` (`iomem`: `800f000-800ffff`) | **NOT HARDWARE VERIFIED** | Encompasses SPMI core (`0x0800f000`), channels (`0x08400000`), observer (`0x09400000`), and interrupt arbiter (`0x0a400000`). |
+| **USB Controller** | `0x0A800000` | `0x0A800000` (Length `0x00100000`, Device) | `/soc/usb@a800000` (Synopsys DWC3 USB3) | **NOT HARDWARE VERIFIED** | USB peripheral controller base (`a800000.dwc3` in cmdline). |
+| **RPM MSG RAM** | `0x00778000` | `0x00778000` (Length `0x00008000`, Device) | `qcom,rpm-smd` (msg RAM at `0x00778000`) | **NOT HARDWARE VERIFIED** | Shared command/response memory for legacy RPM communication. |
+| **Shared IMEM** | `0x146BF000` | `0x146BF000` (Length `0x00001000`, Device) | `qcom,msm-imem@146bf000` | **NOT HARDWARE VERIFIED** | Shared IMEM containing restart reason register at offset `0x65c` (`0x146bf65c`). |
+| **PERIPH_SS (Peripheral SS)** | `0x0C000000 - 0x0C1FFFFF` | `0x0C000000` (Length `0x00200000`, Device) | Encompasses eMMC (`0x0c0c4000`) and BLSP1 (`0x0c175000`) | **NOT HARDWARE VERIFIED** | Encompasses SDC1 eMMC controller (`c0c4000.sdhci`), UART (`0x0c170000`), and BLSP1 QUP I2C (`0x0c175000`). |
+| **MMSS (Multimedia SS)** | `0x0C800000 - 0x0CFFFFFF` | `0x0C800000` (Length `0x00800000`, Device) | Encompasses MDSS (`0x0c900000`) and DSI (`0x0c994000`) | **NOT HARDWARE VERIFIED** | Encompasses MDP5 display processor, DSI0/1, and camera/video MMSS blocks. |
+| **TLMM (Pin Controller)** | `0x03100000` vs `0x03000000` | `0x03100000` (Length `0x00200000`, Device) | Downstream FDT: `pinctrl@03000000` (Length `0x01000000`) | **NOT HARDWARE VERIFIED (DISCREPANCY)** | **Base Address Difference**: Downstream Android FDT maps TLMM starting at `0x03000000` (size `0x01000000`), whereas Mu-Silicium maps `0x03100000` (size `0x00200000`, `TLMM_CENTRAL`). Hardware probe in Phase 4 required. |
+
 ---
 
 ## 5. Framebuffer Format & Physical Display Analysis
@@ -412,6 +431,15 @@ Direct physical execution on the device via `fastboot boot shim/out/stage0b-boot
 | Physical Timer vs Virtual Timer (EL1) | **`UNVERIFIED`** | XNU timer subsystem bringup | Register-only timer test (`CNTV` vs `CNTP` poll) |
 | Anti-Rollback (ARB) Fuse Index | **`UNVERIFIED`** | Downgrade protection | Never flash MIUI older than 12.5.3 |
 | Splash Region Triple Buffering Purpose | **`UNVERIFIED`** | Buffer allocation semantics | Low impact; simplefb at `0x9d400000` is active |
+| GICD / GICR MMIO Bases (`0x17a00000`, `0x17b00000`) | **`NOT HARDWARE VERIFIED`** | AIC/GICv3 interrupt controller | Corroborated by `MemoryMapLib.c`; register probe |
+| PSHOLD Base (`0x010ac000`) | **`NOT HARDWARE VERIFIED`** | System reset / power-off | Corroborated by `MemoryMapLib.c`; register probe |
+| SPMI Region (`0x08000000 - 0x0a7fffff`) | **`NOT HARDWARE VERIFIED`** | PMIC / Volume keys | Corroborated by `MemoryMapLib.c`; register probe |
+| USB Controller Base (`0x0a800000`) | **`NOT HARDWARE VERIFIED`** | USB CDC-ECM ethernet console | Corroborated by `MemoryMapLib.c`; register probe |
+| RPM Message RAM (`0x00778000`) | **`NOT HARDWARE VERIFIED`** | Legacy SMD/GLINK power communication | Corroborated by `MemoryMapLib.c`; register probe |
+| IMEM Shared Base (`0x146bf000`) | **`NOT HARDWARE VERIFIED`** | Restart reason / warm reboot | Corroborated by `MemoryMapLib.c`; register probe |
+| PERIPH_SS Window (`0x0c000000 - 0x0c1fffff`) | **`NOT HARDWARE VERIFIED`** | Encompasses eMMC (`0x0c0c4000`) and BLSP1 | Corroborated by `MemoryMapLib.c`; Phase 3 probe |
+| MMSS Window (`0x0c800000 - 0x0cffffff`) | **`NOT HARDWARE VERIFIED`** | Encompasses MDSS and DSI | Corroborated by `MemoryMapLib.c`; Phase 4 probe |
+| TLMM Pin Controller Base (`0x03100000` vs `0x03000000`) | **`NOT HARDWARE VERIFIED (DISCREPANCY)`** | GPIO and button inputs | FDT maps `0x03000000` vs Mu-Silicium `0x03100000` |
 
 ---
 

@@ -20,37 +20,37 @@ struct stage1a_boot_info {
 
 extern struct stage1a_boot_info stage1a_boot_info;
 
-struct stage1a_shared {
-	uint64_t magic;
-	uint64_t core101_midr;
-	uint64_t core101_mpidr;
-	uint64_t core101_mmfr0;
-	uint64_t core101_tgran16;
-	uint64_t core101_current_el;
-	uint64_t core101_sctlr;
-	uint64_t core101_status;
-
-	uint64_t core102_midr;
-	uint64_t core102_mpidr;
-	uint64_t core102_mmfr0;
-	uint64_t core102_tgran16;
-	uint64_t core102_current_el;
-	uint64_t core102_sctlr;
-	uint64_t core102_status;
-
-	uint64_t core103_midr;
-	uint64_t core103_mpidr;
-	uint64_t core103_mmfr0;
-	uint64_t core103_tgran16;
-	uint64_t core103_current_el;
-	uint64_t core103_sctlr;
-	uint64_t core103_status;
-
-	uint64_t exc_slot;
-	uint64_t exc_esr;
-	uint64_t exc_far;
-	uint64_t exc_elr;
+struct stage1a_core_slot {
+	uint64_t slot_index;     /* 0x00: Written by core itself: 0, 1, or 2 */
+	uint64_t reported_mpidr; /* 0x08: mrs mpidr_el1 */
+	uint64_t midr;           /* 0x10: mrs midr_el1 */
+	uint64_t mmfr0;          /* 0x18: mrs id_aa64mmfr0_el1 */
+	uint64_t tgran16;        /* 0x20: extracted TGran16 */
+	uint64_t current_el;     /* 0x28: mrs CurrentEL >> 2 */
+	uint64_t sctlr;          /* 0x30: mrs sctlr_el1 */
+	uint64_t status;         /* 0x38: 1 = awake */
 };
+
+_Static_assert(sizeof(struct stage1a_core_slot) == 64, "stage1a_core_slot size mismatch");
+
+struct stage1a_shared {
+	uint64_t magic;              /* 0x00 */
+	uint64_t pad[7];             /* 0x08 - 0x3f (align slots to 0x40) */
+	struct stage1a_core_slot slots[3]; /* slot 0 at 0x40, slot 1 at 0x80, slot 2 at 0xc0 */
+	uint64_t exc_slot;           /* 0x100 */
+	uint64_t exc_esr;            /* 0x108 */
+	uint64_t exc_far;            /* 0x110 */
+	uint64_t exc_elr;            /* 0x118 */
+	uint64_t exc_pad[4];         /* 0x120 - 0x13f */
+};
+
+_Static_assert(__builtin_offsetof(struct stage1a_shared, slots[0]) == 0x40, "slot 0 offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1a_shared, slots[1]) == 0x80, "slot 1 offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1a_shared, slots[2]) == 0xc0, "slot 2 offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1a_shared, exc_slot) == 0x100, "exc_slot offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1a_shared, exc_esr)  == 0x108, "exc_esr offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1a_shared, exc_far)  == 0x110, "exc_far offset mismatch");
+_Static_assert(__builtin_offsetof(struct stage1a_shared, exc_elr)  == 0x118, "exc_elr offset mismatch");
 
 extern struct stage1a_shared stage1a_shared;
 extern uint64_t get_stage1a_secondary_entry_pa(void);
@@ -164,6 +164,7 @@ void stage1a_main(uintptr_t dtb_from_abl)
 
 	for (int c = 0; c < 3; c++) {
 		uint64_t mpidr = target_cores[c];
+		struct stage1a_core_slot *slot = &shared->slots[c];
 
 		/* Page advance with at least 8.0s pause before each core (except first) */
 		if (c > 0) {
@@ -171,31 +172,39 @@ void stage1a_main(uintptr_t dtb_from_abl)
 			con_str("STAGE 1A", "COMPANION CORES WAKEUP (NO MMU)");
 		}
 
-		con_hex("WAKING CORE", mpidr);
-		pstore_write("[1A] Calling CPU_ON_64 for core\n");
+		con_hex2("WAKING CORE", "SLOT", (uint64_t)c, "TARGET MPIDR", mpidr);
+		pstore_write("[1A] Calling CPU_ON_64 for companion core\n");
 
-		/* Clean shared struct before call */
-		if (c == 0) shared->core101_status = 0;
-		if (c == 1) shared->core102_status = 0;
-		if (c == 2) shared->core103_status = 0;
+		/* 1. Clear dedicated slot before waking core */
+		slot->slot_index = 0xffffffffffffffffULL;
+		slot->reported_mpidr = 0;
+		slot->midr = 0;
+		slot->mmfr0 = 0;
+		slot->tgran16 = 0;
+		slot->current_el = 0;
+		slot->sctlr = 0;
+		slot->status = 0;
 		shared->exc_slot = 0;
+		clean_and_invalidate_range((uintptr_t)slot, (uintptr_t)slot + sizeof(*slot));
 		clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
 
+		/* 2. Invoke PSCI CPU_ON_64 */
 		int64_t ret = psci_call(PSCI_0_2_FN64_CPU_ON, mpidr, sec_entry, (uintptr_t)shared);
 		con_hex("CPU_ON_64 RET", (uint64_t)ret);
 
 		uint64_t t0 = rsr("cntvct_el0");
 		int core_awake = 0;
 
+		/* 3. Poll dedicated slot */
 		while ((rsr("cntvct_el0") - t0) < timeout_ticks) {
+			clean_and_invalidate_range((uintptr_t)slot, (uintptr_t)slot + sizeof(*slot));
+			if (slot->status == 1) { core_awake = 1; break; }
 			clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
-			if (c == 0 && shared->core101_status == 1) { core_awake = 1; break; }
-			if (c == 1 && shared->core102_status == 1) { core_awake = 1; break; }
-			if (c == 2 && shared->core103_status == 1) { core_awake = 1; break; }
 			if (shared->magic == STG1_EXC_MAGIC) break;
 			__asm__ volatile("wfe");
 		}
 
+		clean_and_invalidate_range((uintptr_t)slot, (uintptr_t)slot + sizeof(*slot));
 		clean_and_invalidate_range((uintptr_t)shared, (uintptr_t)shared + sizeof(*shared));
 
 		if (shared->magic == STG1_EXC_MAGIC) {
@@ -206,21 +215,19 @@ void stage1a_main(uintptr_t dtb_from_abl)
 			con_hex("EXC ELR", shared->exc_elr);
 			pstore_write("[1A] Exception trapped on companion core!\n");
 		} else if (core_awake) {
-			uint64_t midr = (c == 0) ? shared->core101_midr : (c == 1) ? shared->core102_midr : shared->core103_midr;
-			uint64_t actual_mpidr = (c == 0) ? shared->core101_mpidr : (c == 1) ? shared->core102_mpidr : shared->core103_mpidr;
-			uint64_t mmfr0 = (c == 0) ? shared->core101_mmfr0 : (c == 1) ? shared->core102_mmfr0 : shared->core103_mmfr0;
-			uint64_t tgran16 = (c == 0) ? shared->core101_tgran16 : (c == 1) ? shared->core102_tgran16 : shared->core103_tgran16;
-			uint64_t el = (c == 0) ? shared->core101_current_el : (c == 1) ? shared->core102_current_el : shared->core103_current_el;
-			uint64_t sctlr = (c == 0) ? shared->core101_sctlr : (c == 1) ? shared->core102_sctlr : shared->core103_sctlr;
-
 			con_str("CORE STATUS", "WAKEUP SUCCESS");
-			con_hex("ACTUAL MPIDR", actual_mpidr);
-			con_hex("CORE MIDR", midr);
-			con_hex("CORE EL", el);
-			con_hex("CORE SCTLR", sctlr);
-			con_hex("CORE MMFR0", mmfr0);
-			con_hex("CORE TGRAN16", tgran16);
-			con_str("TGRAN16 VERDICT", (tgran16 == 1) ? "16KB GRANULE SUPPORTED" : "NO 16KB GRANULE");
+			con_hex2("CORE SLOT", "SLOT INDEX", slot->slot_index, "EXPECTED", (uint64_t)c);
+			con_hex("REPORTED MPIDR", slot->reported_mpidr);
+			if (slot->reported_mpidr != mpidr || slot->slot_index != (uint64_t)c) {
+				con_str("MISMATCH", "REPORTED MPIDR OR SLOT MISMATCH!");
+				pstore_write("[1A] MISMATCH in reported MPIDR or slot index!\n");
+			}
+			con_hex("CORE MIDR", slot->midr);
+			con_hex("CORE EL", slot->current_el);
+			con_hex("CORE SCTLR", slot->sctlr);
+			con_hex("CORE MMFR0", slot->mmfr0);
+			con_hex("CORE TGRAN16", slot->tgran16);
+			con_str("TGRAN16 VERDICT", (slot->tgran16 == 1) ? "16KB GRANULE SUPPORTED" : "NO 16KB GRANULE");
 			pstore_write("[1A] Companion core wakeup verified!\n");
 		} else {
 			con_str("CORE STATUS", "TIMEOUT: CORE FAILED TO REPORT");
@@ -237,28 +244,31 @@ void stage1a_main(uintptr_t dtb_from_abl)
 	con_str("=== STAGE 1A ===", "FINAL SUMMARY: ALL GOLD CORES");
 	con_str("CORE 0x100", "MIDR=0x51AF8002 TGran16=1 (CONFIRMED 0b)");
 
-	if (shared->core101_status == 1) {
-		con_hex2("CORE 0x101", "MIDR", shared->core101_midr, "TG16", shared->core101_tgran16);
+	if (shared->slots[0].status == 1) {
+		con_hex2("CORE 0x101", "SLOT", shared->slots[0].slot_index, "MPIDR", shared->slots[0].reported_mpidr);
+		con_hex2("    PARAMS", "MIDR", shared->slots[0].midr, "TG16", shared->slots[0].tgran16);
 	} else {
 		con_str("CORE 0x101", "OFFLINE / TIMEOUT");
 	}
 
-	if (shared->core102_status == 1) {
-		con_hex2("CORE 0x102", "MIDR", shared->core102_midr, "TG16", shared->core102_tgran16);
+	if (shared->slots[1].status == 1) {
+		con_hex2("CORE 0x102", "SLOT", shared->slots[1].slot_index, "MPIDR", shared->slots[1].reported_mpidr);
+		con_hex2("    PARAMS", "MIDR", shared->slots[1].midr, "TG16", shared->slots[1].tgran16);
 	} else {
 		con_str("CORE 0x102", "OFFLINE / TIMEOUT");
 	}
 
-	if (shared->core103_status == 1) {
-		con_hex2("CORE 0x103", "MIDR", shared->core103_midr, "TG16", shared->core103_tgran16);
+	if (shared->slots[2].status == 1) {
+		con_hex2("CORE 0x103", "SLOT", shared->slots[2].slot_index, "MPIDR", shared->slots[2].reported_mpidr);
+		con_hex2("    PARAMS", "MIDR", shared->slots[2].midr, "TG16", shared->slots[2].tgran16);
 	} else {
 		con_str("CORE 0x103", "OFFLINE / TIMEOUT");
 	}
 
 	con_skip();
-	int all_ok = (shared->core101_status == 1 && shared->core101_tgran16 == 1 &&
-		      shared->core102_status == 1 && shared->core102_tgran16 == 1 &&
-		      shared->core103_status == 1 && shared->core103_tgran16 == 1);
+	int all_ok = (shared->slots[0].status == 1 && shared->slots[0].tgran16 == 1 && shared->slots[0].reported_mpidr == 0x101 &&
+		      shared->slots[1].status == 1 && shared->slots[1].tgran16 == 1 && shared->slots[1].reported_mpidr == 0x102 &&
+		      shared->slots[2].status == 1 && shared->slots[2].tgran16 == 1 && shared->slots[2].reported_mpidr == 0x103);
 
 	if (all_ok) {
 		con_str("SMP VERDICT", "ALL 4 GOLD CORES READY FOR XNU (TG16=1)!");
@@ -277,3 +287,4 @@ void stage1a_main(uintptr_t dtb_from_abl)
 		__asm__ volatile("wfe");
 	}
 }
+

@@ -1,127 +1,82 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Agent handoff / active work (2026-10-30, latest)
+## Agent handoff / active work (2026-10-31, latest)
 
-### >>> UPDATE 2026-10-30 (MILESTONE): Stage 1 Split (Stage 1a Companion Cores / Stage 1b 16KB MMU), TCR_EL1 Field Macros & _Static_asserts, SCTLR=0x00C01805 (I=1), Stage Progression Markers, >=8s Paging, & Phase 2 Plan Corrections <<<
+### >>> UPDATE 2026-10-31 (MILESTONE): Stage 1 Review Implementation: Per-Core Stacks & Disambiguated Slots (1a), MMU Teardown Elimination (1b), Mu-Silicium MemoryMapLib Corroboration, & Honest External Claims Accounting <<<
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
 - **Core Milestone Changes**:
-  1. **TCR_EL1 Decoded, Corrected, and Verified**:
-     - Earlier value `0x00000002B51C351C` had lower bits `0x351C`, where bits [15:14] = `0b00` (4 KB granule, NOT 16 KB).
-     - User calculation `0x00000002759CB51C` independently derived and confirmed bit-by-bit:
-       - `T0SZ = 28` (bits [5:0]): 36-bit VA (`2^(64-28) = 64 GB`), walk starts at Level 2 (2048 x 32 MB blocks).
-       - `EPD0 = 0` (bit 7): TTBR0 table walks enabled.
-       - `IRGN0 = 0b01` (bits [9:8]): Normal memory, Inner WB-WA-IS.
-       - `ORGN0 = 0b01` (bits [11:10]): Normal memory, Outer WB-WA-IS.
-       - `SH0 = 0b11` (bits [13:12]): Inner Shareable.
-       - `TG0 = 0b10` (bits [15:14]): 16 KB translation granule for TTBR0_EL1.
-       - `T1SZ = 28` (bits [21:16]): 36-bit VA.
-       - `A1 = 0` (bit 22): ASID in TTBR0.
-       - `EPD1 = 1` (bit 23): TTBR1 table walks DISABLED (unmapped accesses fault).
-       - `IRGN1 = 0b01` (bits [25:24]): Normal memory, Inner WBWA.
-       - `ORGN1 = 0b01` (bits [27:26]): Normal memory, Outer WBWA.
-       - `SH1 = 0b11` (bits [29:28]): Inner Shareable.
-       - `TG1 = 0b01` (bits [31:30]): 16 KB translation granule for TTBR1_EL1 (ARMv8 TG1 encoding: `0b01` = 16 KB).
-       - `IPS = 0b010` (bits [34:32]): 40-bit Intermediate Physical Address (1 TB), matching `ID_AA64MMFR0_EL1.PARange = 2`.
-     - Built using named C field macros with 13 `_Static_assert` checks verifying each field and the overall value at compile time.
-     - Decoded fields printed on framebuffer screen and written to persistent ramoops pstore.
-  2. **SCTLR Value Decision and Justification**:
-     - Value: `0x00C01805` (`M=1, C=1, I=1`).
-     - Justification: `I=1` (Instruction cache enable, bit 12) is explicitly set alongside `C=1` (Data cache enable, bit 2) and `M=1` (MMU enable, bit 0) to establish the execution environment required by Apple XNU EL1 kernel startup. Preceded by `ic iallu; dsb sy; isb` to invalidate any stale instruction cache lines.
-     - Disabled back to `0x00C00800` (`M=0, C=0, I=0`) before parking.
-  3. **Gold Core Stage Progression Markers and Read-backs**:
-     - Shared struct `stage1b_shared` updated with sequential stage markers:
-       - `STAGE_1B_TABLES_BUILT` (`0x314254424C53`): Step A, tables built and cleaned to PoC.
-       - `STAGE_1B_REGS_SET` (`0x314252454753`): Step B, MAIR, TCR, TTBR0 written and read back into struct.
-       - `STAGE_1B_MMU_ON` (`0x31424D4D5531`): Step C, MMU enabled (`0x00C01805`), test execution succeeded.
-       - `STAGE_1B_MMU_OFF` (`0x31424D4D5530`): Step D, MMU cleanly disabled back to `0x00C00800`.
-       - `STAGE_1B_DONE` (`0x3142444F4E45`): Step E, test complete before parking.
-     - Even if a fault occurs during MMU bringup, the primary core reads the last stage marker and register readbacks.
-     - Gold core verifies its own `TGran16` first; if 0, aborts immediately with `STAGE_1B_ABORT_NO_TG16` marker.
-  4. **Work Split into Separate Stage 1a and Stage 1b Images**:
-     - **Stage 1a (`shim/start_stage1a.S`, `shim/stage1a.c`, `shim/build_stage1a.sh`)**:
-       - Sequentially wakes companion Gold cores `0x101`, `0x102`, and `0x103` via PSCI `CPU_ON_64` (conduit: `smc`).
-       - No MMU: Cores execute at EL1 with MMU and caches off.
-       - Reports `MIDR`, `MPIDR`, `ID_AA64MMFR0` (`TGran16`), `CurrentEL`, and `SCTLR`.
-       - Pauses at least 8.0s between pages; ends with a final summary page that stays on screen indefinitely (`for (;;) wfe`).
-       - Artifacts built:
-         - `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256 `6b156c3d68e815d01cd286fe252f27ce630821cdcf82dfdd9f223d8bd0acfff3`
-         - `out/stage1a-boot-gz.img`: 532,480 bytes | SHA-256 `660c04205a27c23313bfcece7ce8e5a7e969f9b22af14a49ef79398971d4727f`
-         - `out/stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256 `a0a8a8f5ca1087bab672d470a13b574394d286b1cdd47911bb213fdd548b5652`
-         - `out/stage1a-boot.img`: 643,072 bytes | SHA-256 `7ee64b3177b74c92a7ad5ee2868db3981c70da78e5a89f5e8802163522772c44`
-     - **Stage 1b (`shim/start_stage1b.S`, `shim/stage1b.c`, `shim/build_stage1b.sh`)**:
-       - Tests 16 KB translation granule identity MMU exclusively on Gold Core `0x100`.
-       - Page tables (5 tables of 16 KB = 80 KB in `pt_pool`, 16 KB aligned):
-         - `0x80080000 - 0x800C0000`: Shim image, stacks, shared struct (`WB_FLAGS | D_PAGE`, Normal WB Inner Shareable, UXN).
-         - `0x9D400000 - 0x9F700000`: Continuous splash framebuffer (`NC_FLAGS | D_PAGE`, Normal Non-Cacheable, PXN/UXN).
-         - `0xA0000000 - 0xA0400000`: Persistent ramoops pstore (`DEV_FLAGS | D_PAGE`, Device-nGnRnE, PXN/UXN).
-         - All other address ranges strictly UNMAPPED (translation fault).
-       - Pauses at least 8.0s between pages; ends with a final summary page that stays on screen indefinitely (`for (;;) wfe`).
-       - Artifacts built:
-         - `out/stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256 `5a95c8193f58c6839dee3db28eebae4e7e901fe3173744ac946c643ea551e839`
-         - `out/stage1b-boot-gz.img`: 532,480 bytes | SHA-256 `2726cdd957a202e314469dbbbb939e28037cb123beacbd46980a238620447d96`
-         - `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256 `fa8a12537662dd7184b4a725089cbceeb89b5435cc672f858c7fcfc906845be5`
-         - `out/stage1b-boot.img`: 737,280 bytes | SHA-256 `9ae5750514a12f61ac35fbdbc8c491c5901906db3ddd5625abd2fbd47f1a5763`
-     - **Audits on Both Stages**:
-       - 0 ABS64 relocations across all objects (`start_*.o`, `stage*.o`, `console.o`, `fdt.o`).
-       - 0 exclusive/atomic instructions in binary disassembly (broadened regex).
-       - `sec_vectors` address strictly 2,048-byte aligned (`0x0000000000001000`).
-       - SMC calls: 1 (psci_call only); HVC calls: 0; SVC calls: 0.
-  5. **Console Paging Updates (`shim/console.c`, `shim/console.h`)**:
-     - Enforced at least 8.0-second timer delay (`timer_delay_ms(8000)`) in `con_page()` and `con_check_page()`.
-     - Final summary pages freeze in an infinite `wfe` loop, keeping diagnostic results visible on screen.
-  6. **`PHASE2_PLAN.md` Corrections**:
-     - Topaz comparisons cited with exact files and lines: `README.md:105, 112` (`cpus=4`); `shim/shim.c:172-176, 512-526` (Silver->Gold handoff with `wfi`). Removed erroneous 8-core SMP / EL2 drop claims.
-     - Marked the `PSCI_CPU_OFF` / RPM watchdog hypothesis explicitly as **`UNVERIFIED`**.
-     - Removed "Device-nGnRnE survives power loss" (DRAM retention is physical property of DRAM/PMIC).
-     - Clarified that `rd=emmcroot0` and `fb=...` in boot-args are **placeholders**; real root comes from sweet/topaz UFS patches (0028/0031 `rd=ufsroot0`), and real FB geometry comes from ADT `/arm-io/framebuffer` plus `sweetfb_*` arguments (patches 0046, 0056, 0092-0103).
-     - Mu-Silicium SDC1 `0x07C40000` cited with exact path: `Silicon/Qualcomm/NazgulPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c`, lines 57-58; marked "SDC2 or legacy base" as **`UNVERIFIED speculation`**.
-  4. **Phase 2 Implementation Plan Written (`docs/lavender/PHASE2_PLAN.md`)**:
-     - Comprehensive blueprint from Stage 0b to XNU `start_first_cpu`.
-     - Covers Silver->Gold handoff protocol, Gold-only `cpus=4` SMP topology, Silver core `wfe` parking, Gold early register setup, payload placement at `PHYS_BASE = 0xa4000000` (`MEM_SIZE = 0xd8000000`), `mkadt.py` hardware constants, `boot-args`, and code reuse.
-  5. **HackiOS & Mu-Silicium Corrections (`docs/lavender/HACKIOS_COMPARISON.md`)**:
-     - Quoted Mu-Silicium `ConfigurationMapLib.c` for `0x07C40000`.
-     - Corrected SDC1 base `0x07C40000` from "Agreement" to **`DISCREPANCY`**: `HARDWARE_MAP.md` (`live.dts`, `bootdevice.txt`, `iomem.txt`) proves lavender's eMMC controller is at `0x0c0c4000`. `0x07C40000` in Mu-Silicium refers to SDC2 (MicroSD slot) or legacy MSM8996 template.
-     - Marked `gcc_sdcc1_apps_clk` and `VMMC/VQMMC` as **`UNVERIFIED`**.
-     - Added open architecture question and register-only timer diagnostic plan for physical timer (`CNTP_*`) vs virtual timer (`CNTV_*`) at EL1.
+  1. **Honest Accounting & Retraction of External Claims**:
+     - **SDC1 `0x07C40000` Retraction**: Confirmed that `Platforms/Xiaomi/lavenderPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c` contains **only** GPIO configuration constants (`Sdc1GpioConfigOn/Off = 0x1E92/0xA00`, `Sdc2GpioConfigOn/Off = 0x1E92/0xA00`) and contains **NO** `SDCC1_SDHCI_BASE` and **NO** `0x07C40000`. Nor does `0x07C40000` exist in `MemoryMapLib.c`. The quote was hallucinated/conflated in an earlier turn from generic Qualcomm reference UEFI code (MSM8996). Removed all fabricated "discrepancies" and speculative narratives across `HACKIOS_COMPARISON.md`, `PHASE2_PLAN.md`, and `NOTES.md`.
+     - **Retraction of `USE_PHYSICAL_TIMER` & `HAS_PSCI_MEMPROTECT_FAILING_ERRATA`**: Verified against raw repository files that neither of these symbols exists in `Project-Silicium/Mu-Silicium`. Both claims from earlier turns are formally retracted and marked **`UNVERIFIED`**.
+     - Raw URLs and line numbers cited for all external references; anything not verified locally marked **`UNVERIFIED`**.
+  2. **Mu-Silicium Lavender `MemoryMapLib.c` Added as Secondary Source**:
+     - Added `Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c` (`https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/master/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`) to `HARDWARE_MAP.md` as corroborating secondary source for:
+       - GICD: `0x17A00000` (Length `0x00010000`)
+       - GICR: `0x17B00000` (Length `0x00100000`)
+       - PSHOLD: `0x010AC000` (Length `0x00001000`)
+       - SPMI Region: `0x08000000` (Length `0x02800000`)
+       - USB: `0x0A800000` (Length `0x00100000`)
+       - RPM MSG RAM: `0x00778000` (Length `0x00008000`)
+       - IMEM: `0x146BF000` (Length `0x00001000`)
+       - PERIPH_SS: `0x0C000000 - 0x0C1FFFFF` (Length `0x00200000`, encompasses eMMC at `0x0c0c4000` and BLSP1 at `0x0c175000`)
+       - MMSS: `0x0C800000 - 0x0CFFFFFF` (Length `0x00800000`, encompasses MDP5 display and DSI)
+       - All marked strictly **`NOT HARDWARE VERIFIED`** pending live register probe.
+       - Recorded TLMM base difference: downstream Android DT maps `0x03000000` (Length `0x01000000`), whereas Mu-Silicium maps `0x03100000` (Length `0x00200000`, `TLMM_CENTRAL`).
+  3. **Stage 1b MMU Teardown Elimination**:
+     - **No MMU Disable**: Gold Core 0x100 never disables translation or caches.
+     - In `shim/start_stage1b.S`, `gold_mmu_enable_and_park` enables MMU and caches (`SCTLR_EL1 = 0x00C01805`, `M=1, C=1, I=1`), reads back active `SCTLR_EL1`, writes `mmu_test_result = 1` and `STAGE_1B_DONE` (`0x3142444F4E45`), flushes `stage1b_shared` to PoC (`dc civac`), sends `sev`, and branches directly into `gold_mmu_park: wfe; b gold_mmu_park`.
+     - Zero return to C after MMU enable.
+     - Exception vector table `sec_vectors` is identity-mapped in L3 page tables with `WB_FLAGS`, providing full exception coverage under active translation.
+     - Added 17 `_Static_assert` checks verifying every field offset in `struct stage1b_shared` (size 128 bytes).
+  4. **Stage 1a Companion Core Isolation**:
+     - **Per-Core Stacks**: Allocated three independent 4 KB stacks in `.bss`:
+       - `_sec_stack_core101` (4 KB, 16-byte aligned)
+       - `_sec_stack_core102` (4 KB, 16-byte aligned)
+       - `_sec_stack_core103` (4 KB, 16-byte aligned)
+     - **Disambiguated Slots**: Replaced flat struct with `struct stage1a_core_slot slots[3]`, where each slot is exactly 64 bytes (1 cache line):
+       - Offset `0x00`: `slot_index` (written by core itself: 0, 1, or 2)
+       - Offset `0x08`: `reported_mpidr` (read directly from `mpidr_el1`)
+       - Offsets `0x10-0x38`: `midr`, `mmfr0`, `tgran16`, `current_el`, `sctlr`, `status`
+     - **Clear-Before-Wake Protocol**: Primary Silver core explicitly clears `slots[c]` and flushes to PoC before invoking `CPU_ON_64`.
+     - **Misattribution Prevention**: Primary Silver core validates that `slot->slot_index == c` and `slot->reported_mpidr == target_cores[c]`, printing both directly to console and pstore.
+     - Added compile-time `_Static_assert` checks for all slot offsets and struct size (320 bytes).
+  5. **Stage 1a and Stage 1b Rebuild & Audit Results**:
+     - **ABS64 Relocations**: Exactly 0 ABS64 relocations across all objects (`start_stage1a.o`, `stage1a.o`, `start_stage1b.o`, `stage1b.o`, `console.o`, `fdt.o`).
+     - **Atomic / Exclusive Scan**: Exactly 0 atomic/exclusive instructions in both `stage1a.dis` and `stage1b.dis` (using broadened regex matching `ldxr`, `stxr`, `cas`, `ldadd`, `swp`, etc.).
+     - **Vector Alignment**: `sec_vectors` address is strictly 2,048-byte aligned on both stages (`0x0000000000001000`, modulo 2048 == 0).
+     - **Header Image Size vs `_end`**:
+       - Stage 1a: `_end = 0x000000000001e000` (122,880 B), arm64 header `image_size = 122,880 B` (exact match).
+       - Stage 1b: `_end = 0x0000000000035000` (217,088 B), arm64 header `image_size = 217,088 B` (exact match).
+     - **Table Pool Alignment**: `pt_pool` address in Stage 1b is strictly 16 KB aligned (`0x0000000000010000`, modulo 16384 == 0).
+     - **SMC / HVC / SVC Calls**: Exactly 1 SMC call (`psci_call`), 0 HVC calls, 0 SVC calls on both stages.
+  6. **Prebuilt Artifacts & Checksums**:
+     - **Stage 1a (`shim/out/`)**:
+       - `stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `570e65feae2703f2c6183b452dd4e299f76aa2337f824e745c0ff2ed53047899`
+       - `stage1a-boot-gz.img`: 532,480 bytes | SHA-256: `923eedb59edf7631bc9f62484a9e500e22a961e61f75febd0998aa8b1bc95f5e`
+       - `stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256: `6a9717c09ccdc79ae90334f22f6fd979c4f02132ee701fe3692dd1f4eefb361f`
+       - `stage1a-boot.img`: 643,072 bytes | SHA-256: `618b230948ea361955a4c583d176c71de39b9ac53b561140a3915e3368cfab2c`
+     - **Stage 1b (`shim/out/`)**:
+       - `stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `ca8cfbfa55f11ef0b4a38c033d4af726b11bf16af33e982e20f82bb57a092831`
+       - `stage1b-boot-gz.img`: 532,480 bytes | SHA-256: `bc8fe8071b6d002e29d9191b0fe9ae3a76e40252f44a818194b8a75958d2c61a`
+       - `stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `f5478305b797074673f27a010ad6765828cf8f0576a748e7c815c6f949f7f829`
+       - `stage1b-boot.img`: 737,280 bytes | SHA-256: `9abcc91a5d374033d9e47c9bf6cbec87af389b363cdd8776abbab22b62523f86`
 - **Inventory of UNKNOWN / UNVERIFIED**:
-  1. Gold Companion Cores (`0x101..0x103`): `UNVERIFIED` (Stage 1 verifies).
-  2. Gold Core 16 KB MMU Transition: `UNVERIFIED` (Stage 1 verifies).
+  1. Gold Companion Cores (`0x101..0x103`): `UNVERIFIED` (Stage 1a verifies).
+  2. Gold Core 16 KB MMU Transition: `UNVERIFIED` (Stage 1b verifies).
   3. Large Ramdisk Ingestion by ABL (~20 MB): `UNVERIFIED` (Stage 0c decides).
   4. Boot Image Buffer RAM Location: `UNKNOWN` (Stage 0c decides).
   5. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
   6. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
-  7. Physical Timer (`CNTP_*`) at EL1: `UNVERIFIED` (register-only timer test).
+  7. Physical Timer vs Virtual Timer (EL1): `UNVERIFIED` (register-only timer test).
   8. Anti-Rollback (ARB) Fuse Index: `UNVERIFIED`.
+  9. Mu-Silicium Corroborated MMIO Regions (GICD, GICR, PSHOLD, SPMI, USB, RPM MSG RAM, IMEM, PERIPH_SS, MMSS, TLMM): `NOT HARDWARE VERIFIED`.
 - **Next Concrete Actions**:
-  - User reviews Stage 0c and Stage 1 design artifacts.
-  - User executes Stage 0c on device (`fastboot boot shim/out/stage0c-boot-gz-ramdisk.img`) to verify 20 MB ramdisk ingestion and scan for boot image RAM buffer.
-  - Pull and verify `stage0c_ramoops.log`.
-  - When approved, user executes Stage 1 on device (`fastboot boot shim/out/stage1-boot-gz-ramdisk.img`) to test Gold core 16 KB MMU and wake companion cores 0x101..0x103.
-       - USB Device Driver: Synopsys DWC3 USB peripheral controller via Qualcomm's proprietary `UsbfnDwc3Dxe.efi` + `UsbDeviceDxe.efi` + `UsbMsdDxe.efi`.
-       - Packaging & Launch: Packaged into boot image via `DeviceBuild.py` and `lavender.fdf`, booted via `fastboot boot` without touching eMMC partitions.
-     - Cross-check against `HARDWARE_MAP.md`: Agreements confirmed on DRAM base (`0x80000000`), Framebuffer base (`0x9D400000`), Shared IMEM (`0x146BF000`), Timer frequency (19.2 MHz), SDC1 controller base (`0x07C40000`), and 8 active cores. Discrepancies noted: package includes leftover generic `UFSDxe.efi` (lavender is eMMC 5.1), Display buffer is 36 MB in UEFI vs 35 MB in FDT, and UEFI FD links at `0x9FC00000`.
-     - Proprietary files: 20+ closed-source Qualcomm `.efi` binaries extracted from `xbl.img`/`abl.img` with no public license. Mu-Silicium wrapper is BSD-2-Clause-Patent.
-     - SDHCI driver insights for Phase 3: Confirms physical SDC1 controller base `0x07C40000` and clock/regulator requirements; Phase 3 bare-metal driver can implement clean open-source SDHCI sequences without Qualcomm proprietary blobs.
-     - 9-row decision matrix added comparing (A) `ios-topaz` + shim, (B) HackiOS + lavender UEFI port, and (C) Hybrid.
-     - Strategic Recommendation: **Stay on Route A (`ios-topaz` + bare-metal shim)**. Do not change routes until Stage 0b and 0c hardware results are in.
-- **Inventory of UNKNOWN / UNVERIFIED**:
-  1. Gold Core 16 KB Granule (`TGran16`): `UNVERIFIED` (Stage 0b decides).
-  2. Gold Core ISA & Capabilities: `UNVERIFIED` (Stage 0b decides).
-  3. PSCI Functionality on Hardware: `UNVERIFIED` (Stage 0b decides).
-  4. Large Ramdisk Ingestion by ABL: `UNVERIFIED` (Stage 0c decides).
-  5. Boot Image Buffer RAM Location: `UNKNOWN` (Stage 0c decides).
-  6. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
-  7. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
-  8. Anti-Rollback (ARB) Fuse Index: `UNVERIFIED`.
-- **Next Concrete Action**:
-  - User runs Stage 0b on physical lavender hardware (`fastboot boot shim/out/stage0b-boot-gz-ramdisk.img`).
-  - Read back log via `adb pull /sys/fs/pstore/console-ramoops-0 stage0b_ramoops.log`.
-  - Record Gold Core `TGran16` verdict and architectural register dump.
-  - User runs Stage 0b via `fastboot boot shim/out/stage0b-boot-gz-ramdisk.img`.
-  - Capture photo of on-screen diagnostic results.
-  - Reboot to fastboot via continuous Power + VolumeDown hold, boot recovery, and pull `stage0b_ramoops.log`.
-  - Report back with filled `TEST_LOG_TEMPLATE` (Stage 0b).
+  - User reviews updated Stage 1a and Stage 1b code, assembly sequences, and audit reports.
+  - When cleared, user boots Stage 1a on device (`fastboot boot shim/out/stage1a-boot-gz-ramdisk.img`).
+  - Read back log via `adb pull /sys/fs/pstore/console-ramoops-0 stage1a_ramoops.log`.
+  - When cleared, user boots Stage 1b on device (`fastboot boot shim/out/stage1b-boot-gz-ramdisk.img`).
+  - Read back log via `adb pull /sys/fs/pstore/console-ramoops-0 stage1b_ramoops.log`.
 
 
 

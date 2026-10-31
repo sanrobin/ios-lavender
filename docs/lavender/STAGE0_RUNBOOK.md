@@ -396,20 +396,19 @@ Source: `stage0b_ramoops.log` (2,622 bytes, 77 lines) read back from `/sys/fs/ps
 Stage 1a is designed and built in `shim/out/` (DO NOT RUN until approved):
 - Primary Silver Core 0 wakes companion Gold cores `0x101`, `0x102`, and `0x103` sequentially via PSCI `CPU_ON_64` (conduit: `smc`).
 - Cores execute at EL1 with MMU and caches disabled.
-- Each core reads and records:
-  - `MIDR_EL1`
-  - `MPIDR_EL1`
-  - `ID_AA64MMFR0_EL1` (extracting `TGran16` from bits [23:20])
-  - `CurrentEL`
-  - `SCTLR_EL1`
-- Writes values to dedicated fields in `stage1a_shared`, cleans to PoC (`dc civac`), signals `sev`, and parks in `wfe`.
+- **Companion Core Isolation**:
+  - Each core has its own dedicated 4 KB stack: `_sec_stack_core101`, `_sec_stack_core102`, `_sec_stack_core103`.
+  - Each core has its own dedicated 64-byte result slot in `stage1a_shared` (`slots[0]`, `slots[1]`, `slots[2]`).
+  - Primary Silver core clears the specific slot and flushes to PoC before calling `CPU_ON_64`.
+  - Each companion core writes its own `slot_index` (0, 1, or 2) and `reported_mpidr` (read from `mpidr_el1`), along with `midr`, `mmfr0`, `tgran16`, `current_el`, and `sctlr`.
+  - Primary core prints both the slot index and reported MPIDR from the core itself, cross-verifying them against target MPIDRs so results cannot be misattributed.
 - Uses console paging with at least 8.0-second pauses; finishes with a final summary page that stays on screen indefinitely.
 
 ### Stage 1a Built Artifacts:
-- `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `6b156c3d68e815d01cd286fe252f27ce630821cdcf82dfdd9f223d8bd0acfff3` (Recommended #1)
-- `out/stage1a-boot-gz.img`: 532,480 bytes | SHA-256: `660c04205a27c23313bfcece7ce8e5a7e969f9b22af14a49ef79398971d4727f`
-- `out/stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256: `a0a8a8f5ca1087bab672d470a13b574394d286b1cdd47911bb213fdd548b5652`
-- `out/stage1a-boot.img`: 643,072 bytes | SHA-256: `7ee64b3177b74c92a7ad5ee2868db3981c70da78e5a89f5e8802163522772c44`
+- `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `570e65feae2703f2c6183b452dd4e299f76aa2337f824e745c0ff2ed53047899` (Recommended #1)
+- `out/stage1a-boot-gz.img`: 532,480 bytes | SHA-256: `923eedb59edf7631bc9f62484a9e500e22a961e61f75febd0998aa8b1bc95f5e`
+- `out/stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256: `6a9717c09ccdc79ae90334f22f6fd979c4f02132ee701fe3692dd1f4eefb361f`
+- `out/stage1a-boot.img`: 643,072 bytes | SHA-256: `618b230948ea361955a4c583d176c71de39b9ac53b561140a3915e3368cfab2c`
 
 ---
 
@@ -427,15 +426,15 @@ Stage 1b is designed and built in `shim/out/` (DO NOT RUN until approved):
 - Stepwise progression markers and register read-backs in `stage1b_shared`:
   - Step A: Tables built and flushed to PoC (`STAGE_1B_TABLES_BUILT`)
   - Step B: Registers programmed and read back (`STAGE_1B_REGS_SET`)
-  - Step C: MMU enabled (`SCTLR_EL1 = 0x00C01805`, `I=1, C=1, M=1`), execution under translation (`STAGE_1B_MMU_ON`)
-  - Step D: MMU disabled cleanly (`SCTLR_EL1 = 0x00C00800`, `STAGE_1B_MMU_OFF`)
-  - Step E: Done (`STAGE_1B_DONE`)
+  - Step C: MMU enabled (`SCTLR_EL1 = 0x00C01805`, `I=1, C=1, M=1`), execution under translation verified, `sctlr_after_mmu` and `mmu_test_result = 1` written (`STAGE_1B_DONE`)
+  - **Zero MMU Teardown**: Gold Core 0x100 stays permanently in MMU-enabled mode. It flushes `stage1b_shared` to PoC via `dc civac`, signals `sev`, and branches directly into an assembly `wfe` loop (`gold_mmu_park`). No MMU disable, no return to C.
+- Protected by active `sec_vectors` identity-mapped in L3 page tables.
 - Uses console paging with at least 8.0-second pauses; finishes with a final summary page that stays on screen indefinitely.
 
 ### Stage 1b Built Artifacts:
-- `out/stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `5a95c8193f58c6839dee3db28eebae4e7e901fe3173744ac946c643ea551e839` (Recommended #1)
-- `out/stage1b-boot-gz.img`: 532,480 bytes | SHA-256: `2726cdd957a202e314469dbbbb939e28037cb123beacbd46980a238620447d96`
-- `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `fa8a12537662dd7184b4a725089cbceeb89b5435cc672f858c7fcfc906845be5`
-- `out/stage1b-boot.img`: 737,280 bytes | SHA-256: `9ae5750514a12f61ac35fbdbc8c491c5901906db3ddd5625abd2fbd47f1a5763`
+- `out/stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `ca8cfbfa55f11ef0b4a38c033d4af726b11bf16af33e982e20f82bb57a092831` (Recommended #1)
+- `out/stage1b-boot-gz.img`: 532,480 bytes | SHA-256: `bc8fe8071b6d002e29d9191b0fe9ae3a76e40252f44a818194b8a75958d2c61a`
+- `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `f5478305b797074673f27a010ad6765828cf8f0576a748e7c815c6f949f7f829`
+- `out/stage1b-boot.img`: 737,280 bytes | SHA-256: `9abcc91a5d374033d9e47c9bf6cbec87af389b363cdd8776abbab22b62523f86`
 
 

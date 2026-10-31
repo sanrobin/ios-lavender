@@ -44,6 +44,15 @@ size=$((16#$($NM out/stage1b.elf | awk '$3=="_end"{print $1}')))
 truncate -s "$size" out/Image_1b
 echo "  Raw Stage 1b Image size: $size bytes"
 
+# Verify arm64 header image_size vs _end
+hdr_size=$(od -j 16 -N 8 -t x8 -An out/Image_1b | tr -d ' ')
+hdr_size_dec=$((16#$hdr_size))
+if [ "$hdr_size_dec" -ne "$size" ]; then
+	echo "error: arm64 header image_size ($hdr_size_dec) does not match _end ($size)!" >&2
+	exit 1
+fi
+echo "  arm64 header image_size: $hdr_size_dec bytes (matches _end 0x$hdr_size)."
+
 # Disassembly write audit & instruction verification
 echo "  Auditing instructions and system registers in stage1b.elf..."
 $OBJDUMP -d out/stage1b.elf > out/stage1b.dis
@@ -64,6 +73,15 @@ if [ $((sec_vec_dec % 2048)) -ne 0 ]; then
 	exit 1
 fi
 echo "  sec_vectors address: 0x$sec_vec_addr (2 KB aligned confirmed)."
+
+# Check pt_pool alignment (must be 16384 / 0x4000 byte aligned for 16 KB translation tables)
+pt_pool_addr=$($NM out/stage1b.elf | awk '$3=="pt_pool"{print $1}')
+pt_pool_dec=$((16#$pt_pool_addr))
+if [ $((pt_pool_dec % 16384)) -ne 0 ]; then
+	echo "error: pt_pool address 0x$pt_pool_addr is NOT 16 KB aligned!" >&2
+	exit 1
+fi
+echo "  pt_pool address: 0x$pt_pool_addr (16 KB aligned confirmed)."
 
 # Check SMC / HVC instructions
 smc_count=$(grep -E "\ssmc\s" out/stage1b.dis | wc -l || true)
