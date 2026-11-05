@@ -326,17 +326,22 @@ Steps:
 
 ## 11. Stage 0c Overview & Prebuilt Artifacts
 
-Stage 0c is built and ready in `shim/out/` (to be executed after Stage 0b):
-- Generates a ~20 MB uncommitted dummy ramdisk with known pattern (`out/ramdisk_20m.img`).
-- Tests if ABL accepts large ramdisks and verifies placement in `/chosen`.
-- Computes checksum of first 4 KB and last 4 KB of the ramdisk.
-- Performs a READ-ONLY scan in 4 KB steps (aligned 8-byte reads) for `"ANDROID!"` (`0x2144494F52444E41ULL`) across known-free ranges (`0x80000000-0x855FFFFF`, `0x88F00000-0x8ABFFFFF`, `0x95000000-0x9D3FFFFF`, `0x9F700000-0x9F8FEFFF`).
+Stage 0c is built in `shim/out/`:
+- Fills ramdisk with a position-dependent test pattern (`word[i] = byte_offset_i = i * 4` in 32-bit LE words).
+- Validates ABL ingestion and placement in `/chosen` (`linux,initrd-start`, `linux,initrd-end`).
+- Computes expected vs observed checksums for First 4 KB, Middle 4 KB, and Last 4 KB:
+  `expected_csum = (offset << 10) + 0x1FF000`
+- Prints Device Tree base pointer `x0` and total DTB size (`fdt_totalsize`).
+- Performs a READ-ONLY scan in 4 KB steps (aligned 8-byte reads) for `"ANDROID!"` (`0x2144494F52444E41ULL`) across 6 free DRAM ranges (~3.5 GB).
+- Builds 20 MB (baseline), 64 MB (upper bound test 1), and 160 MB (upper bound test 2) variants to probe ABL limits.
 
 ### Stage 0c Built Artifacts:
-- `out/stage0c-boot-gz-ramdisk.img`: 21,499,904 bytes | SHA-256: `a4eb9bd00b47102c7373e6791a127a6ec369ef550afc95a3a828de71e2d73cfe`
-- `out/stage0c-boot-gz.img`: 528,384 bytes | SHA-256: `4cf1c0296dbcf5943478b57c7324fcdbf28161956a07f2b2cfbeef940aaac9ee`
-- `out/stage0c-boot-ramdisk.img`: 21,594,112 bytes | SHA-256: `c34dd2b88a8ba0dec2506d9d548388e3d38e607da2edd9634232b70cd5f0b506`
-- `out/stage0c-boot.img`: 622,592 bytes | SHA-256: `0578c44ef7463efc6c4af44cd45c24d7f7356f514a320b4e7423fcd5191d8a7e`
+- `out/stage0c-boot-gz-20m.img` (or `stage0c-boot-gz-ramdisk.img`): 21,499,904 bytes | SHA-256: `f6314c49d97247f684c5a18130437506b0d0ff8d78b7b5678ad6578658de570f`
+- `out/stage0c-boot-gz-64m.img`: 67,637,248 bytes | SHA-256: `1cc20869d053f90f84b7d618dbaaebc2d607e0efb6bb3e491f76f923444fec44`
+- `out/stage0c-boot-gz-160m.img`: 168,300,544 bytes | SHA-256: `5c47fee21a0d5f2f3ad108d95281f7384a70707e7c9908a5a4452455486d50b1`
+- `out/stage0c-boot-gz.img`: 528,384 bytes | SHA-256: `f567aecca7c1f9107b511fae2989b99fe1edb5452e03852726badacd3e3188ab`
+- `out/stage0c-boot-ramdisk.img`: 21,598,208 bytes | SHA-256: `26cf868b41f3e489b88901be475e1749f7ec3b0ff84eae3bc3811cc43dcb6fb5`
+- `out/stage0c-boot.img`: 626,688 bytes | SHA-256: `4e6a68835770324579c26bba067375b74691191301ad20f3cf83f4106c55c72f`
 
 ---
 
@@ -391,6 +396,38 @@ Source: `stage0b_ramoops.log` (2,622 bytes, 77 lines) read back from `/sys/fs/ps
 
 ---
 
+## 12b. Verified Stage 0c Hardware Test Report (`CONFIRMED`)
+
+Source: `stage0c_ramoops.log` (2,342 bytes, 53 lines) read back from `/sys/fs/pstore/console-ramoops-0`:
+
+```markdown
+### Stage 0c Hardware Test Report
+- **Date / Time**: 2026-11-05
+- **Image Variant Booted**: stage0c-boot-gz-ramdisk.img (20 MB dummy ramdisk variant)
+- **Phase 1: Chosen Initrd Inspection & Bounds**:
+  - `INITRD BOUNDS`: start = 0x841FF000, end = 0x855FF000
+  - `INITRD SIZE`: 0x0000000001400000 (20,971,520 bytes = 20.0 MB)
+  - `RAMDISK SIZE`: ACCEPTED (LARGE 20MB PLACED BY ABL)
+- **Phase 2: Ramdisk Checksums (Placement & Ingestion)**:
+  - `INITRD CSUM`: first_4k = 0x0601FC00, last_4k = 0x0601FC00
+  - Status: Placement and bounds confirmed. Note caveat: identical first/last checksums result from the 4 KB repeating pattern in `ramdisk_20m.img`; data integrity across ingestion is unproven until tested with the position-dependent pattern (`word[i] = byte_offset_i`).
+- **Phase 3: Read-Only Scan for 'ANDROID!' Magic Across Free DRAM (~3.5 GB)**:
+  - Range 1 (`0x80000000 - 0x855FFFFF`, Bank 1 Low): 0 hits
+  - Range 2 (`0x88F00000 - 0x8ABFFFFF`, Bank 1 Mid): 0 hits
+  - Range 3 (`0x95000000 - 0x9D3FFFFF`, Bank 1 High): 0 hits
+  - Range 4 (`0x9F700000 - 0x9F8FEFFF`, Bank 1 DFPS): 0 hits
+  - Range 5 (`0xA0400000 - 0xFFFFFFFF`, Bank 1 Up): 0 hits
+  - Range 6 (`0x100000000 - 0x17E4BFFFF`, Bank 2 High): **1 hit** at `0x000000011E4C0000`
+  - Total Ranges Scanned: 6 (completed with zero page faults / data aborts)
+  - Total Magic Hits: 1
+  - Scan Result: `BOOT IMAGE BUFFER LOCATED IN RAM` at `0x11E4C0000`
+- **Pstore Log Verification**:
+  - Log captured completely in `stage0c_ramoops.log` (53 lines)
+  - Final marker `=== STAGE 0C DONE ===` present: YES
+```
+
+---
+
 ## 13. Stage 1a Overview & Prebuilt Artifacts (Companion Cores Wakeup, No MMU)
 
 Stage 1a is designed and built in `shim/out/` (DO NOT RUN until approved):
@@ -432,9 +469,9 @@ Stage 1b is designed and built in `shim/out/` (DO NOT RUN until approved):
 - Uses console paging with at least 8.0-second pauses; finishes with a final summary page that stays on screen indefinitely.
 
 ### Stage 1b Built Artifacts:
-- `out/stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `ca8cfbfa55f11ef0b4a38c033d4af726b11bf16af33e982e20f82bb57a092831` (Recommended #1)
-- `out/stage1b-boot-gz.img`: 532,480 bytes | SHA-256: `bc8fe8071b6d002e29d9191b0fe9ae3a76e40252f44a818194b8a75958d2c61a`
-- `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `f5478305b797074673f27a010ad6765828cf8f0576a748e7c815c6f949f7f829`
-- `out/stage1b-boot.img`: 737,280 bytes | SHA-256: `9abcc91a5d374033d9e47c9bf6cbec87af389b363cdd8776abbab22b62523f86`
+- `out/stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `3774105b03ca6355ed5bb61d9ef6df377633ef6aa2e22d328c4848273c9205ec` (Recommended #1)
+- `out/stage1b-boot-gz.img`: 532,480 bytes | SHA-256: `0f831e7d35d9aff9b656f4c86b9ccf455bd10434a5ef773e5a6d3ee50fc6d1be`
+- `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `0437a7fc3d011f549b1c65821ad66e24e341c96e748916a3fe9de10b76be47fc`
+- `out/stage1b-boot.img`: 737,280 bytes | SHA-256: `ddd6362c474ef2891c67d6455ecc6d816fbe4794ba6f3b99bd6657fd3d124c12`
 
 

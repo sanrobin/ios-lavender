@@ -92,14 +92,24 @@ void stage0c_main(uintptr_t dtb_from_abl)
 	con_draw_test_pattern();
 
 	con_str("STAGE 0C", "LAVENDER HARDWARE DIAGNOSTIC");
-	con_str("PHASE", "20MB RAMDISK & BOOTIMG SCAN");
+	con_str("PHASE", "RAMDISK INTEGRITY & BOOTIMG SCAN");
+	con_skip();
+
+	/* =========================================================================
+	 * PHASE 0: Boot Arguments & Device Tree Verification
+	 * ========================================================================= */
+	pstore_write("[0C:0] BOOT ARGS & DTB\n");
+	con_str("PHASE 0", "BOOT ARGS & DTB");
+	con_hex("DTB POINTER (X0)", stage0c_boot_info.x0);
+	uint32_t dtb_size = fdt_totalsize(stage0c_boot_info.x0);
+	con_hex("DTB TOTAL SIZE", (uint64_t)dtb_size);
 	con_skip();
 
 	/* =========================================================================
 	 * PHASE 1: Chosen Initrd Inspection & Size Verification
 	 * ========================================================================= */
 	pstore_write("[0C:1] CHOSEN INITRD INSPECTION\n");
-	con_str("PHASE 1", "20MB RAMDISK PLACEMENT");
+	con_str("PHASE 1", "RAMDISK PLACEMENT");
 
 	uint64_t initrd_start = 0, initrd_end = 0;
 	int found_initrd = 0;
@@ -113,36 +123,65 @@ void stage0c_main(uintptr_t dtb_from_abl)
 		con_hex2("INITRD BOUNDS", "start", initrd_start, "end", initrd_end);
 		con_hex("INITRD SIZE", initrd_size);
 
-		if (initrd_size >= 0x01300000ULL) { /* ~19-20 MB */
-			con_str("RAMDISK SIZE", "ACCEPTED (LARGE 20MB PLACED BY ABL)");
+		if (initrd_size >= 0x01300000ULL) {
+			con_str("RAMDISK SIZE", "ACCEPTED (LARGE RAMDISK PLACED BY ABL)");
 		} else {
-			con_str("RAMDISK SIZE", "NOTICE: SIZE DIFFERS FROM 20MB");
+			con_str("RAMDISK SIZE", "NOTICE: SIZE DIFFERS FROM EXPECTED");
 		}
 
 		/* =========================================================================
-		 * PHASE 2: Checksum of first 4 KB and last 4 KB
+		 * PHASE 2: Checksums of First, Middle, and Last 4 KB
+		 * Position-dependent pattern: word[i] = byte_offset_i
+		 * Sum_{i=0..1023} (off + 4*i) = (off << 10) + 0x1FF000
 		 * ========================================================================= */
-		pstore_write("[0C:2] RAMDISK CHECKSUM\n");
+		pstore_write("[0C:2] RAMDISK DATA INTEGRITY\n");
 		con_str("PHASE 2", "RAMDISK DATA INTEGRITY");
 
+		uint64_t off_first = 0ULL;
+		uint64_t off_mid   = (initrd_size / 2) & ~4095ULL;
+		uint64_t off_last  = initrd_size - 4096ULL;
+
+		uint32_t exp_first = (uint32_t)((off_first << 10) + 0x1FF000ULL);
+		uint32_t exp_mid   = (uint32_t)((off_mid << 10) + 0x1FF000ULL);
+		uint32_t exp_last  = (uint32_t)((off_last << 10) + 0x1FF000ULL);
+
+		uintptr_t addr_first = (uintptr_t)(initrd_start + off_first);
+		uintptr_t addr_mid   = (uintptr_t)(initrd_start + off_mid);
+		uintptr_t addr_last  = (uintptr_t)(initrd_start + off_last);
+
 		/* Invalidate range before reading */
-		clean_and_invalidate_range(initrd_start, initrd_start + 4096);
-		clean_and_invalidate_range(initrd_end - 4096, initrd_end);
+		clean_and_invalidate_range(addr_first, addr_first + 4096);
+		clean_and_invalidate_range(addr_mid, addr_mid + 4096);
+		clean_and_invalidate_range(addr_last, addr_last + 4096);
 
-		uint32_t csum_first = 0;
-		volatile uint32_t *p_first = (volatile uint32_t *)initrd_start;
+		uint32_t obs_first = 0;
+		volatile uint32_t *p_first = (volatile uint32_t *)addr_first;
 		for (int i = 0; i < 1024; i++) {
-			csum_first += p_first[i];
+			obs_first += p_first[i];
 		}
 
-		uint32_t csum_last = 0;
-		volatile uint32_t *p_last = (volatile uint32_t *)(initrd_end - 4096);
+		uint32_t obs_mid = 0;
+		volatile uint32_t *p_mid = (volatile uint32_t *)addr_mid;
 		for (int i = 0; i < 1024; i++) {
-			csum_last += p_last[i];
+			obs_mid += p_mid[i];
 		}
 
-		con_hex2("INITRD CSUM", "first_4k", (uint64_t)csum_first, "last_4k", (uint64_t)csum_last);
-		con_str("INTEGRITY", "FIRST/LAST 4KB CHECKSUMS COMPUTED");
+		uint32_t obs_last = 0;
+		volatile uint32_t *p_last = (volatile uint32_t *)addr_last;
+		for (int i = 0; i < 1024; i++) {
+			obs_last += p_last[i];
+		}
+
+		con_hex2("CSUM FIRST 4KB", "exp", (uint64_t)exp_first, "obs", (uint64_t)obs_first);
+		con_hex2("CSUM MID 4KB",   "exp", (uint64_t)exp_mid,   "obs", (uint64_t)obs_mid);
+		con_hex2("CSUM LAST 4KB",  "exp", (uint64_t)exp_last,  "obs", (uint64_t)obs_last);
+
+		int all_match = (obs_first == exp_first) && (obs_mid == exp_mid) && (obs_last == exp_last);
+		if (all_match) {
+			con_str("INTEGRITY", "VERIFIED (ALL 3 CSUMS MATCH EXPECTED)");
+		} else {
+			con_str("INTEGRITY", "MISMATCH (RAMDISK DATA CORRUPTED)");
+		}
 	} else {
 		con_str("INITRD", "NO INITRD FOUND IN /chosen");
 	}

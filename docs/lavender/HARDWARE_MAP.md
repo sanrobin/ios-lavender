@@ -158,7 +158,7 @@ In the stock Android boot header:
 | **IMEM Restart Reason** | Often omitted | `qcom,msm-imem@146bf000/restart_reason@65c` -> **`0x146bf65c`**. | Confirms restart reason address matches sweet's value (`0x146bf65c`). Used by shim for warm reboot to fastboot. |
 
 ### 4.2 Secondary Source Corroboration: Mu-Silicium Lavender `MemoryMapLib.c`
-As a secondary reference (independent of Android kernel DTBs and `/proc/iomem`), the UEFI platform implementation for lavender in Project Mu (`Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`, raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/master/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`) provides an explicit MMIO descriptor table for SDM660 peripherals.
+As a secondary reference (independent of Android kernel DTBs and `/proc/iomem`), the UEFI platform implementation for lavender in Project Mu (`Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`, raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`) provides an explicit MMIO descriptor table for SDM660 peripherals.
 
 > [!WARNING]
 > **Verification Status**: All entries below from `MemoryMapLib.c` serve as corroborating secondary evidence from community UEFI firmware and are explicitly marked **`NOT HARDWARE VERIFIED`** until verified directly on hardware via live register probe or execution.
@@ -169,12 +169,26 @@ As a secondary reference (independent of Android kernel DTBs and `/proc/iomem`),
 | **GICR (GIC Redistributors)** | `0x17B00000` | `0x17B00000` (Length `0x00100000`, Device) | `intc@17a00000` (redistributor region) | **NOT HARDWARE VERIFIED** | Covers redistributors for 8 cores (stride `0x20000`). |
 | **PSHOLD (Power Sequence Hold)** | `0x010AC000` | `0x010AC000` (Length `0x00001000`, Device) | `qcom,pshold@10ac000` | **NOT HARDWARE VERIFIED** | Standard Qualcomm hardware power-off / reset trigger register. |
 | **SPMI Region** | `0x08000000` | `0x08000000` (Length `0x02800000`, Device) | `/soc/qcom,spmi@800f000` (`iomem`: `800f000-800ffff`) | **NOT HARDWARE VERIFIED** | Encompasses SPMI core (`0x0800f000`), channels (`0x08400000`), observer (`0x09400000`), and interrupt arbiter (`0x0a400000`). |
-| **USB Controller** | `0x0A800000` | `0x0A800000` (Length `0x00100000`, Device) | `/soc/usb@a800000` (Synopsys DWC3 USB3) | **NOT HARDWARE VERIFIED** | USB peripheral controller base (`a800000.dwc3` in cmdline). |
+| **USB Controller** | `0x0A800000` | `0x0A800000` (Length `0x0011B000`, Device) | `/soc/usb@a800000` (Synopsys DWC3 USB3) | **NOT HARDWARE VERIFIED** | USB peripheral controller base (`a800000.dwc3` in cmdline). Length verbatim `0x0011B000` in `MemoryMapLib.c`. |
 | **RPM MSG RAM** | `0x00778000` | `0x00778000` (Length `0x00008000`, Device) | `qcom,rpm-smd` (msg RAM at `0x00778000`) | **NOT HARDWARE VERIFIED** | Shared command/response memory for legacy RPM communication. |
 | **Shared IMEM** | `0x146BF000` | `0x146BF000` (Length `0x00001000`, Device) | `qcom,msm-imem@146bf000` | **NOT HARDWARE VERIFIED** | Shared IMEM containing restart reason register at offset `0x65c` (`0x146bf65c`). |
 | **PERIPH_SS (Peripheral SS)** | `0x0C000000 - 0x0C1FFFFF` | `0x0C000000` (Length `0x00200000`, Device) | Encompasses eMMC (`0x0c0c4000`) and BLSP1 (`0x0c175000`) | **NOT HARDWARE VERIFIED** | Encompasses SDC1 eMMC controller (`c0c4000.sdhci`), UART (`0x0c170000`), and BLSP1 QUP I2C (`0x0c175000`). |
 | **MMSS (Multimedia SS)** | `0x0C800000 - 0x0CFFFFFF` | `0x0C800000` (Length `0x00800000`, Device) | Encompasses MDSS (`0x0c900000`) and DSI (`0x0c994000`) | **NOT HARDWARE VERIFIED** | Encompasses MDP5 display processor, DSI0/1, and camera/video MMSS blocks. |
-| **TLMM (Pin Controller)** | `0x03100000` vs `0x03000000` | `0x03100000` (Length `0x00200000`, Device) | Downstream FDT: `pinctrl@03000000` (Length `0x01000000`) | **NOT HARDWARE VERIFIED (DISCREPANCY)** | **Base Address Difference**: Downstream Android FDT maps TLMM starting at `0x03000000` (size `0x01000000`), whereas Mu-Silicium maps `0x03100000` (size `0x00200000`, `TLMM_CENTRAL`). Hardware probe in Phase 4 required. |
+| **TLMM (Pin Controller)** | `0x03100000` vs `0x03000000` | `0x03100000` (Length `0x00C00000`, Device) | Downstream FDT: `pinctrl@03000000` (Length `0x00C00000`) | **NOT HARDWARE VERIFIED (BASE OFFSET)** | **Length Agreement (`0x00C00000` = 12 MB)**: Downstream `live.dts` and `MemoryMapLib.c` agree on a 12 MB length (`0x00C00000`). In `live.dts` (lines 9187-9190):<br>`pinctrl@03000000 {`<br>&nbsp;&nbsp;`compatible = "qcom,sdm660-pinctrl";`<br>&nbsp;&nbsp;`reg = <0x3000000 0xc00000>;`<br>&nbsp;&nbsp;`interrupts = <0x00 0xd0 0x00>;`<br>Mu-Silicium maps starting at `0x03100000` (`TLMM_CENTRAL` / CSR offset). |
+
+### 4.3 Secondary Source Corroboration: Mu-Silicium `NazgulPkg.dsc.inc`
+In addition to the per-board memory map, the generic Qualcomm Nazgul package (`Silicon/Qualcomm/NazgulPkg/NazgulPkg.dsc.inc`, raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Silicon/Qualcomm/NazgulPkg/NazgulPkg.dsc.inc`) provides platform definitions and build-time PCDs:
+- **`[Defines]`**:
+  - `USE_PHYSICAL_TIMER = 1`: Indicates Project Mu configures firmware for physical timer access.
+  - `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1`: Present verbatim in `[Defines]`. The architectural meaning and severity of this errata on SDM660 remains **`UNVERIFIED`**.
+- **`[PcdsFixedAtBuild.common]`**:
+  - `gArmTokenSpaceGuid.PcdGicDistributorBase|0x17A00000`: Corroborates GICD base at `0x17A00000`.
+  - `gArmTokenSpaceGuid.PcdGicRedistributorsBase|0x17B00000`: Corroborates GICR base at `0x17B00000`.
+  - `gArmPlatformTokenSpaceGuid.PcdCoreCount|8`: 8 cores total.
+  - `gArmPlatformTokenSpaceGuid.PcdClusterCount|2`: 2 clusters (Cluster 0 Silver, Cluster 1 Gold).
+  - `gArmTokenSpaceGuid.PcdArmArchTimerSecIntrNum|17`: Secure timer interrupt (PPI 1, `17 - 16 = 1`).
+  - `gArmTokenSpaceGuid.PcdArmArchTimerIntrNum|18`: Non-secure timer interrupt (PPI 2, `18 - 16 = 2`), matching `live.dts` `/soc/timer` node.
+- **Generic Package Scope**: NazgulPkg SMBIOS strings explicitly designate `MSM8998` and `Snapdragon 835`. It is a generic Nazgul platform package shared with SDM660 devices; board-specific variations must always defer to lavender-specific files and live hardware readouts.
 
 ---
 
@@ -418,29 +432,46 @@ Direct physical execution on the device via `fastboot boot shim/out/stage0b-boot
 
 ---
 
-## 12. Remaining Inventory of UNKNOWN & UNVERIFIED Items
+---
+
+## 12. Live Stage 0c Hardware Verification Results (`CONFIRMED`)
+
+Direct physical execution on the device via `fastboot boot shim/out/stage0c-boot-gz-ramdisk.img` (2026-11-05) verified the following ground truths, recorded in `/sys/fs/pstore/console-ramoops-0` (extracted as `stage0c_ramoops.log`, 2,342 bytes, 53 lines):
+
+| Parameter | Observed Live Value | Status | Technical Significance & Evidence |
+|---|---|---|---|
+| **20 MB Ramdisk Placement** | Bounds: `0x841FF000 - 0x855FF000` (Size: `0x01400000` = 20,971,520 bytes) | **`CONFIRMED`** | ABL successfully ingested and placed the 20 MB ramdisk payload into low DDR Bank 1. `/chosen` properties `linux,initrd-start` and `linux,initrd-end` correctly populated. |
+| **Free DRAM Scan Coverage** | Scanned 6 free DRAM ranges (~3.5 GB total) | **`CONFIRMED`** | 4 KB-strided 8-byte aligned read-only scan executed cleanly across all 6 ranges with zero page faults or data aborts. |
+| **Boot Image Buffer Location** | Physical Address: **`0x11E4C0000`** in DDR Bank 2 | **`CONFIRMED`** | Single `"ANDROID!"` magic hit discovered at `0x11E4C0000` (exactly `0x60000000` below physical DRAM top `0x17E4C0000`). Confirms where ABL caches the fastboot-downloaded boot image in RAM. |
+| **Payload Buffer Reclaimability**| `0x11E4C0000` falls within planned XNU DRAM window | **`CONFIRMED`** | The boot image download buffer sits in general DRAM and can be reclaimed by XNU once ABL finishes boot handoff. |
+| **Ramdisk Integrity Caveat** | `first_4k = 0x0601FC00`, `last_4k = 0x0601FC00` | **`CONFIRMED (CAVEAT)`** | The 20 MB dummy ramdisk was generated with a repeating 4 KB block pattern; identical checksums reflect the repeating source data. ABL data acceptance and placement are confirmed, but end-to-end data integrity across ingestion requires the position-dependent pattern. |
+
+---
+
+## 13. Remaining Inventory of UNKNOWN & UNVERIFIED Items
 
 | Item | Status | Impact | Verification Action |
 |---|---|---|---|
 | Gold Companion Cores (`0x101..0x103`) | **`UNVERIFIED`** | Multi-core XNU SMP (`cpus=4`) | Stage 1a wakes Cores 0x101..0x103 via PSCI (no MMU) |
 | Gold Core 16 KB MMU Identity Mapping | **`UNVERIFIED`** | Transition into 16 KB virtual memory | Stage 1b builds 16 KB page tables and tests MMU on Core 0x100 |
-| Large Ramdisk Ingestion by ABL (~20 MB)| **`UNVERIFIED`** | Bundling XNU Mach-O payload as ramdisk | Stage 0c boots 20 MB dummy ramdisk |
-| Boot Image Buffer RAM Location | **`UNKNOWN`** | Alternate payload location | Stage 0c scans free DRAM for `"ANDROID!"` magic |
+| Large Ramdisk Upper Bound (>20 MB) | **`UNVERIFIED`** | Maximum XNU Mach-O + driver payload size | Stage 0c follow-up variants probe 64 MB and 160 MB ramdisks |
+| Ramdisk Data Integrity (Position Pattern)| **`UNVERIFIED`** | Bit-for-bit uncorrupted ramdisk transfer | Stage 0c follow-up test with position-dependent pattern |
 | `EXT_CSD` Register State | **`UNKNOWN`** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths | Phase 3 read-only probe behind write-fence |
 | Bootloader eMMC Clock/Power State | **`UNKNOWN`** (Risk R7) | eMMC register accessibility | Phase 3 read-only probe |
 | Physical Timer vs Virtual Timer (EL1) | **`UNVERIFIED`** | XNU timer subsystem bringup | Register-only timer test (`CNTV` vs `CNTP` poll) |
+| Meaning of `HAS_PSCI_MEMPROTECT_FAILING_ERRATA` | **`UNVERIFIED`** | PSCI memory protection behavior | Corroborated in `NazgulPkg.dsc.inc`, behavioral impact unverified |
 | Anti-Rollback (ARB) Fuse Index | **`UNVERIFIED`** | Downgrade protection | Never flash MIUI older than 12.5.3 |
 | Splash Region Triple Buffering Purpose | **`UNVERIFIED`** | Buffer allocation semantics | Low impact; simplefb at `0x9d400000` is active |
-| GICD / GICR MMIO Bases (`0x17a00000`, `0x17b00000`) | **`NOT HARDWARE VERIFIED`** | AIC/GICv3 interrupt controller | Corroborated by `MemoryMapLib.c`; register probe |
+| GICD / GICR MMIO Bases (`0x17a00000`, `0x17b00000`) | **`NOT HARDWARE VERIFIED`** | AIC/GICv3 interrupt controller | Corroborated by `MemoryMapLib.c` & `NazgulPkg.dsc.inc`; register probe |
 | PSHOLD Base (`0x010ac000`) | **`NOT HARDWARE VERIFIED`** | System reset / power-off | Corroborated by `MemoryMapLib.c`; register probe |
 | SPMI Region (`0x08000000 - 0x0a7fffff`) | **`NOT HARDWARE VERIFIED`** | PMIC / Volume keys | Corroborated by `MemoryMapLib.c`; register probe |
-| USB Controller Base (`0x0a800000`) | **`NOT HARDWARE VERIFIED`** | USB CDC-ECM ethernet console | Corroborated by `MemoryMapLib.c`; register probe |
+| USB Controller Base (`0x0a800000`, len `0x11b000`) | **`NOT HARDWARE VERIFIED`** | USB CDC-ECM ethernet console | Corroborated by `MemoryMapLib.c`; register probe |
 | RPM Message RAM (`0x00778000`) | **`NOT HARDWARE VERIFIED`** | Legacy SMD/GLINK power communication | Corroborated by `MemoryMapLib.c`; register probe |
 | IMEM Shared Base (`0x146bf000`) | **`NOT HARDWARE VERIFIED`** | Restart reason / warm reboot | Corroborated by `MemoryMapLib.c`; register probe |
 | PERIPH_SS Window (`0x0c000000 - 0x0c1fffff`) | **`NOT HARDWARE VERIFIED`** | Encompasses eMMC (`0x0c0c4000`) and BLSP1 | Corroborated by `MemoryMapLib.c`; Phase 3 probe |
 | MMSS Window (`0x0c800000 - 0x0cffffff`) | **`NOT HARDWARE VERIFIED`** | Encompasses MDSS and DSI | Corroborated by `MemoryMapLib.c`; Phase 4 probe |
-| TLMM Pin Controller Base (`0x03100000` vs `0x03000000`) | **`NOT HARDWARE VERIFIED (DISCREPANCY)`** | GPIO and button inputs | FDT maps `0x03000000` vs Mu-Silicium `0x03100000` |
+| TLMM Pin Controller Base (`0x03100000` vs `0x03000000`, len `0xc00000`) | **`NOT HARDWARE VERIFIED (BASE OFFSET)`** | GPIO and button inputs | FDT maps `0x03000000` vs Mu-Silicium `0x03100000` |
 
 ---
 
-*End of Hardware Map. Stage 0b verification complete: Gold cores support 16 KB pages; Stage 1 split into Stage 1a (companion core wakeup) and Stage 1b (16 KB MMU diagnostic).*
+*End of Hardware Map. Stage 0c verification complete: 20 MB ramdisk placed at 0x841FF000-0x855FF000, boot image buffer located at 0x11E4C0000; Stage 1 split into Stage 1a (companion core wakeup) and Stage 1b (16 KB MMU diagnostic).*

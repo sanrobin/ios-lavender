@@ -197,10 +197,23 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
    - `SEC Heap`: `0x9FF00000` - `0x9FF8BFFF` (560 KB) - [BsData, WRITE_BACK_XN]
    - `MMU PageTables`: `0x9FF8D000` - `0x9FF8FFFF` (12 KB) - [BsData, WRITE_BACK_XN]
 2. **GIC, Timer, & PSCI Setup (`NazgulPkg.dsc.inc`, `APRIORI.inc`)**:
-   - Interrupt Controller: standard `ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf`.
-   - Timer & PSCI Errata Retraction: Prior working notes asserted that `NazgulPkg.dsc.inc` explicitly set `USE_PHYSICAL_TIMER = 1` and `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1`. Direct verification against the raw repository files confirms that **neither identifier exists in Mu-Silicium**. These were hallucinations from an earlier assistant turn and are classified as **`UNVERIFIED / RETRACTED`**.
+   - Source: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Silicon/Qualcomm/NazgulPkg/NazgulPkg.dsc.inc`
+   - The `[Defines]` section of `NazgulPkg.dsc.inc` explicitly sets:
+     - `USE_PHYSICAL_TIMER = 1`
+     - `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1`
+   - > [!WARNING]
+     > **Verification Status**: While the identifier `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1` is confirmed verbatim in `NazgulPkg.dsc.inc`, the exact architectural meaning and practical impact of this errata on SDM660 remains **`UNVERIFIED`**.
+   - The `[PcdsFixedAtBuild.common]` section of `NazgulPkg.dsc.inc` configures:
+     - `gArmTokenSpaceGuid.PcdGicDistributorBase|0x17A00000`
+     - `gArmTokenSpaceGuid.PcdGicRedistributorsBase|0x17B00000`
+     - `gArmPlatformTokenSpaceGuid.PcdCoreCount|8`
+     - `gArmPlatformTokenSpaceGuid.PcdClusterCount|2`
+     - `gArmTokenSpaceGuid.PcdArmArchTimerSecIntrNum|17`
+     - `gArmTokenSpaceGuid.PcdArmArchTimerIntrNum|18` (matches `live.dts` PPI 1 and 2: secure = 17 - 16 = 1, non-secure = 18 - 16 = 2)
+   - Note on SoC Scope: SMBIOS strings in `NazgulPkg.dsc.inc` explicitly report `MSM8998` and `Snapdragon 835` (Nazgul is a generic Qualcomm package shared across MSM8998 and SDM660 derivatives; keep this generic context in mind when citing it).
+   - Interrupt Controller Driver: standard `ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf`.
 3. **eMMC / SDHCI Driver (`ConfigurationMapLib.c`)**:
-   - Direct inspection of the raw file `Platforms/Xiaomi/lavenderPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c` (Raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/master/Platforms/Xiaomi/lavenderPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c`) reveals that it contains **only**:
+   - Direct inspection of the raw file `Platforms/Xiaomi/lavenderPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c` (Raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Platforms/Xiaomi/lavenderPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c`) reveals that it contains **only**:
      ```c
      Sdc1GpioConfigOn = 0x1E92;
      Sdc2GpioConfigOn = 0x1E92;
@@ -208,7 +221,7 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
      Sdc2GpioConfigOff = 0xA00;
      ```
    - It contains **NO** `SDCC1_SDHCI_BASE` and **NO** `0x07C40000`. Nor does `0x07C40000` appear in `lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c`.
-   - **Retraction of Earlier Hallucination**: The snippet `{"SDCC1_SDHCI_BASE", 0x07C40000}` was hallucinated/conflated in an earlier turn from generic Qualcomm reference UEFI templates (MSM8996/MSM8998). The claimed "discrepancy" does not exist in the files.
+   - **Retraction and Origin of Invented Quote**: The origin of the invented quote `{"SDCC1_SDHCI_BASE", 0x07C40000}` is **UNKNOWN**. The previous turn's conjecture that it was conflated from MSM8996 was itself an unsourced claim and is retracted. The string does not exist anywhere in Mu-Silicium lavenderPkg or NazgulPkg.
    - Ground truth: lavender's physical eMMC 5.1 host controller (SDC1) is located at **`0x0c0c4000`** (`sdhc_1` / `c0c4000.sdhci`), verified by `/dev/block/bootdevice` in `bootdevice.txt`, `/proc/iomem` in `iomem.txt`, and `live.dts`. In Mu-Silicium's `MemoryMapLib.c`, this range is encompassed by the `PERIPH_SS` descriptor (`0x0C000000 - 0x0C1FFFFF`).
    - PMIC regulator bindings for VMMC (2.95V) and VQMMC (1.8V): **`UNVERIFIED`** for lavender specifically (not read from raw C source).
 4. **Display & GOP Setup (`DisplayDxe.efi`)**:
@@ -228,11 +241,11 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
 
 | Parameter / Address | `HARDWARE_MAP.md` (FDT / sysfs / Stage 0) | `lavenderPkg` (Project Silicium) | Verdict & Notes |
 |---|---|---|---|
-| **DRAM Physical Base** | `0x80000000` | `0x80000000` | **Agreement**: Base of DDR Bank 0. Raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/master/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c` |
+| **DRAM Physical Base** | `0x80000000` | `0x80000000` | **Agreement**: Base of DDR Bank 0. Raw URL: `https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c` |
 | **Display Framebuffer** | `0x9D400000` (`cont_splash_mem`) | `0x9D400000` (`Display Reserved`) | **Agreement**: Base of continuous splash buffer (`MemoryMapLib.c`). |
 | **Framebuffer Size** | `0x02300000` (35 MB, FDT `splash_region`) | `0x02400000` (36 MB) | **Minor Discrepancy**: UEFI reserves 36 MB (1 MB padding before FV region). |
 | **Shared IMEM Base** | `0x146BF000` | `0x146BF000` (`SharedIMEMBaseAddr`) | **Agreement**: Identical IMEM base in SDM660 (`MemoryMapLib.c`). |
-| **Timer Clock Frequency**| `0x124f800` (19.2 MHz, `timer` node) | 19.2 MHz (arch timer) | **Agreement**: Verified live on hardware in Stage 0b (`CNTFRQ_EL0 = 19.2 MHz`). Earlier claim of `USE_PHYSICAL_TIMER = 1` flag is **`UNVERIFIED`**. |
+| **Timer Clock Frequency**| `0x124f800` (19.2 MHz, `timer` node) | 19.2 MHz (arch timer) | **Agreement**: Corroborated by `NazgulPkg.dsc.inc` (`USE_PHYSICAL_TIMER = 1`). Verified live on hardware in Stage 0b (`CNTFRQ_EL0 = 19.2 MHz`). |
 | **Storage Technology** | eMMC 5.1 (`/sys/class/block/mmcblk0`) | eMMC via `SdccDxe` (`UFSDxe` status unverified) | eMMC 5.1 hardware proven by live sysfs and `live.dts`. Driver binary inventory in `Device-Binaries` unverified against raw DSC. |
 | **SDC1 Controller Base**| **`0x0c0c4000`** (`sdhc_1` / SDHC v5) | Encompassed in `PERIPH_SS` (`0x0C000000 - 0x0C1FFFFF`) | **Agreement**: In `MemoryMapLib.c`, `0x0c0c4000` falls within the uncacheable device mapping for `PERIPH_SS`. Earlier `0x07C40000` claim was a hallucination and is retracted. |
 | **Active CPU Cores** | 8 Cores (4 Silver + 4 Gold) | `NumActiveCores = 8`, `NumCpus = 4` | **Agreement**: 8 total cores, 4 big Gold cores. |
@@ -303,8 +316,9 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
 | Topic | Reference Link / Repository Path | Status & Notes |
 |---|---|---|
 | Project Silicium Status Tracker | [Status.md](https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Status.md) | Read (confirms inactive, Windows 23H2 max, USB mass storage working) |
-| Lavender ConfigurationMapLib | [ConfigurationMapLib.c](https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/master/Platforms/Xiaomi/lavenderPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c) | Verified (contains only `Sdc1GpioConfigOn/Off`, `Sdc2GpioConfigOn/Off`; no `SDCC1_SDHCI_BASE`, no `0x07C40000`) |
-| Lavender MemoryMapLib | [MemoryMapLib.c](https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/master/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c) | Secondary corroborating source for SDM660 MMIO blocks |
+| NazgulPkg DSC | [NazgulPkg.dsc.inc](https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Silicon/Qualcomm/NazgulPkg/NazgulPkg.dsc.inc) | Defines `USE_PHYSICAL_TIMER = 1`, `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1`, GIC & Timer PCDs |
+| Lavender ConfigurationMapLib | [ConfigurationMapLib.c](https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Platforms/Xiaomi/lavenderPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c) | Verified (contains only `Sdc1GpioConfigOn/Off`, `Sdc2GpioConfigOn/Off`; no `SDCC1_SDHCI_BASE`, no `0x07C40000`) |
+| Lavender MemoryMapLib | [MemoryMapLib.c](https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c) | Secondary corroborating source for SDM660 MMIO blocks |
 | Lavender Extracted EFI Binaries | [Device-Binaries/lavender](https://github.com/Project-Silicium/Device-Binaries/tree/main/lavender) | **`UNVERIFIED`** (specific binary drop contents not verified locally) |
 | HackiOS Surrogate iBoot Application | [xnuloader/loader.c](https://github.com/oosexgang/hackios-xnu-kernel/blob/main/xnuloader/loader.c) | Read |
 | HackiOS Redwood Target Config | [redwood.conf](https://github.com/oosexgang/hackios-xnu-kernel/blob/main/common/devices/redwood.conf) | Read |

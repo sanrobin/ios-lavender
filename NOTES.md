@@ -1,8 +1,73 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Agent handoff / active work (2026-10-31, latest)
+## Agent handoff / active work (2026-11-05, latest)
 
-### >>> UPDATE 2026-10-31 (MILESTONE): Stage 1 Review Implementation: Per-Core Stacks & Disambiguated Slots (1a), MMU Teardown Elimination (1b), Mu-Silicium MemoryMapLib Corroboration, & Honest External Claims Accounting <<<
+### >>> UPDATE 2026-11-05 (MILESTONE): Stage 0c Confirmation, NazgulPkg Restorations, MemoryMapLib Corroboration, Stage 1b PC-Relative Exception Handler, and Position-Dependent Ramdisk Builds <<<
+
+- **Branch**: `lavender` (local branch, local commits only, NO pushes).
+- **Core Milestone Changes**:
+  1. **Stage 0c Physical Hardware Results Confirmed (`stage0c_ramoops.log`)**:
+     - **20 MB Ramdisk Accepted & Placed**: ABL accepted the 20 MB dummy ramdisk and placed it at `0x841FF000 - 0x855FF000` (length `0x01400000` = 20,971,520 bytes = 20.0 MB). `/chosen` populated with matching bounds.
+     - **Free DRAM Scan Zero Faults**: Read-only scan across 6 free DRAM ranges (~3.5 GB) executed with zero page faults or data aborts.
+     - **Boot Image Download Buffer Located**: Found at physical address **`0x11E4C0000`** in DDR Bank 2 (exactly `0x60000000` below RAM top `0x17E4C0000`). Sits inside planned XNU memory window (`0xa4000000 - 0x17c000000`); fully reclaimable as general DRAM once ABL hands off control.
+     - **Checksum Caveat**: `first_4k = last_4k = 0x0601FC00` because dummy ramdisk repeated a 4 KB pattern. Placement and acceptance proven; data integrity across ingestion to be verified with position-dependent pattern.
+  2. **External Citations & Mu-Silicium Corrections**:
+     - **Branch URL Fix**: Corrected all community repository URLs from `/master/` to `/main/` (`https://raw.githubusercontent.com/Project-Silicium/Mu-Silicium/main/...`).
+     - **Restored `NazgulPkg.dsc.inc` Defines**:
+       - `USE_PHYSICAL_TIMER = 1` restored verbatim under `[Defines]`.
+       - `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1` restored verbatim under `[Defines]`. Marked meaning as **`UNVERIFIED`**.
+     - **Added `NazgulPkg.dsc.inc` PCDs**:
+       - `PcdGicDistributorBase = 0x17A00000`
+       - `PcdGicRedistributorsBase = 0x17B00000`
+       - `PcdCoreCount = 8`, `PcdClusterCount = 2`
+       - `PcdArmArchTimerSecIntrNum = 17`, `PcdArmArchTimerIntrNum = 18` (matches `live.dts` PPI 1 and 2: secure = 17 - 16 = 1, non-secure = 18 - 16 = 2)
+       - Noted Nazgul SMBIOS strings claim MSM8998 / Snapdragon 835 (generic Nazgul package).
+     - **Verbatim MemoryMapLib Descriptor Lengths**:
+       - `USB30_PRIM`: base `0x0A800000`, length **`0x0011B000`** (corrected from 0x100000).
+       - `TLMM CSR`: base `0x03100000`, length **`0x00C00000`** (corrected from 0x200000).
+     - **Downstream FDT Length Corroboration**: `live.dts` lines 9187-9190 confirm downstream length is **`0x00C00000`** (`reg = <0x3000000 0xc00000>`), matching `MemoryMapLib.c`'s length `0x00C00000` (12 MB) with `0x100000` offset to CSR. Discrepancy resolved.
+     - **Retraction of Speculation**: Plainly stated that the origin of the invented SDC1 `0x07C40000` quote is **UNKNOWN** (retracted unsourced conjecture about MSM8996).
+  3. **Stage 1b Secondary Exception Handler PC-Relative Independence**:
+     - Removed `x19` register dependence in `sec_exc_handler` (`shim/start_stage1b.S`).
+     - Replaced with `adr x0, stage1b_shared` (PC-relative addressing, zero ABS64 relocations).
+     - Verified C table builder cleans all 5 tables in `pt_pool` (80 KB) to PoC via `clean_and_invalidate_range` (`dc civac` loop + `dsb sy`) prior to MMU enable.
+     - Comprehensive disassembly audit (`stage1b.dis`) verified ONLY expected sysreg writes and cache/TLB operations exist: `daifset`, `spsel`, `vbar_el1/el2`, `mair_el1`, `tcr_el1`, `ttbr0_el1`, `sctlr_el1`, `ic iallu`, `tlbi vmalle1`, `dc civac`.
+  4. **Stage 0c Follow-Up Implementation & Upper-Bound Builds**:
+     - Authored `tools/gen_pattern_ramdisk.py`: generates position-dependent pattern where each 32-bit LE word equals its byte offset (`word[i] = i * 4`).
+     - Updated `shim/stage0c.c`:
+       - Prints DTB pointer `x0` and total size `fdt_totalsize`.
+       - Computes expected vs observed checksums for First 4 KB (`0x001ff000`), Middle 4 KB, and Last 4 KB: `csum = (offset << 10) + 0x1FF000`.
+     - Built 20 MB (baseline), 64 MB (upper bound test 1), and 160 MB (upper bound test 2) boot image variants.
+  5. **Prebuilt Artifacts & Checksums**:
+     - **Stage 0c Position-Dependent Variants (`shim/out/`)**:
+       - `stage0c-boot-gz-20m.img`: 21,499,904 bytes | SHA-256: `f6314c49d97247f684c5a18130437506b0d0ff8d78b7b5678ad6578658de570f`
+       - `stage0c-boot-gz-64m.img`: 67,637,248 bytes | SHA-256: `1cc20869d053f90f84b7d618dbaaebc2d607e0efb6bb3e491f76f923444fec44`
+       - `stage0c-boot-gz-160m.img`: 168,300,544 bytes | SHA-256: `5c47fee21a0d5f2f3ad108d95281f7384a70707e7c9908a5a4452455486d50b1`
+       - `stage0c-boot-gz.img`: 528,384 bytes | SHA-256: `f567aecca7c1f9107b511fae2989b99fe1edb5452e03852726badacd3e3188ab`
+       - `stage0c-boot-ramdisk.img`: 21,598,208 bytes | SHA-256: `26cf868b41f3e489b88901be475e1749f7ec3b0ff84eae3bc3811cc43dcb6fb5`
+       - `stage0c-boot.img`: 626,688 bytes | SHA-256: `4e6a68835770324579c26bba067375b74691191301ad20f3cf83f4106c55c72f`
+     - **Stage 1b Rebuilt (`shim/out/`)**:
+       - `stage1b-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `3774105b03ca6355ed5bb61d9ef6df377633ef6aa2e22d328c4848273c9205ec`
+       - `stage1b-boot-gz.img`: 532,480 bytes | SHA-256: `0f831e7d35d9aff9b656f4c86b9ccf455bd10434a5ef773e5a6d3ee50fc6d1be`
+       - `stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `0437a7fc3d011f549b1c65821ad66e24e341c96e748916a3fe9de10b76be47fc`
+       - `stage1b-boot.img`: 737,280 bytes | SHA-256: `ddd6362c474ef2891c67d6455ecc6d816fbe4794ba6f3b99bd6657fd3d124c12`
+- **Inventory of UNKNOWN / UNVERIFIED**:
+  1. Gold Companion Cores (`0x101..0x103`): `UNVERIFIED` (Stage 1a verifies).
+  2. Gold Core 16 KB MMU Transition: `UNVERIFIED` (Stage 1b verifies).
+  3. Large Ramdisk Ingestion Upper Bound (>20 MB): `UNVERIFIED` (Stage 0c 64 MB / 160 MB probe).
+  4. Ramdisk Data Integrity (Position Pattern): `UNVERIFIED` (Stage 0c position pattern test).
+  5. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
+  6. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
+  7. Physical Timer vs Virtual Timer (EL1): `UNVERIFIED` (register-only timer test).
+  8. Meaning of `HAS_PSCI_MEMPROTECT_FAILING_ERRATA`: `UNVERIFIED`.
+  9. Anti-Rollback (ARB) Fuse Index: `UNVERIFIED`.
+  10. Mu-Silicium Corroborated MMIO Regions (GICD, GICR, PSHOLD, SPMI, USB, RPM MSG RAM, IMEM, PERIPH_SS, MMSS, TLMM): `NOT HARDWARE VERIFIED`.
+- **Next Concrete Actions**:
+  - User boots Stage 0c position-pattern variant (`stage0c-boot-gz-20m.img`) or upper-bound variants (64 MB / 160 MB) to verify bit-level ramdisk integrity and capacity.
+  - When cleared, user boots Stage 1a on device (`stage1a-boot-gz-ramdisk.img`).
+  - When cleared, user boots Stage 1b on device (`stage1b-boot-gz-ramdisk.img`).
+
+---
 
 - **Branch**: `lavender` (local branch, local commits only, NO pushes).
 - **Core Milestone Changes**:

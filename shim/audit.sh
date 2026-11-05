@@ -49,3 +49,10 @@ echo ""
 echo "=== AUDIT 5: TABLE POOL (PT_POOL) 16KB ALIGNMENT ==="
 s1b_pool=$($NM shim/out/stage1b.elf | awk '$3=="pt_pool"{print $1}')
 echo "Stage 1b pt_pool: 0x$s1b_pool (modulo 16384: $((16#$s1b_pool % 16384)))"
+
+echo ""
+echo "=== AUDIT 6: SYSREG WRITES & CACHE/TLB OPERATIONS (STAGE 1B) ==="
+echo "All sysreg writes (msr) and cache/TLB maintenance operations in Stage 1b:"
+grep -E '\b(msr|tlbi|ic|dc)\b' shim/out/stage1b.dis | awk '{$1=$1; print "  " $0}'
+
+

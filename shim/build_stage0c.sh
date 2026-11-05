@@ -70,16 +70,10 @@ if [ "$smc_count" -ne 0 ] || [ "$hvc_count" -ne 0 ] || [ "$svc_count" -ne 0 ]; t
 	exit 1
 fi
 
-echo "[4/7] Generating uncommitted 20 MB dummy ramdisk with known pattern..."
-python3 -c '
-import os
-path = "out/ramdisk_20m.img"
-block = bytes([(i * 17 + 5) & 0xff for i in range(4096)])
-with open(path, "wb") as f:
-    for _ in range(5120): # 5120 * 4096 = 20,971,520 bytes = 20 MB
-        f.write(block)
-print(f"  Generated {os.path.getsize(path)} bytes dummy ramdisk at {path}")
-'
+echo "[4/7] Generating position-dependent pattern ramdisks (20 MB, 64 MB, 160 MB)..."
+python3 ../tools/gen_pattern_ramdisk.py --size-mb 20 -o out/ramdisk_20m.img
+python3 ../tools/gen_pattern_ramdisk.py --size-mb 64 -o out/ramdisk_64m.img
+python3 ../tools/gen_pattern_ramdisk.py --size-mb 160 -o out/ramdisk_160m.img
 
 echo "[5/7] Preparing lavender DTB & image streams..."
 python3 ../tools/extract_dtb.py out/lavender.dtb
@@ -90,11 +84,37 @@ gzip -n -9 -c out/Image_0c > out/Image_0c.gz
 cat out/Image_0c.gz out/lavender.dtb > out/Image.gz-dtb_0c
 
 echo "[6/7] Packaging boot image variants..."
-# Variant 1: Gzip + 20MB Ramdisk (Recommended #1)
+# Variant 1a: Gzip + 20MB Pattern Ramdisk (Baseline)
 python3 ../tools/mkbootimg_v0.py \
 	--kernel out/Image.gz-dtb_0c \
 	--ramdisk out/ramdisk_20m.img \
-	--output out/stage0c-boot-gz-ramdisk.img \
+	--output out/stage0c-boot-gz-20m.img \
+	--base 0x0 \
+	--kernel_offset 0x8000 \
+	--ramdisk_offset 0x01000000 \
+	--tags_offset 0x00000100 \
+	--page_size 4096 \
+	--cmdline "console=ttyMSM0,115200,n8 androidboot.hardware=qcom"
+
+cp out/stage0c-boot-gz-20m.img out/stage0c-boot-gz-ramdisk.img
+
+# Variant 1b: Gzip + 64MB Pattern Ramdisk (Upper Bound Test 1)
+python3 ../tools/mkbootimg_v0.py \
+	--kernel out/Image.gz-dtb_0c \
+	--ramdisk out/ramdisk_64m.img \
+	--output out/stage0c-boot-gz-64m.img \
+	--base 0x0 \
+	--kernel_offset 0x8000 \
+	--ramdisk_offset 0x01000000 \
+	--tags_offset 0x00000100 \
+	--page_size 4096 \
+	--cmdline "console=ttyMSM0,115200,n8 androidboot.hardware=qcom"
+
+# Variant 1c: Gzip + 160MB Pattern Ramdisk (Upper Bound Test 2)
+python3 ../tools/mkbootimg_v0.py \
+	--kernel out/Image.gz-dtb_0c \
+	--ramdisk out/ramdisk_160m.img \
+	--output out/stage0c-boot-gz-160m.img \
 	--base 0x0 \
 	--kernel_offset 0x8000 \
 	--ramdisk_offset 0x01000000 \
@@ -137,7 +157,7 @@ python3 ../tools/mkbootimg_v0.py \
 	--cmdline "console=ttyMSM0,115200,n8 androidboot.hardware=qcom"
 
 echo "[7/7] Computing SHA-256 and size report..."
-for img in out/stage0c-boot-gz-ramdisk.img out/stage0c-boot-gz.img out/stage0c-boot-ramdisk.img out/stage0c-boot.img; do
+for img in out/stage0c-boot-gz-20m.img out/stage0c-boot-gz-64m.img out/stage0c-boot-gz-160m.img out/stage0c-boot-gz.img out/stage0c-boot-ramdisk.img out/stage0c-boot.img; do
 	size=$(wc -c < "$img")
 	sha=$(sha256sum "$img" | cut -d' ' -f1)
 	echo "  $img: $size bytes | SHA-256: $sha"

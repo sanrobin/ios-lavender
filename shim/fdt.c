@@ -54,6 +54,13 @@ int fdt_is_valid(uintptr_t fdt)
 	return be32(fdt) == FDT_MAGIC;
 }
 
+uint32_t fdt_totalsize(uintptr_t fdt)
+{
+	if (!fdt_is_valid(fdt))
+		return 0;
+	return be32(fdt + 4);
+}
+
 int fdt_chosen_initrd(uintptr_t fdt, uint64_t *start, uint64_t *end)
 {
 	if (!fdt_is_valid(fdt))

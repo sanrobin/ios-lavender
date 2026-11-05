@@ -167,22 +167,25 @@ Before transferring execution to XNU `start_first_cpu`, Gold Core 0x100 must ini
 
 ## 5. Payload Placement & Ingestion
 
-### 5.1 Packaging via Android Boot Ramdisk
-- In Stage 0c, ABL's ability to ingest a ~20 MB payload in the ramdisk slot (`0x81000000`) is validated.
+### 5.1 Packaging via Android Boot Ramdisk (`CONFIRMED for 20 MB`)
+- In Stage 0c, ABL's ability to ingest a ~20 MB payload in the ramdisk slot was **CONFIRMED** on hardware (`stage0c_ramoops.log`):
+  - Ingestion bounds: `0x841FF000 - 0x855FF000` (length `0x01400000` = 20,971,520 bytes = 20.0 MB).
+  - Populated in FDT `/chosen` as `linux,initrd-start = 0x841ff000` and `linux,initrd-end = 0x855ff000`.
 - The monolithic payload `payload.bin` (~16.5 MB) consists of:
   - Apple XNU Mach-O kernel (`mach_kernel`)
   - Mach-O Kernelcache / Prelinked Kernel
   - Apple Device Tree (`ADT.bin`)
   - Static Boot Arguments (`boot_args`)
-- The shim dynamically locates the payload in RAM using FDT `/chosen` properties:
-  - `linux,initrd-start`
-  - `linux,initrd-end`
-  *(Proven reliable in Stage 0: ABL placed ramdisk at `0x855fe000`)*.
+- **Open Ramdisk Upper-Bound Question**: While 20 MB is sufficient for `payload.bin` alone, bundling an embedded Mach-O kernelcache plus ramdisk root filesystem requires larger buffers. Follow-up Stage 0c variants with 64 MB and 160 MB ramdisks have been built to determine ABL's hard ingestion limit.
+- **Data Integrity Status**: Stage 0c confirmed placement and bounds; bit-for-bit uncorrupted transfer is being validated with the position-dependent pattern (`word[i] = byte_offset_i`).
 
-### 5.2 Relocation to `PHYS_BASE = 0xa4000000`
+### 5.2 Boot Image Download Buffer & Relocation to `PHYS_BASE = 0xa4000000`
 - Target Physical Base: **`0xa4000000`** (64 MB and 32 MB L2 block aligned).
 - Physical Memory Size: **`0xd8000000`** (3,456 MB = 3.375 GB).
 - Range: `0xa4000000` to `0x17c000000` (well within physical DDR ceiling `0x17e4bffff`).
+- **Boot Image Buffer Overlap & Reclaimability**: Stage 0c memory scan located the fastboot-downloaded boot image at physical address **`0x11E4C0000`** in DDR Bank 2 (exactly `0x60000000` below physical RAM top `0x17E4C0000`).
+  - This sits inside the planned XNU physical pool window (`0xa4000000 - 0x17c000000`).
+  - Because ABL transfers execution to the shim and relinquishes hardware control, `0x11E4C0000` is simply normal DRAM and is fully reclaimable as general page pool after the shim finishes unpacking the payload.
 - The shim decompresses and relocates the Mach-O segments directly to `0xa4000000`.
 
 ---
@@ -257,7 +260,8 @@ debug=0x14e serial=0x0 cpus=4 -v keepsyms=1 rd=emmcroot0 fb=0x9d400000:1080:2340
 |---|---|---|---|
 | **Gold Companion Cores (`0x101..0x103`)** | **`UNVERIFIED`** | Low: Qualcomm firmware typically treats all Gold cores identically. | **Stage 1a Diagnostic**: Wake Cores 0x101..0x103 via PSCI (no MMU) and verify `MIDR` and `TGran16`. |
 | **Gold Core 16 KB MMU Transition** | **`UNVERIFIED`** | Medium: Page table descriptors or cache flushes could fault if incorrectly configured. | **Stage 1b Diagnostic**: Identity MMU test on Core 0x100 with strict unmapping of firmware carveouts. |
-| **Large 20 MB Ramdisk Ingestion** | **`UNVERIFIED`** | Medium: ABL could reject ramdisks >16 MB or relocate them over image buffers. | **Stage 0c**: Boot `stage0c-boot-gz-ramdisk.img` and inspect `/chosen` bounds. |
+| **Large 20 MB Ramdisk Ingestion** | **`CONFIRMED`** | Low: Ingestion verified on hardware (`0x841FF000 - 0x855FF000`). | **Stage 0c**: Verified live via `stage0c_ramoops.log`. |
+| **Ramdisk Ingestion Upper Bound (>20 MB)** | **`UNVERIFIED`** | Medium: Ramdisk sizes up to 64 MB / 160 MB needed for prelinked kernelcaches. | **Stage 0c Follow-up**: Boot 64 MB and 160 MB pattern variants. |
 | **Physical Timer Access at EL1** | **`UNVERIFIED`** | Low: If physical timer traps, virtual timer (`CNTVCT_EL0`) is proven functional. | Register-only timer diagnostic: poll `CNTV` vs `CNTP` ISTATUS. |
 | **GIC Distributor / Redistributor Base** | **`UNVERIFIED`** | Medium: Incorrect GIC base will stall XNU interrupt initialization. | Live register probe in shim or DTS cross-check. |
 | **SDC1 Clock & Power State** | **`UNVERIFIED`** | High: eMMC registers at `0x0c0c4000` could bus-fault if unclocked. | **Phase 3 Gate**: Read-only SDHCI version register probe behind write-fence. |

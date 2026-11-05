@@ -241,7 +241,9 @@ sec_vectors:
 
 	.globl sec_exc_handler
 sec_exc_handler:
-	str	x18, [x19, #0x60]	/* exc_slot */
+	/* Compute stage1b_shared address PC-relatively (independent of x19) */
+	adr	x0, stage1b_shared
+	str	x18, [x0, #0x60]	/* exc_slot */
 	mrs	x1, CurrentEL
 	lsr	x1, x1, #2
 	cmp	x1, #2
@@ -255,17 +257,17 @@ sec_exc_handler:
 	mrs	x3, far_el1
 	mrs	x4, elr_el1
 2:
-	str	x2, [x19, #0x68]	/* exc_esr */
-	str	x3, [x19, #0x70]	/* exc_far */
-	str	x4, [x19, #0x78]	/* exc_elr */
+	str	x2, [x0, #0x68]		/* exc_esr */
+	str	x3, [x0, #0x70]		/* exc_far */
+	str	x4, [x0, #0x78]		/* exc_elr */
 	ldr	x5, =0x5354473145584350	/* "STG1EXCP" */
-	str	x5, [x19, #0x00]	/* stage_marker */
+	str	x5, [x0, #0x00]		/* stage_marker */
 
 	dsb	sy
-	dc	civac, x19
-	add	x1, x19, #64
+	dc	civac, x0
+	add	x1, x0, #64
 	dc	civac, x1
-	add	x1, x19, #128
+	add	x1, x0, #128
 	dc	civac, x1
 	dsb	sy
 	sev
