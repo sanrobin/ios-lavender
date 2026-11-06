@@ -181,7 +181,7 @@ In addition to the per-board memory map, the generic Qualcomm Nazgul package (`S
 - **`[Defines]`**:
   - `USE_PHYSICAL_TIMER = 1`: Indicates Project Mu configures firmware for physical timer access.
   - `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1`: Present verbatim in `[Defines]`. The architectural meaning and severity of this errata on SDM660 remains **`UNVERIFIED`**.
-- **`[PcdsFixedAtBuild.common]`**:
+- **`[PcdsFixedAtBuild]`**:
   - `gArmTokenSpaceGuid.PcdGicDistributorBase|0x17A00000`: Corroborates GICD base at `0x17A00000`.
   - `gArmTokenSpaceGuid.PcdGicRedistributorsBase|0x17B00000`: Corroborates GICR base at `0x17B00000`.
   - `gArmPlatformTokenSpaceGuid.PcdCoreCount|8`: 8 cores total.
@@ -448,14 +448,29 @@ Direct physical execution on the device via `fastboot boot shim/out/stage0c-boot
 
 ---
 
-## 13. Remaining Inventory of UNKNOWN & UNVERIFIED Items
+## 13. Live Stage 1a Hardware Verification Results (`CONFIRMED`)
+
+Direct physical execution on the device via `fastboot boot shim/out/stage1a-boot-gz-ramdisk.img` (2026-11-05) verified the following ground truths, recorded in `/sys/fs/pstore/console-ramoops-0` (extracted as `stage1a_ramoops.log`, 2,534 bytes, 71 lines):
+
+| Parameter | Observed Live Value | Status | Technical Significance & Evidence |
+|---|---|---|---|
+| **Gold Core 0x101 Bringup** | Return: `0`, Slot: `0`, `MPIDR = 0x80000101` | **`CONFIRMED`** | Primary Silver Core 0 woke Core `0x101` via PSCI `CPU_ON_64` (conduit: `smc`). Core reported into dedicated slot 0 with matching slot index. |
+| **Gold Core 0x102 Bringup** | Return: `0`, Slot: `1`, `MPIDR = 0x80000102` | **`CONFIRMED`** | Core `0x102` woke via `CPU_ON_64` and reported into dedicated slot 1 with matching slot index. |
+| **Gold Core 0x103 Bringup** | Return: `0`, Slot: `2`, `MPIDR = 0x80000103` | **`CONFIRMED`** | Core `0x103` woke via `CPU_ON_64` and reported into dedicated slot 2 with matching slot index. |
+| **Architectural State (All 3)**| `CurrentEL = 1`, `SCTLR = 0x00C00800` | **`CONFIRMED`** | All companion cores enter directly at EL1 with MMU (`M=0`), D-Cache (`C=0`), and I-Cache (`I=0`) disabled. |
+| **Core Identity (All 3)** | `MIDR = 0x51AF8002` (Kryo 260 Gold, r0p2) | **`CONFIRMED`** | Identical part `0x800` (Cortex-A73 derivative) on all four Gold cores (`0x100..0x103`). |
+| **16 KB Granule (All 3)** | `ID_AA64MMFR0 = 0x00101122` => `TGran16 = 1` | **`CONFIRMED`** | **CRITICAL SMP MILESTONE**: All four Gold cores (`0x100`, `0x101`, `0x102`, `0x103`) have hardware support for the 16 KB translation granule (`TGran16 = 1`). XNU can run native 4-core SMP (`cpus=4`). |
+| **Shim Bug Clarification** | `MISMATCH: REPORTED MPIDR OR SLOT MISMATCH!` | **`SOFTWARE BUG`** | AArch64 `MPIDR_EL1` has bit 31 set as `RES1` (`0x80000101`), while target array had `0x101`. Comparing raw `0x80000101 == 0x101` caused a false mismatch. The hardware result was completely successful; mask `0x000000ff00ffffffULL` implemented. |
+
+---
+
+## 14. Remaining Inventory of UNKNOWN & UNVERIFIED Items
 
 | Item | Status | Impact | Verification Action |
 |---|---|---|---|
-| Gold Companion Cores (`0x101..0x103`) | **`UNVERIFIED`** | Multi-core XNU SMP (`cpus=4`) | Stage 1a wakes Cores 0x101..0x103 via PSCI (no MMU) |
-| Gold Core 16 KB MMU Identity Mapping | **`UNVERIFIED`** | Transition into 16 KB virtual memory | Stage 1b builds 16 KB page tables and tests MMU on Core 0x100 |
+| Gold Core 16 KB MMU Identity Mapping | **`UNVERIFIED` (CLEARED)** | Transition into 16 KB virtual memory | Stage 1b builds 16 KB page tables and tests MMU on Core 0x100 |
 | Large Ramdisk Upper Bound (>20 MB) | **`UNVERIFIED`** | Maximum XNU Mach-O + driver payload size | Stage 0c follow-up variants probe 64 MB and 160 MB ramdisks |
-| Ramdisk Data Integrity (Position Pattern)| **`UNVERIFIED`** | Bit-for-bit uncorrupted ramdisk transfer | Stage 0c follow-up test with position-dependent pattern |
+| Ramdisk Data Integrity (Position Pattern)| **`UNVERIFIED`** | Bit-for-bit uncorrupted ramdisk transfer | Stage 0c follow-up test with position-dependent pattern (`0x1FF800`) |
 | `EXT_CSD` Register State | **`UNKNOWN`** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths | Phase 3 read-only probe behind write-fence |
 | Bootloader eMMC Clock/Power State | **`UNKNOWN`** (Risk R7) | eMMC register accessibility | Phase 3 read-only probe |
 | Physical Timer vs Virtual Timer (EL1) | **`UNVERIFIED`** | XNU timer subsystem bringup | Register-only timer test (`CNTV` vs `CNTP` poll) |
@@ -474,4 +489,4 @@ Direct physical execution on the device via `fastboot boot shim/out/stage0c-boot
 
 ---
 
-*End of Hardware Map. Stage 0c verification complete: 20 MB ramdisk placed at 0x841FF000-0x855FF000, boot image buffer located at 0x11E4C0000; Stage 1 split into Stage 1a (companion core wakeup) and Stage 1b (16 KB MMU diagnostic).*
+*End of Hardware Map. Stage 0c and Stage 1a verification complete: 20 MB ramdisk placed at 0x841FF000-0x855FF000, boot image buffer located at 0x11E4C0000, all 4 Gold cores (0x100-0x103) verified online with 16 KB granule capability; Stage 1b cleared for physical execution.*

@@ -218,9 +218,14 @@ void stage1a_main(uintptr_t dtb_from_abl)
 			con_str("CORE STATUS", "WAKEUP SUCCESS");
 			con_hex2("CORE SLOT", "SLOT INDEX", slot->slot_index, "EXPECTED", (uint64_t)c);
 			con_hex("REPORTED MPIDR", slot->reported_mpidr);
-			if (slot->reported_mpidr != mpidr || slot->slot_index != (uint64_t)c) {
+
+			/* Mask MPIDR: bit 31 is RES1 on AArch64 (0x80000000); compare affinity fields Aff3, Aff2, Aff1, Aff0 */
+			uint64_t masked_mpidr = slot->reported_mpidr & 0x000000ff00ffffffULL;
+			if (masked_mpidr != mpidr || slot->slot_index != (uint64_t)c) {
 				con_str("MISMATCH", "REPORTED MPIDR OR SLOT MISMATCH!");
 				pstore_write("[1A] MISMATCH in reported MPIDR or slot index!\n");
+			} else {
+				con_str("VERIFICATION", "SLOT & AFFINITY MATCH TARGET");
 			}
 			con_hex("CORE MIDR", slot->midr);
 			con_hex("CORE EL", slot->current_el);
@@ -266,9 +271,23 @@ void stage1a_main(uintptr_t dtb_from_abl)
 	}
 
 	con_skip();
-	int all_ok = (shared->slots[0].status == 1 && shared->slots[0].tgran16 == 1 && shared->slots[0].reported_mpidr == 0x101 &&
-		      shared->slots[1].status == 1 && shared->slots[1].tgran16 == 1 && shared->slots[1].reported_mpidr == 0x102 &&
-		      shared->slots[2].status == 1 && shared->slots[2].tgran16 == 1 && shared->slots[2].reported_mpidr == 0x103);
+	const uint64_t aff_mask = 0x000000ff00ffffffULL;
+	int c0_ok = (shared->slots[0].status == 1 &&
+		     shared->slots[0].slot_index == 0 &&
+		     (shared->slots[0].reported_mpidr & aff_mask) == 0x101 &&
+		     shared->slots[0].midr == 0x51af8002ULL &&
+		     shared->slots[0].tgran16 == 1);
+	int c1_ok = (shared->slots[1].status == 1 &&
+		     shared->slots[1].slot_index == 1 &&
+		     (shared->slots[1].reported_mpidr & aff_mask) == 0x102 &&
+		     shared->slots[1].midr == 0x51af8002ULL &&
+		     shared->slots[1].tgran16 == 1);
+	int c2_ok = (shared->slots[2].status == 1 &&
+		     shared->slots[2].slot_index == 2 &&
+		     (shared->slots[2].reported_mpidr & aff_mask) == 0x103 &&
+		     shared->slots[2].midr == 0x51af8002ULL &&
+		     shared->slots[2].tgran16 == 1);
+	int all_ok = (c0_ok && c1_ok && c2_ok);
 
 	if (all_ok) {
 		con_str("SMP VERDICT", "ALL 4 GOLD CORES READY FOR XNU (TG16=1)!");

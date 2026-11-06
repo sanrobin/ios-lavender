@@ -198,10 +198,10 @@ The Apple Device Tree generator (`tools/mkadt.py`) constructs the serialized bin
 |---|---|---|---|
 | `/model` | `"Qualcomm Technologies, Inc. SDM660 lavender"` | **`CONFIRMED`** | Derived from `live.dts` top-level model. |
 | `/target-type` | `"D22AP"` (iPhone X) | **`CONFIRMED`** | Matches userspace root filesystem profile. |
-| `/cpus/cpu@100` | `reg = <0x100>`, `efficiency = <0x666>` | **`CONFIRMED`** | Gold Core 4 (`MPIDR 0x80000100`, Kryo 260 Gold). |
-| `/cpus/cpu@101` | `reg = <0x101>`, `efficiency = <0x666>` | **`UNVERIFIED`** | Gold Core 5 (to be verified in Stage 1). |
-| `/cpus/cpu@102` | `reg = <0x102>`, `efficiency = <0x666>` | **`UNVERIFIED`** | Gold Core 6 (to be verified in Stage 1). |
-| `/cpus/cpu@103` | `reg = <0x103>`, `efficiency = <0x666>` | **`UNVERIFIED`** | Gold Core 7 (to be verified in Stage 1). |
+| `/cpus/cpu@100` | `reg = <0x100>`, `efficiency = <0x666>` | **`CONFIRMED`** | Gold Core 4 (`MPIDR 0x80000100`, Kryo 260 Gold, verified in Stage 0b). |
+| `/cpus/cpu@101` | `reg = <0x101>`, `efficiency = <0x666>` | **`CONFIRMED`** | Gold Core 5 (`MPIDR 0x80000101`, Kryo 260 Gold, verified in Stage 1a). |
+| `/cpus/cpu@102` | `reg = <0x102>`, `efficiency = <0x666>` | **`CONFIRMED`** | Gold Core 6 (`MPIDR 0x80000102`, Kryo 260 Gold, verified in Stage 1a). |
+| `/cpus/cpu@103` | `reg = <0x103>`, `efficiency = <0x666>` | **`CONFIRMED`** | Gold Core 7 (`MPIDR 0x80000103`, Kryo 260 Gold, verified in Stage 1a). |
 | `/arm-io/aic` (Interrupts) | `reg = <0x17a00000 0x10000>` | **`UNVERIFIED`** | SDM660 GIC distributor base (needs live probe). |
 | `/arm-io/timer` | `clock-frequency = <19200000>` | **`CONFIRMED`** | 19.2 MHz (`0x124f800`), verified in Stage 0b. |
 | `/arm-io/framebuffer` | `reg = <0x9d400000 0x02300000>` | **`CONFIRMED`** | 1080x2340 32-bit XRGB, stride 4320, verified in Stage 0. |
@@ -258,10 +258,10 @@ debug=0x14e serial=0x0 cpus=4 -v keepsyms=1 rd=emmcroot0 fb=0x9d400000:1080:2340
 
 | Item / Subsystem | Status | Risk Assessment | Verification Gate / Action |
 |---|---|---|---|
-| **Gold Companion Cores (`0x101..0x103`)** | **`UNVERIFIED`** | Low: Qualcomm firmware typically treats all Gold cores identically. | **Stage 1a Diagnostic**: Wake Cores 0x101..0x103 via PSCI (no MMU) and verify `MIDR` and `TGran16`. |
-| **Gold Core 16 KB MMU Transition** | **`UNVERIFIED`** | Medium: Page table descriptors or cache flushes could fault if incorrectly configured. | **Stage 1b Diagnostic**: Identity MMU test on Core 0x100 with strict unmapping of firmware carveouts. |
+| **Gold Companion Cores (`0x101..0x103`)** | **`CONFIRMED`** | None: All 4 Gold cores (`0x100..0x103`) verified online with `TGran16 = 1`. | **Stage 0b & Stage 1a**: Hardware proven (`stage0b_ramoops.log`, `stage1a_ramoops.log`). |
+| **Gold Core 16 KB MMU Transition** | **`UNVERIFIED` (CLEARED)** | Medium: Page table descriptors or cache flushes could fault if incorrectly configured. | **Stage 1b Diagnostic**: Identity MMU test on Core 0x100 with strict unmapping of firmware carveouts. |
 | **Large 20 MB Ramdisk Ingestion** | **`CONFIRMED`** | Low: Ingestion verified on hardware (`0x841FF000 - 0x855FF000`). | **Stage 0c**: Verified live via `stage0c_ramoops.log`. |
-| **Ramdisk Ingestion Upper Bound (>20 MB)** | **`UNVERIFIED`** | Medium: Ramdisk sizes up to 64 MB / 160 MB needed for prelinked kernelcaches. | **Stage 0c Follow-up**: Boot 64 MB and 160 MB pattern variants. |
+| **Ramdisk Ingestion Upper Bound (>20 MB)** | **`UNVERIFIED`** | Medium: Ramdisk sizes up to 64 MB / 160 MB needed for prelinked kernelcaches. | **Stage 0c Follow-up**: Boot 64 MB and 160 MB pattern variants (`0x1FF800` formula). |
 | **Physical Timer Access at EL1** | **`UNVERIFIED`** | Low: If physical timer traps, virtual timer (`CNTVCT_EL0`) is proven functional. | Register-only timer diagnostic: poll `CNTV` vs `CNTP` ISTATUS. |
 | **GIC Distributor / Redistributor Base** | **`UNVERIFIED`** | Medium: Incorrect GIC base will stall XNU interrupt initialization. | Live register probe in shim or DTS cross-check. |
 | **SDC1 Clock & Power State** | **`UNVERIFIED`** | High: eMMC registers at `0x0c0c4000` could bus-fault if unclocked. | **Phase 3 Gate**: Read-only SDHCI version register probe behind write-fence. |

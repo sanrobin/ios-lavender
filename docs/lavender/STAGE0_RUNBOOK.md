@@ -330,18 +330,20 @@ Stage 0c is built in `shim/out/`:
 - Fills ramdisk with a position-dependent test pattern (`word[i] = byte_offset_i = i * 4` in 32-bit LE words).
 - Validates ABL ingestion and placement in `/chosen` (`linux,initrd-start`, `linux,initrd-end`).
 - Computes expected vs observed checksums for First 4 KB, Middle 4 KB, and Last 4 KB:
-  `expected_csum = (offset << 10) + 0x1FF000`
+  $$\text{expected\_csum} = (O \ll 10) + 2095104 = (O \ll 10) + \text{0x1FF800}$$
+  Evaluated strictly via formula arithmetic in the shim (`calc_expected_4k_csum`) without hex literals.
+- Host-side validation test added in [`tools/test_pattern_csum.py`](file:///c:/Users/Phoenix/Documents/ios-lavender/tools/test_pattern_csum.py) to independently verify the formula and generated binary files for 20 MB, 64 MB, and 160 MB sizes.
 - Prints Device Tree base pointer `x0` and total DTB size (`fdt_totalsize`).
 - Performs a READ-ONLY scan in 4 KB steps (aligned 8-byte reads) for `"ANDROID!"` (`0x2144494F52444E41ULL`) across 6 free DRAM ranges (~3.5 GB).
 - Builds 20 MB (baseline), 64 MB (upper bound test 1), and 160 MB (upper bound test 2) variants to probe ABL limits.
 
 ### Stage 0c Built Artifacts:
-- `out/stage0c-boot-gz-20m.img` (or `stage0c-boot-gz-ramdisk.img`): 21,499,904 bytes | SHA-256: `f6314c49d97247f684c5a18130437506b0d0ff8d78b7b5678ad6578658de570f`
-- `out/stage0c-boot-gz-64m.img`: 67,637,248 bytes | SHA-256: `1cc20869d053f90f84b7d618dbaaebc2d607e0efb6bb3e491f76f923444fec44`
-- `out/stage0c-boot-gz-160m.img`: 168,300,544 bytes | SHA-256: `5c47fee21a0d5f2f3ad108d95281f7384a70707e7c9908a5a4452455486d50b1`
-- `out/stage0c-boot-gz.img`: 528,384 bytes | SHA-256: `f567aecca7c1f9107b511fae2989b99fe1edb5452e03852726badacd3e3188ab`
-- `out/stage0c-boot-ramdisk.img`: 21,598,208 bytes | SHA-256: `26cf868b41f3e489b88901be475e1749f7ec3b0ff84eae3bc3811cc43dcb6fb5`
-- `out/stage0c-boot.img`: 626,688 bytes | SHA-256: `4e6a68835770324579c26bba067375b74691191301ad20f3cf83f4106c55c72f`
+- `out/stage0c-boot-gz-20m.img` (or `stage0c-boot-gz-ramdisk.img`): 21,499,904 bytes | SHA-256: `b4bf8ff6e74582cf4383597c2fdda32a294afcd8e31850e2b07257f7de1d2829`
+- `out/stage0c-boot-gz-64m.img`: 67,637,248 bytes | SHA-256: `b3b88faeb909c8267e1b9dfcbe8a7e46b060639e7a5a7d1f3b1e6548b0f00677`
+- `out/stage0c-boot-gz-160m.img`: 168,300,544 bytes | SHA-256: `29be2af1e7c8b1e6adef89cd8ccc1b0fe671e66e0a284e7875f95b8646ae8ce0`
+- `out/stage0c-boot-gz.img`: 528,384 bytes | SHA-256: `fcc9bd690aa1d2413228ecc046f4f8ffe62045ffe48459a4ad1147433f8a9fe1`
+- `out/stage0c-boot-ramdisk.img`: 21,598,208 bytes | SHA-256: `b6f254064fc6b73f09e717b1eacd65a694542a3eecc14e4dffe262d9145e77c5`
+- `out/stage0c-boot.img`: 626,688 bytes | SHA-256: `6bece85b2b37acffbc481115c98996ef059b7098552f4a108321488ea4f4e7e5`
 
 ---
 
@@ -428,9 +430,9 @@ Source: `stage0c_ramoops.log` (2,342 bytes, 53 lines) read back from `/sys/fs/ps
 
 ---
 
-## 13. Stage 1a Overview & Prebuilt Artifacts (Companion Cores Wakeup, No MMU)
+## 13. Stage 1a Overview & Rebuilt Artifacts (Companion Cores Wakeup, No MMU)
 
-Stage 1a is designed and built in `shim/out/` (DO NOT RUN until approved):
+Stage 1a is designed and built in `shim/out/`:
 - Primary Silver Core 0 wakes companion Gold cores `0x101`, `0x102`, and `0x103` sequentially via PSCI `CPU_ON_64` (conduit: `smc`).
 - Cores execute at EL1 with MMU and caches disabled.
 - **Companion Core Isolation**:
@@ -439,13 +441,60 @@ Stage 1a is designed and built in `shim/out/` (DO NOT RUN until approved):
   - Primary Silver core clears the specific slot and flushes to PoC before calling `CPU_ON_64`.
   - Each companion core writes its own `slot_index` (0, 1, or 2) and `reported_mpidr` (read from `mpidr_el1`), along with `midr`, `mmfr0`, `tgran16`, `current_el`, and `sctlr`.
   - Primary core prints both the slot index and reported MPIDR from the core itself, cross-verifying them against target MPIDRs so results cannot be misattributed.
+- **MPIDR RES1 Bug Fix**: AArch64 `MPIDR_EL1` has bit 31 set (`RES1` = `0x80000000`). Comparing raw `slot->reported_mpidr == mpidr` failed. Fixed by comparing masked affinity fields (`slot->reported_mpidr & 0x000000ff00ffffffULL`).
 - Uses console paging with at least 8.0-second pauses; finishes with a final summary page that stays on screen indefinitely.
 
-### Stage 1a Built Artifacts:
-- `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `570e65feae2703f2c6183b452dd4e299f76aa2337f824e745c0ff2ed53047899` (Recommended #1)
-- `out/stage1a-boot-gz.img`: 532,480 bytes | SHA-256: `923eedb59edf7631bc9f62484a9e500e22a961e61f75febd0998aa8b1bc95f5e`
-- `out/stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256: `6a9717c09ccdc79ae90334f22f6fd979c4f02132ee701fe3692dd1f4eefb361f`
-- `out/stage1a-boot.img`: 643,072 bytes | SHA-256: `618b230948ea361955a4c583d176c71de39b9ac53b561140a3915e3368cfab2c`
+### Rebuilt Stage 1a Artifacts (Post-Fix):
+- `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `8b4b138e856d5cb29cd112e2d391bb0255b446eb112deb63f1a9f29366f853e3` (Recommended #1)
+- `out/stage1a-boot-gz.img`: 532,480 bytes | SHA-256: `3569aca888a4d7d302b731a48cdf3d53a9dbdea1f074cf668a02b8c44b38e38d`
+- `out/stage1a-boot-ramdisk.img`: 647,168 bytes | SHA-256: `925d5736082730bc0f36669b1e1379d8e8307cad9890fb4781162569e5a2c21d`
+- `out/stage1a-boot.img`: 643,072 bytes | SHA-256: `14f7a9e78f7878c745a25d6bb92ed02f14db6b78ab748f9445184ff09f1da00d`
+
+### Historic Stage 1a Evidence Artifact (Tested on Hardware):
+- `out/stage1a-boot-gz-ramdisk.img`: 536,576 bytes | SHA-256: `570e65feae2703f2c6183b452dd4e299f76aa2337f824e745c0ff2ed53047899`
+
+---
+
+## 13b. Verified Stage 1a Hardware Test Report (`CONFIRMED`)
+
+Source: `stage1a_ramoops.log` (2,534 bytes, 71 lines) read back from `/sys/fs/pstore/console-ramoops-0`:
+
+```markdown
+### Stage 1a Hardware Test Report
+- **Date / Time**: 2026-11-05
+- **Image Variant Booted**: stage1a-boot-gz-ramdisk.img (SHA-256: 570e65feae2703f2c6183b452dd4e299f76aa2337f824e745c0ff2ed53047899)
+- **PSCI Conduit**: `smc` (verified from `/psci` FDT node)
+- **Core 0x101 (Gold Core 5) Bringup**:
+  - `CPU_ON_64` return: 0x0000000000000000 (PSCI_SUCCESS)
+  - `CORE SLOT`: slot index 0, expected 0 (no slot collision)
+  - `REPORTED MPIDR`: 0x0000000080000101 (Aff1=0x01 Gold cluster, Aff0=0x01 Core 1, Bit 31 RES1 set)
+  - `CORE MIDR`: 0x0000000051AF8002 (Kryo 260 Gold r0p2)
+  - `CORE EL`: 1 (EL1)
+  - `CORE SCTLR`: 0x0000000000C00800 (MMU and caches off)
+  - `CORE MMFR0`: 0x0000000000101122
+  - `CORE TGRAN16`: 1 (**CONFIRMED: 16 KB Granule Supported**)
+- **Core 0x102 (Gold Core 6) Bringup**:
+  - `CPU_ON_64` return: 0x0000000000000000 (PSCI_SUCCESS)
+  - `CORE SLOT`: slot index 1, expected 1
+  - `REPORTED MPIDR`: 0x0000000080000102 (Aff1=0x01, Aff0=0x02, Bit 31 RES1 set)
+  - `CORE MIDR`: 0x0000000051AF8002 (Kryo 260 Gold r0p2)
+  - `CORE EL`: 1 (EL1)
+  - `CORE SCTLR`: 0x0000000000C00800 (MMU and caches off)
+  - `CORE MMFR0`: 0x0000000000101122
+  - `CORE TGRAN16`: 1 (**CONFIRMED: 16 KB Granule Supported**)
+- **Core 0x103 (Gold Core 7) Bringup**:
+  - `CPU_ON_64` return: 0x0000000000000000 (PSCI_SUCCESS)
+  - `CORE SLOT`: slot index 2, expected 2
+  - `REPORTED MPIDR`: 0x0000000080000103 (Aff1=0x01, Aff0=0x03, Bit 31 RES1 set)
+  - `CORE MIDR`: 0x0000000051AF8002 (Kryo 260 Gold r0p2)
+  - `CORE EL`: 1 (EL1)
+  - `CORE SCTLR`: 0x0000000000C00800 (MMU and caches off)
+  - `CORE MMFR0`: 0x0000000000101122
+  - `CORE TGRAN16`: 1 (**CONFIRMED: 16 KB Granule Supported**)
+- **Summary & SMP Readiness**:
+  - All four Gold cores (0x100 from Stage 0b, and 0x101..0x103 from Stage 1a) are confirmed functional, independently wakeable via standard PSCI 1.0 SMC calls, and support 16 KB pages.
+  - The false negative verdict on screen ("ONE OR MORE COMPANION CORES FAILED") was caused by comparing unmasked MPIDR `0x80000101 != 0x101`. Hardware bringup was 100% successful.
+```
 
 ---
 

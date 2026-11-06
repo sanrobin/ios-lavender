@@ -203,7 +203,7 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
      - `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1`
    - > [!WARNING]
      > **Verification Status**: While the identifier `HAS_PSCI_MEMPROTECT_FAILING_ERRATA = 1` is confirmed verbatim in `NazgulPkg.dsc.inc`, the exact architectural meaning and practical impact of this errata on SDM660 remains **`UNVERIFIED`**.
-   - The `[PcdsFixedAtBuild.common]` section of `NazgulPkg.dsc.inc` configures:
+   - The `[PcdsFixedAtBuild]` section of `NazgulPkg.dsc.inc` configures:
      - `gArmTokenSpaceGuid.PcdGicDistributorBase|0x17A00000`
      - `gArmTokenSpaceGuid.PcdGicRedistributorsBase|0x17B00000`
      - `gArmPlatformTokenSpaceGuid.PcdCoreCount|8`

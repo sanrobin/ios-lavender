@@ -1,6 +1,77 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Agent handoff / active work (2026-11-05, latest)
+## Agent handoff / active work (2026-11-06, latest)
+
+### >>> UPDATE 2026-11-06 (MILESTONE): Stage 1a Hardware Confirmation, MPIDR RES1 Fix, Stage 0c Formula Checksum Host Verification, Stage 1b Rebuild & Audit, and Stage 2 Diagnostic Plan Authored <<<
+
+- **Branch**: `lavender` (local branch, local commits only, NO pushes).
+- **Core Milestone Changes**:
+  1. **Stage 1a Physical Hardware Results Confirmed (`stage1a_ramoops_1.log`)**:
+     - **All Companion Cores Woke**: Cores `0x101`, `0x102`, and `0x103` successfully woke via PSCI 1.0 `CPU_ON_64` (return code 0).
+     - **Register & Architecture Read-backs**:
+       - `MIDR_EL1`: `0x51AF8002` (Kryo 260 Gold, r0p2, part `0x800`).
+       - `CurrentEL`: `1` (EL1) with `SCTLR_EL1 = 0x00C00800` (MMU and caches off).
+       - `ID_AA64MMFR0_EL1`: `0x00101122`, confirming **`TGran16 = 1`** on every companion core.
+       - Slot reporting: `slots[0]` reported MPIDR `0x80000101`, `slots[1]` reported `0x80000102`, `slots[2]` reported `0x80000103`.
+     - **All Four Gold Cores Verified**: Combined with Stage 0b (`0x100`), cores `0x100`, `0x101`, `0x102`, and `0x103` are proven alive, online, and 16 KB granule capable under EL1.
+     - **Shim Verdict Bug**: The final on-screen message `"ONE OR MORE COMPANION CORES FAILED"` was a software comparison bug, not a hardware fault.
+  2. **Stage 1a Software Bug Fixed**:
+     - **Root Cause**: In AArch64, bit 31 of `MPIDR_EL1` is architecturally `RES1` (`0x80000000`). Comparing raw `slot->reported_mpidr == target_cores[c]` (`0x80000101 == 0x101`) always failed.
+     - **Fix**: Masked affinity fields via `slot->reported_mpidr & 0x000000ff00ffffffULL`. Evaluated `PASS` condition when slot index, masked MPIDR, MIDR, and TGran16 are valid.
+     - **Rebuilt**: All Stage 1a variants rebuilt with 0 ABS64 relocations. Preserved tested artifact SHA-256 (`570e65fe...`) in documentation as hardware evidence.
+  3. **Stage 0c Checksum Arithmetic Fixed & Host Verification**:
+     - **Formula Fix**: For word size 4 bytes, $N = 1024$ words per 4 KB page: $\text{sum}(O) = 1024 \times O + 4 \times \frac{1023 \times 1024}{2} = (O \ll 10) + 2095104 = (O \ll 10) + \text{0x1FF800}$ (fixed off-by-2048 error in earlier turn which used `0x1FF000`).
+     - **Code Implementation**: Updated `shim/stage0c.c` with `calc_expected_4k_csum(byte_offset)` calculating formula directly, avoiding hex literals.
+     - **Host Verification Script**: Authored `tools/test_pattern_csum.py`. Verified First, Middle, and Last 4 KB blocks across formula, 20 MB, 64 MB, and 160 MB pattern binaries; all passed. Rebuilt all Stage 0c variants.
+  4. **Stage 1b Rebuilt & Comprehensive Audit**:
+     - Stage 1b is cleared for the user to boot on hardware (`stage1b-boot-gz-ramdisk.img`).
+     - Added SMC/HVC/SVC audit to `shim/audit.sh`.
+     - Executed full audit: SMC=1 (`psci_call`), HVC=0, SVC=0; Atomics=0; 0 ABS64 relocations across all `.o` files; `sec_vectors` strictly 2 KB aligned; `pt_pool` strictly 16 KB aligned; `image_size` matches `_end` (`0x35000` = 217,088 B); sysreg writes exclusively restricted to architectural MMU setup (`daifset`, `spsel`, `vbar_el1/el2`, `mair_el1`, `tcr_el1`, `ttbr0_el1`, `sctlr_el1`, `ic iallu`, `tlbi vmalle1`, `dc civac`).
+  5. **External Citations Verified**:
+     - Inspected raw `NazgulPkg.dsc.inc` file via python `urllib`; verified verbatim PCD section header is `[PcdsFixedAtBuild]` (not `.common`). Updated `HARDWARE_MAP.md` and `HACKIOS_COMPARISON.md`.
+  6. **Authored Stage 2 Plan (`docs/lavender/STAGE2_PLAN.md`)**:
+     - Design only, no build. Formulated register-only diagnostic plan for GICv3 MMIO (`GICD_TYPER`, `GICD_PIDR2`, `GICR_TYPER`, `GICR_WAKER`, `ICC_SRE_EL1`) and Architectural Timers (`CNTV` vs `CNTP` compare, `ISTATUS` polling with interrupts masked).
+     - Defined comprehensive fault containment (Data Abort, SError, traps, vector catching, phone safety) and exhaustive checklist of remaining gates before XNU entry point.
+- **Prebuilt Artifacts & Checksums**:
+  - **Rebuilt Stage 1a Artifacts (`shim/out/`)**:
+    - `stage1a-boot-gz-ramdisk.img`: 536,576 B | SHA-256: `8b4b138e856d5cb29cd112e2d391bb0255b446eb112deb63f1a9f29366f853e3`
+    - `stage1a-boot-gz.img`: 532,480 B | SHA-256: `3569aca888a4d7d302b731a48cdf3d53a9dbdea1f074cf668a02b8c44b38e38d`
+    - `stage1a-boot-ramdisk.img`: 647,168 B | SHA-256: `925d5736082730bc0f36669b1e1379d8e8307cad9890fb4781162569e5a2c21d`
+    - `stage1a-boot.img`: 643,072 B | SHA-256: `14f7a9e78f7878c745a25d6bb92ed02f14db6b78ab748f9445184ff09f1da00d`
+  - **Historic Stage 1a Evidence Artifact** (Tested on Hardware):
+    - `stage1a-boot-gz-ramdisk.img`: 536,576 B | SHA-256: `570e65feae2703f2c6183b452dd4e299f76aa2337f824e745c0ff2ed53047899`
+  - **Rebuilt Stage 0c Artifacts (`shim/out/`)**:
+    - `stage0c-boot-gz-20m.img`: 21,499,904 B | SHA-256: `b4bf8ff6e74582cf4383597c2fdda32a294afcd8e31850e2b07257f7de1d2829`
+    - `stage0c-boot-gz-64m.img`: 67,637,248 B | SHA-256: `b3b88faeb909c8267e1b9dfcbe8a7e46b060639e7a5a7d1f3b1e6548b0f00677`
+    - `stage0c-boot-gz-160m.img`: 168,300,544 B | SHA-256: `29be2af1e7c8b1e6adef89cd8ccc1b0fe671e66e0a284e7875f95b8646ae8ce0`
+    - `stage0c-boot-gz.img`: 528,384 B | SHA-256: `fcc9bd690aa1d2413228ecc046f4f8ffe62045ffe48459a4ad1147433f8a9fe1`
+    - `stage0c-boot-ramdisk.img`: 21,598,208 B | SHA-256: `b6f254064fc6b73f09e717b1eacd65a694542a3eecc14e4dffe262d9145e77c5`
+    - `stage0c-boot.img`: 626,688 B | SHA-256: `6bece85b2b37acffbc481115c98996ef059b7098552f4a108321488ea4f4e7e5`
+  - **Stage 1b Artifacts (Cleared for User Execution)** (`shim/out/`):
+    - `stage1b-boot-gz-ramdisk.img`: 536,576 B | SHA-256: `3774105b03ca6355ed5bb61d9ef6df377633ef6aa2e22d328c4848273c9205ec`
+    - `stage1b-boot-gz.img`: 532,480 B | SHA-256: `0f831e7d35d9aff9b656f4c86b9ccf455bd10434a5ef773e5a6d3ee50fc6d1be`
+    - `stage1b-boot-ramdisk.img`: 741,376 B | SHA-256: `0437a7fc3d011f549b1c65821ad66e24e341c96e748916a3fe9de10b76be47fc`
+    - `stage1b-boot.img`: 737,280 B | SHA-256: `ddd6362c474ef2891c67d6455ecc6d816fbe4794ba6f3b99bd6657fd3d124c12`
+- **Inventory of UNKNOWN / UNVERIFIED**:
+  1. Gold Core 16 KB MMU Transition: `UNVERIFIED` (Stage 1b verifies).
+  2. Large Ramdisk Ingestion Upper Bound (>20 MB): `UNVERIFIED` (Stage 0c 64 MB / 160 MB probe).
+  3. Ramdisk Data Integrity (Position Pattern): `UNVERIFIED` (Stage 0c position pattern test).
+  4. GICv3 MMIO & System Register Access: `UNVERIFIED` (Stage 2 verifies).
+  5. Physical Timer vs Virtual Timer (EL1): `UNVERIFIED` (Stage 2 verifies).
+  6. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
+  7. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
+  8. Meaning of `HAS_PSCI_MEMPROTECT_FAILING_ERRATA`: `UNVERIFIED`.
+  9. Anti-Rollback (ARB) Fuse Index: `UNVERIFIED`.
+  10. Mu-Silicium Corroborated MMIO Regions (GICD, GICR, PSHOLD, SPMI, USB, RPM MSG RAM, IMEM, PERIPH_SS, MMSS, TLMM): `NOT HARDWARE VERIFIED`.
+- **Next Concrete Actions**:
+  - User boots Stage 1b (`stage1b-boot-gz-ramdisk.img`, SHA-256 `3774105b...`) via `fastboot boot` to verify 16 KB MMU identity mapping and permanent assembly park on Gold Core 0x100.
+  - User reads back log via `adb pull /sys/fs/pstore/console-ramoops-0 stage1b_ramoops.log`.
+  - User optionally boots Stage 0c position-pattern variant (`stage0c-boot-gz-20m.img`) or upper-bound variants (64 MB / 160 MB) to verify bit-level ramdisk integrity and capacity.
+  - When Stage 1b is confirmed, implement Stage 2a diagnostic shim based on `docs/lavender/STAGE2_PLAN.md`.
+
+---
+
+## Agent handoff / active work (2026-11-05, archive)
 
 ### >>> UPDATE 2026-11-05 (MILESTONE): Stage 0c Confirmation, NazgulPkg Restorations, MemoryMapLib Corroboration, Stage 1b PC-Relative Exception Handler, and Position-Dependent Ramdisk Builds <<<
 

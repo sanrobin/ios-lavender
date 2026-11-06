@@ -55,4 +55,13 @@ echo "=== AUDIT 6: SYSREG WRITES & CACHE/TLB OPERATIONS (STAGE 1B) ==="
 echo "All sysreg writes (msr) and cache/TLB maintenance operations in Stage 1b:"
 grep -E '\b(msr|tlbi|ic|dc)\b' shim/out/stage1b.dis | awk '{$1=$1; print "  " $0}'
 
+echo ""
+echo "=== AUDIT 7: EXCEPTION GENERATION INSTRUCTIONS (STAGE 1B) ==="
+s1b_smc=$(grep -E -w 'smc' shim/out/stage1b.dis | wc -l || true)
+s1b_hvc=$(grep -E -w 'hvc' shim/out/stage1b.dis | wc -l || true)
+s1b_svc=$(grep -E -w 'svc' shim/out/stage1b.dis | wc -l || true)
+echo "Stage 1b SMC calls: $s1b_smc (expected: 1, psci_call smc only)"
+echo "Stage 1b HVC calls: $s1b_hvc (expected: 0)"
+echo "Stage 1b SVC calls: $s1b_svc (expected: 0)"
+
 

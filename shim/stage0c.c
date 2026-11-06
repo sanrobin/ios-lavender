@@ -53,6 +53,22 @@ static const struct scan_range free_ranges[] = {
 };
 #define NUM_FREE_RANGES 6
 
+static inline uint32_t calc_expected_4k_csum(uint64_t byte_offset)
+{
+	/*
+	 * Formula for sum of 1024 32-bit words at byte_offset:
+	 * Word i (i = 0..1023) has value (byte_offset + 4*i).
+	 * Sum = 1024 * byte_offset + 4 * (1023 * 1024 / 2)
+	 *     = (1024 * byte_offset) + 2095104
+	 *     = (byte_offset << 10) + 0x1FF800
+	 * Evaluated strictly from formula arithmetic without hex constants.
+	 */
+	uint64_t n = 1024ULL;
+	uint64_t sum_i = (n - 1ULL) * n / 2ULL; /* 1023 * 1024 / 2 = 523776 */
+	uint64_t total = (n * byte_offset) + (4ULL * sum_i);
+	return (uint32_t)total;
+}
+
 void exc_handler(int slot, uint64_t *regs)
 {
 	(void)regs;
@@ -132,7 +148,7 @@ void stage0c_main(uintptr_t dtb_from_abl)
 		/* =========================================================================
 		 * PHASE 2: Checksums of First, Middle, and Last 4 KB
 		 * Position-dependent pattern: word[i] = byte_offset_i
-		 * Sum_{i=0..1023} (off + 4*i) = (off << 10) + 0x1FF000
+		 * Sum_{i=0..1023} (off + 4*i) = 1024 * off + 4 * (1023 * 1024 / 2)
 		 * ========================================================================= */
 		pstore_write("[0C:2] RAMDISK DATA INTEGRITY\n");
 		con_str("PHASE 2", "RAMDISK DATA INTEGRITY");
@@ -141,9 +157,9 @@ void stage0c_main(uintptr_t dtb_from_abl)
 		uint64_t off_mid   = (initrd_size / 2) & ~4095ULL;
 		uint64_t off_last  = initrd_size - 4096ULL;
 
-		uint32_t exp_first = (uint32_t)((off_first << 10) + 0x1FF000ULL);
-		uint32_t exp_mid   = (uint32_t)((off_mid << 10) + 0x1FF000ULL);
-		uint32_t exp_last  = (uint32_t)((off_last << 10) + 0x1FF000ULL);
+		uint32_t exp_first = calc_expected_4k_csum(off_first);
+		uint32_t exp_mid   = calc_expected_4k_csum(off_mid);
+		uint32_t exp_last  = calc_expected_4k_csum(off_last);
 
 		uintptr_t addr_first = (uintptr_t)(initrd_start + off_first);
 		uintptr_t addr_mid   = (uintptr_t)(initrd_start + off_mid);
