@@ -464,11 +464,35 @@ Direct physical execution on the device via `fastboot boot shim/out/stage1a-boot
 
 ---
 
-## 14. Remaining Inventory of UNKNOWN & UNVERIFIED Items
+## 14. Live Stage 1b Hardware Verification Results (`CONFIRMED`)
+
+Direct physical execution on the device via `fastboot boot shim/out/stage1b-boot-gz-ramdisk.img` (2026-11-06) verified the following ground truths, recorded in `/sys/fs/pstore/console-ramoops-0` (extracted as `stage1b_ramoops.log`, 39 lines):
+
+| Parameter | Observed Live Value | Status | Technical Significance & Evidence |
+|---|---|---|---|
+| **Gold Core 0x100 16 KB MMU** | `SCTLR_EL1`: `0x00C00800` -> **`0x00C01805`** | **`CONFIRMED`** | Gold Core 0x100 (MIDR `0x51AF8002`, EL1) successfully enabled 16 KB-granule translation tables with MMU enabled (`M=1`), Data/Unified cache enabled (`C=1`), and Instruction cache enabled (`I=1`). |
+| **TCR Configuration** | `TCR_EL1`: **`0x00000002759CB51C`** | **`CONFIRMED`** | Readback matches target: `T0SZ = 28` (36-bit VA space, 64 GB), `TG0 = 0b10` (16 KB granule), `IRGN0 = ORGN0 = 1` (Normal WBWA), `SH0 = 3` (Inner Shareable), `EPD1 = 1` (TTBR1 walks disabled), `TG1 = 0b01` (16 KB), `IPS = 2` (40-bit PA space, 1 TB). |
+| **MAIR Attributes** | `MAIR_EL1`: **`0x000000000044FF00`** | **`CONFIRMED`** | Readback matches target: Attr0 = `0x00` (Device-nGnRnE), Attr1 = `0xFF` (Normal WBWA, R/W allocate), Attr2 = `0x44` (Normal Non-Cacheable). |
+| **TTBR0 Translation Base** | `TTBR0_EL1`: **`0x0000000080090000`** | **`CONFIRMED`** | Translation table base points to Level 2 Root Table in `pt_pool` (`0x80090000`). Page table walk begins at Level 2 with Level 3 page descriptors. |
+| **Execution Under Translation** | Marker: **`0x00003142444F4E45`** (`"1BDONE"`), Result: `1` | **`CONFIRMED`** | Gold Core 0x100 executed code under active MMU translation, updated the shared result structure, flushed cache lines to PoC (`dc civac`), and parked cleanly in `wfe` loop without disabling the MMU. |
+| **Inter-Cluster Shared Memory** | Silver Core 0 read results with MMU off | **`CONFIRMED`** | Primary Silver Core 0 (running with MMU off) correctly observed the Gold core's updates after `dc civac` without cache incoherency stalls. |
+
+### Architectural Limits: What Stage 1b Does NOT Prove
+While Stage 1b proves that the Kryo 260 Gold core can execute under an active 16 KB-granule identity MMU with L1/L2 caches enabled, the following capabilities remain **UNPROVEN**:
+1. **Device and Non-cacheable MMIO Access**: Only Normal Cacheable memory (`0x80080000 - 0x80100000`) was accessed while translation was active. Peripheral MMIO (Device-nGnRE) and Non-cacheable mappings were never read or written with the MMU enabled.
+2. **Exception Handling Under MMU**: The secondary vector table (`sec_vectors`) was identity-mapped, but no exception (synchronous trap, abort, or interrupt) was triggered while the MMU was active.
+3. **TTBR1 & High Virtual Addresses**: `EPD1` was set to `1` (TTBR1 disabled). No upper-half kernel virtual addresses (`0xfffffe0000000000+`) were translated or exercised.
+4. **32 MB Block Descriptors**: Only Level 3 page descriptors (16 KB each) were traversed; Level 2 32 MB block descriptors were not tested.
+5. **Multi-Core MMU Concurrency**: Only Gold Core `0x100` enabled translation; cores `0x101..0x103` were not running concurrently under translation.
+6. **Interrupts, GIC, & Timers**: All interrupts remained strictly masked in `DAIF` (`0x3C0`). Neither GICv3 CPU interface nor timers were active under the MMU.
+
+---
+
+## 15. Remaining Inventory of UNKNOWN & UNVERIFIED Items
 
 | Item | Status | Impact | Verification Action |
 |---|---|---|---|
-| Gold Core 16 KB MMU Identity Mapping | **`UNVERIFIED` (CLEARED)** | Transition into 16 KB virtual memory | Stage 1b builds 16 KB page tables and tests MMU on Core 0x100 |
+| Gold Core 16 KB MMU Identity Mapping | **`CONFIRMED`** | Transition into 16 KB virtual memory | Proven live on hardware (`stage1b_ramoops.log`) |
 | Large Ramdisk Upper Bound (>20 MB) | **`UNVERIFIED`** | Maximum XNU Mach-O + driver payload size | Stage 0c follow-up variants probe 64 MB and 160 MB ramdisks |
 | Ramdisk Data Integrity (Position Pattern)| **`UNVERIFIED`** | Bit-for-bit uncorrupted ramdisk transfer | Stage 0c follow-up test with position-dependent pattern (`0x1FF800`) |
 | `EXT_CSD` Register State | **`UNKNOWN`** (`ext_csd.txt` is 0 bytes) | Exact partition config and bus widths | Phase 3 read-only probe behind write-fence |
@@ -489,4 +513,4 @@ Direct physical execution on the device via `fastboot boot shim/out/stage1a-boot
 
 ---
 
-*End of Hardware Map. Stage 0c and Stage 1a verification complete: 20 MB ramdisk placed at 0x841FF000-0x855FF000, boot image buffer located at 0x11E4C0000, all 4 Gold cores (0x100-0x103) verified online with 16 KB granule capability; Stage 1b cleared for physical execution.*
+*End of Hardware Map. Stage 0c, Stage 1a, and Stage 1b verification complete: 20 MB ramdisk placed at 0x841FF000-0x855FF000, boot image buffer located at 0x11E4C0000, all 4 Gold cores (0x100-0x103) verified online with 16 KB granule capability, and Gold Core 0x100 16 KB MMU identity mapping CONFIRMED; Stage 2 diagnostics designed.*

@@ -259,7 +259,7 @@ debug=0x14e serial=0x0 cpus=4 -v keepsyms=1 rd=emmcroot0 fb=0x9d400000:1080:2340
 | Item / Subsystem | Status | Risk Assessment | Verification Gate / Action |
 |---|---|---|---|
 | **Gold Companion Cores (`0x101..0x103`)** | **`CONFIRMED`** | None: All 4 Gold cores (`0x100..0x103`) verified online with `TGran16 = 1`. | **Stage 0b & Stage 1a**: Hardware proven (`stage0b_ramoops.log`, `stage1a_ramoops.log`). |
-| **Gold Core 16 KB MMU Transition** | **`UNVERIFIED` (CLEARED)** | Medium: Page table descriptors or cache flushes could fault if incorrectly configured. | **Stage 1b Diagnostic**: Identity MMU test on Core 0x100 with strict unmapping of firmware carveouts. |
+| **Gold Core 16 KB MMU Transition** | **`CONFIRMED`** | None: 16 KB granule identity translation proven live on hardware (`stage1b_ramoops.log`). | **Stage 1b**: Hardware proven (`M=1, C=1, I=1`, `SCTLR = 0x00C01805`, `TCR = 0x00000002759CB51C`). Note: MMIO/device access and high VAs unproven. |
 | **Large 20 MB Ramdisk Ingestion** | **`CONFIRMED`** | Low: Ingestion verified on hardware (`0x841FF000 - 0x855FF000`). | **Stage 0c**: Verified live via `stage0c_ramoops.log`. |
 | **Ramdisk Ingestion Upper Bound (>20 MB)** | **`UNVERIFIED`** | Medium: Ramdisk sizes up to 64 MB / 160 MB needed for prelinked kernelcaches. | **Stage 0c Follow-up**: Boot 64 MB and 160 MB pattern variants (`0x1FF800` formula). |
 | **Physical Timer Access at EL1** | **`UNVERIFIED`** | Low: If physical timer traps, virtual timer (`CNTVCT_EL0`) is proven functional. | Register-only timer diagnostic: poll `CNTV` vs `CNTP` ISTATUS. |

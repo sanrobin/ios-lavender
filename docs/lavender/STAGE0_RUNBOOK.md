@@ -523,4 +523,55 @@ Stage 1b is designed and built in `shim/out/` (DO NOT RUN until approved):
 - `out/stage1b-boot-ramdisk.img`: 741,376 bytes | SHA-256: `0437a7fc3d011f549b1c65821ad66e24e341c96e748916a3fe9de10b76be47fc`
 - `out/stage1b-boot.img`: 737,280 bytes | SHA-256: `ddd6362c474ef2891c67d6455ecc6d816fbe4794ba6f3b99bd6657fd3d124c12`
 
+---
+
+## 14b. Verified Stage 1b Hardware Test Report (`CONFIRMED`)
+
+Source: `stage1b_ramoops.log` (39 lines) read back from `/sys/fs/pstore/console-ramoops-0`:
+
+```markdown
+### Stage 1b Hardware Test Report
+- **Date / Time**: 2026-11-06
+- **Image Variant Booted**: stage1b-boot-gz-ramdisk.img (SHA-256: 3774105b03ca6355ed5bb61d9ef6df377633ef6aa2e22d328c4848273c9205ec)
+- **Target Core**: Kryo 260 Gold Core 4 (MPIDR `0x80000100`, reg `0x100`)
+- **TCR Configuration & Verification**:
+  - `TCR DECODE`: 0x00000002759CB51C (16 KB translation granule)
+  - `T0SZ / TG0`: T0SZ = 28 (0x1C), TG0 = 16 KB (0b10)
+  - `IRGN0 / ORGN0`: IRGN0 = WBWA (0x1), ORGN0 = WBWA (0x1)
+  - `SH0 / IPS`: SH0 = Inner Shareable (0x3), IPS = 40-bit (0b010)
+  - `T1SZ / TG1`: T1SZ = 28 (0x1C), TG1 = 16 KB (0b01)
+  - `EPD1 / SH1`: EPD1 = 1 (TTBR1 walks disabled), SH1 = Inner Shareable
+- **SCTLR Configuration**:
+  - Init SCTLR: 0x00C00800 (MMU off, C off, I off)
+  - Target SCTLR: 0x00C01805 (M=1, C=1, I=1)
+- **Execution & Register Readbacks on Gold Core 0x100**:
+  - `CPU_ON_64 RET`: 0x0000000000000000 (PSCI_SUCCESS)
+  - `GOLD CURRENTEL`: 1 (EL1)
+  - `GOLD MIDR`: 0x51AF8002 (Kryo 260 Gold r0p2)
+  - `GOLD MPIDR`: 0x80000100 (Core 0x100)
+  - `GOLD MMFR0`: 0x00101122 (TGran16 = 1)
+  - `GOLD TGRAN16`: 1
+  - `SCTLR BEFORE`: 0x00C00800
+  - `MAIR READBACK`: 0x000000000044FF00
+  - `TCR READBACK`: 0x00000002759CB51C
+  - `TTBR0 READBACK`: 0x0000000080090000
+  - `SCTLR AFTER MMU`: 0x0000000000C01805
+  - `MMU RESULT`: 0x0000000000000001
+  - `STAGE MARKER`: 0x00003142444F4E45 ("1BDONE")
+  - `MMU TRANSLATION`: ACTIVE & PRESERVED (NO TEARDOWN)
+  - `GOLD CORE 0x100`: Parked in MMU-enabled assembly WFE loop (`gold_mmu_park`)
+- **Shared Memory Readback (MMU Off -> On Coherency)**:
+  - Primary Silver Core 0 (running with MMU and caches disabled) read all results, markers, and register values correctly from `stage1b_shared` after Gold Core's `dc civac` and `sev`.
+- **Verdict**:
+  - 16 KB MMU IDENTITY TRANSLATION PROVEN ON HARDWARE!
+- **Architectural Scope Limits (What Stage 1b Does NOT Prove)**:
+  - Device and Non-cacheable mappings were never accessed under the MMU.
+  - The exception handler was never exercised with the MMU on.
+  - TTBR1 (EPD1=1) and high virtual addresses were not tested.
+  - 32 MB block descriptors were not tested (Level 3 16 KB page descriptors only).
+  - Multi-core MMU concurrency was not tested.
+  - Interrupts, GIC, and timers were not active.
+```
+
+
 

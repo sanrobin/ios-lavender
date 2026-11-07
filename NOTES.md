@@ -1,6 +1,70 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Agent handoff / active work (2026-11-06, latest)
+## Agent handoff / active work (2026-11-07, latest)
+
+### >>> UPDATE 2026-11-07 (MILESTONE): Stage 1b Hardware Confirmation, XNU Patch Triage (137 Patches), Hardware Constant Audit, and Stage 3 Fake-Kernel Handoff Design <<<
+
+- **Branch**: `lavender` (local branch, local commits only, NO pushes).
+- **Core Milestone Changes**:
+  1. **Stage 1b Physical Hardware Results Confirmed (`stage1b_ramoops.log`)**:
+     - **16 KB MMU & Caches Enabled**: Gold Core `0x100` (MIDR `0x51AF8002`, CurrentEL `1`) successfully transitioned from `SCTLR_EL1 = 0x00C00800` to `0x00C01805` (`M=1, C=1, I=1`).
+     - **TCR_EL1 Verified**: Readback `0x00000002759CB51C` matches target exactly: `T0SZ = 28` (36-bit VA, 64 GB), `TG0 = 0b10` (16 KB granule), `IRGN0 = ORGN0 = 1` (WBWA), `SH0 = 3` (Inner Shareable), `EPD1 = 1` (TTBR1 walks disabled), `TG1 = 0b01` (16 KB), `IPS = 2` (40-bit PA, 1 TB).
+     - **MAIR_EL1 & TTBR0_EL1 Verified**: `MAIR_EL1` readback `0x000000000044FF00` (Attr0 Device-nGnRnE, Attr1 Normal WBWA, Attr2 Normal NC). `TTBR0_EL1` readback `0x0000000080090000` (Level 2 Root Table in `pt_pool`). Page table walk begins at L2 with L3 page descriptors.
+     - **Execution & Persistence Under Translation**: Gold Core `0x100` executed under active translation, wrote stage marker `0x00003142444F4E45` (`"1BDONE"`) and `mmu_test_result = 1` into `stage1b_shared`, flushed to PoC via `dc civac`, and parked cleanly in `wfe` loop (`gold_mmu_park`) without MMU teardown.
+     - **Inter-Cluster Cache Coherency**: Primary Silver Core 0 (running with MMU and caches disabled) read all results and markers correctly after `dc civac`.
+     - **Explicit Inventory of What Stage 1b Does NOT Prove**:
+       - *Device & Non-Cacheable MMIO*: Only Normal Cacheable memory was accessed under translation; MMIO registers and Non-cacheable buffers were never accessed with MMU on.
+       - *Exception Handling under MMU*: No exception was triggered while translation was active.
+       - *TTBR1 & High Virtual Addresses*: `EPD1 = 1`; no upper-half VAs (`0xfffffe0000000000+`) were translated.
+       - *32 MB Block Descriptors*: Only Level 3 16 KB page descriptors were traversed; L2 blocks unexercised.
+       - *Multi-Core MMU Concurrency*: Cores `0x101..0x103` were not running concurrently under translation.
+       - *Interrupts, GIC, & Timers*: All interrupts remained strictly masked in `DAIF` (`0x3C0`).
+  2. **Comprehensive XNU Patch Triage Authored (`docs/lavender/XNU_PATCH_TRIAGE.md`)**:
+     - All **137 patches** in `xnu/patches` systematically classified into 13 subsystems:
+       - **`REQUIRED`** (63 patches): Foundational architecture, pmap, BearSSL crypto, HFS+, AMFI bypass, 4-core SMP, userland LSE atomics, SweetSurface.
+       - **`REWRITE`** (20 patches): Board config, eMMC storage replacing UFS, simplefb base `0x9d400000` replacing `0x9c000000`, 1080x2340 panel geometry, PM660 SPMI keys, Legacy RPM.
+       - **`DISABLE`** (35 patches): Direct MDP hardware scanout `0092+`, DSI DCS brightness, Topaz FocalTech touch, WCN3988 modem/WLAN, cpufreq-hw.
+       - **`OPTIONAL`** (19 patches): USB networking / live log over UDP, process sampling, execution tracing, mockfs ramdisk root.
+     - Each patch documented with exact files touched, hardware addresses, and one-line technical evidence.
+  3. **Exhaustive SoC-Specific Hardware Constants Audit**:
+     - Audited every address constant in patches and `tools/mkadt.py` against `live.dts`, `NazgulPkg.dsc.inc`, and `MemoryMapLib.c`:
+       - `GICD`: `0x17A00000` (`KNOWN`, replace Topaz `0x0f200000`)
+       - `GICR`: `0x17B00000` (`KNOWN`, replace Topaz `0x0f300000`, stride `0x20000`)
+       - `FB`: `0x9D400000` (`KNOWN / CONFIRMED`, 1080x2340, stride 4320, replace `0x5c000000` / `0x9c000000`)
+       - `UFS`: Remove completely (`REMOVE`); Lavender uses eMMC 5.1 on SDCC1 at `0x0C0C4000` (`KNOWN`)
+       - `PHYS_BASE`: `0xA4000000` (`KNOWN`, above ramoops buffer `0xa0000000-0xa0400000`)
+       - `TIMEBASE`: `19200000` (`KNOWN / CONFIRMED` 19.2 MHz)
+       - `PSHOLD`: `0x010AC000` (`KNOWN`, replace Sweet/Topaz)
+       - `IMEM_RESTART_REASON`: `0x146BF65C` (`KNOWN`, matches Sweet)
+       - `USB30_PRIM` / `QSCRATCH`: `0x0A800000` / `0x0A8F8800` (`KNOWN`)
+       - `SPMI` / `RPM_MSG_RAM`: `0x08000000` / `0x00778000` (`KNOWN`, Legacy RPM)
+       - `MDP5` hardware planes & `CPUFREQ_HW`: Remove completely (`REMOVE`)
+  4. **Stage 3 Fake-Kernel Handoff Design Authored (`docs/lavender/STAGE3_PLAN.md`)**:
+     - Architectural specification for end-to-end handoff:
+       - Silver Core 0 copies payload from initrd to `PHYS_BASE = 0xa4000000`, verifies 32-bit checksum.
+       - Silver Core 0 synthesizes minimal ADT (`0xa4010000`) and `struct boot_args` (`0xa4020000`, Rev 2, Ver 2).
+       - Silver Core 0 cleans memory to PoC (`dc civac`), wakes Gold Core `0x100` via PSCI `CPU_ON_64`, and parks in WFE.
+       - Gold Core `0x100` jumps to `0xa4000000` under exact XNU entry contract: EL1, MMU off, Caches off, DAIF masked (`0x3C0`), `x0 = 0xa4020000`.
+       - Test kernel validates `boot_args`, reports success to persistent ramoops (`0xa0000000`) and framebuffer (`0x9d400000`), and parks in WFE.
+     - Fully cited comparison to Topaz `shim/shim.c` (lines 513-529, 297-301) and `shim/loader.c` (lines 82-186).
+- **Inventory of UNKNOWN / UNVERIFIED**:
+  1. Large Ramdisk Ingestion Upper Bound (>20 MB): `UNVERIFIED` (Stage 0c 64 MB / 160 MB probe).
+  2. Ramdisk Data Integrity (Position Pattern): `UNVERIFIED` (Stage 0c position pattern test with `0x1FF800` formula).
+  3. GICv3 MMIO & System Register Access: `UNVERIFIED` (Stage 2 verifies).
+  4. Physical Timer vs Virtual Timer (EL1): `UNVERIFIED` (Stage 2 verifies).
+  5. `EXT_CSD` register values: `UNKNOWN` (`ext_csd.txt` is 0 bytes; Phase 3 probe).
+  6. Bootloader eMMC clock/power state: `UNKNOWN` (Risk R7; Phase 3 probe).
+  7. Meaning of `HAS_PSCI_MEMPROTECT_FAILING_ERRATA`: `UNVERIFIED`.
+  8. Anti-Rollback (ARB) Fuse Index: `UNVERIFIED`.
+  9. Mu-Silicium Corroborated MMIO Regions (GICD, GICR, PSHOLD, SPMI, USB, RPM MSG RAM, IMEM, PERIPH_SS, MMSS, TLMM): `NOT HARDWARE VERIFIED`.
+- **Next Concrete Actions**:
+  - Await user clearance to build and execute Stage 2a/2b diagnostic shims (GICv3 MMIO & Architectural Timers).
+  - Stand by for Stage 0c position pattern / upper bound test execution by user.
+  - Review Stage 3 Fake-Kernel Handoff design.
+
+---
+
+## Agent handoff / active work (2026-11-06, archive)
 
 ### >>> UPDATE 2026-11-06 (MILESTONE): Stage 1a Hardware Confirmation, MPIDR RES1 Fix, Stage 0c Formula Checksum Host Verification, Stage 1b Rebuild & Audit, and Stage 2 Diagnostic Plan Authored <<<
 
