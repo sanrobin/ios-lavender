@@ -2,7 +2,7 @@
 **Xiaomi Redmi Note 7 (`lavender`, Snapdragon 660)**
 
 > [!IMPORTANT]
-> **Design Document Only**: This document is strictly an architectural design and verification specification. No hardware code, shims, or tests will be compiled or executed until Stage 1b is confirmed and this plan is formally approved.
+> **Implementation Status**: Stage 1b is physically **`CONFIRMED`** on device hardware (Kryo 260 Gold Core 0x100 enabled 16 KB identity MMU, `SCTLR_EL1 = 0x00C01805`, `TCR = 0x2759CB51C`). Stage 2a diagnostic shim is fully implemented and compiled (`stage2a-boot-gz-ramdisk.img`, SHA-256 `d001669962c2c1c591d6c5828c216e8b760e4ff2685da9a65307777543e76c6b`), ready for hardware execution. Stages 2b, 2c, and 3/4 remain sequential future gates.
 
 ---
 
@@ -118,18 +118,24 @@ flowchart TD
 
 ### Detailed Gate Specifications
 
-#### Gate 1: Stage 1b (Gold Core 16 KB MMU Diagnostic) — *Cleared for Execution*
-- Execute `stage1b-boot-gz-ramdisk.img`.
-- Core `0x100` builds 16 KB page tables (Root L2 + 4 L3 tables, 80 KB total).
+#### Gate 1: Stage 1b (Gold Core 16 KB MMU Diagnostic) — **CONFIRMED ON SILICON**
+- Executed `stage1b-boot-gz-ramdisk.img` (`3774105b...`).
+- Gold Core `0x100` built 16 KB page tables (Root L2 + 4 L3 tables, 80 KB in `pt_pool`).
 - Cleans table pool to PoC (`dc civac` loop + `dsb sy`).
-- Installs `MAIR_EL1` (`0x44ff00`), `TCR_EL1` (`0x2759cb51c`), `TTBR0_EL1`.
-- Activates MMU under `SCTLR_EL1 = 0x00C01805` (`M=1, C=1, I=1`).
-- Verifies execution under active translation, writes `mmu_test_result = 1` into shared struct, and parks permanently in assembly `wfe` loop (zero MMU teardown).
+- Installed `MAIR_EL1` (`0x44ff00`), `TCR_EL1` (`0x2759cb51c`), `TTBR0_EL1` (`0x80090000`).
+- Activated MMU under `SCTLR_EL1 = 0x00C01805` (`M=1, C=1, I=1`).
+- Verified execution under active translation, wrote `"1BDONE"` marker and `mmu_test_result = 1` into shared struct, and parked permanently in assembly `wfe` loop (zero MMU teardown). Read cleanly by Silver Core 0.
 
-#### Gate 2: Stage 2a (GICv3 & Timer Register-Only Probe) — *Design Above*
-- Probe `GICD_TYPER`, `GICD_PIDR2`, `GICR_TYPER` for Gold Cores, `ICC_SRE_EL1`.
-- Compare `CNTV` vs `CNTP` and poll `ISTATUS` with interrupts masked.
-- Confirms interrupt controller architecture revision and determines whether physical or virtual timer driver must be configured in XNU.
+#### Gate 2: Stage 2a (GICv3 & Timer Register-Only Probe) — **IMPLEMENTED & COMPILED**
+- Prebuilt bootable artifact: `stage2a-boot-gz-ramdisk.img` (536,576 B, SHA-256 `d001669962c2c1c591d6c5828c216e8b760e4ff2685da9a65307777543e76c6b`).
+- Gold Core 0x100 executes probes under 16 KB MMU with GICD (`0x17A00000`, 64 KB) and GICR (`0x17B00000`, 1 MB) mapped as Device-nGnRnE (Attr0).
+- Dedicated EL1 vector table captures synchronous aborts/traps, logs ESR/FAR to `g_fault_rec` and emergency pstore buffer (`0xA01FFF00`), advances `ELR += 4`, and `eret`s to continue without hanging.
+- Probes `GICD_CTLR`, `GICD_TYPER`, `GICD_PIDR2` (ArchRev == 3).
+- Probes `GICR_TYPER` and `GICR_WAKER` for Gold Cores 0..3 (`0x17B80000 + n * 0x20000`).
+- Probes CPU interface system registers `ICC_SRE_EL1`, `ICC_PMR_EL1`, `ICC_CTLR_EL1` (read-only).
+- Probes `CNTFRQ_EL0` (19.2 MHz), performs 1 ms countdown on `CNTV` (`ISTATUS` polling with interrupts masked in `DAIF 0x3C0`), and repeats for `CNTP` with fault containment.
+- Probes `GICR_ISENABLER0`, `GICR_IGROUPR0`, `GICR_ICFGR1` on Gold Core 0 SGI/PPI frame (`0x17B90000`).
+- Telemetry reported to Framebuffer (`0x9D400000`) and Pstore (`0xA0000000`, 'DBGC'). Detailed comparison template authored at `docs/lavender/STAGE2A_RESULTS_TEMPLATE.md`.
 
 #### Gate 3: Stage 2b (Ramdisk Upper Bound & Memory Decompression under 16 KB MMU)
 - Probe ABL ramdisk ingestion limits using the rebuilt 64 MB and 160 MB pattern variants.

@@ -1,6 +1,48 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Agent handoff / active work (2026-11-07, latest)
+## Agent handoff / active work (2026-11-08, latest)
+
+### >>> UPDATE 2026-11-08 (MILESTONE): Stage 2a Diagnostic Shim Implemented & Compiled (GICv3 & Architectural Timers) <<<
+
+- **Branch**: `lavender` (local branch, local commits only, NO pushes).
+- **Core Milestone Changes**:
+  1. **Stage 2a Diagnostic Shim Implemented (`shim/stage2a.c`, `shim/start_stage2a.S`, `shim/build_stage2a.sh`)**:
+     - **Fault Containment**: Dedicated 2 KB-aligned EL1 vector table (`sec_vectors` at `0x1000`) catches synchronous data aborts and traps; records `ESR_EL1`, `FAR_EL1`, and `ELR_EL1` to `g_fault_rec` and emergency pstore mailbox (`0xA01FFF00`); advances `ELR_EL1 += 4` and executes `eret` to continue execution without hanging.
+     - **Safe MMIO & Sysreg Wrappers**: Assembly routines `mmio_read32_safe`, `mmio_read64_safe`, `safe_read_icc_*`, and `safe_read/write_cntp_*` return status 0 (OK) or 1 (FAULT) with exact syndrome.
+     - **16 KB Granule MMU Translation**: 6 tables in `pt_pool` (96 KB total) map shim image (Normal WBWA), framebuffer `0x9D400000` (Normal NC), pstore `0xA0000000` (Device-nGnRnE), and Block 11 (`0x16000000-0x18000000`) mapping GICD (`0x17A00000`, 64 KB) and GICR (`0x17B00000`, 1 MB) as Device-nGnRnE (Attr0, `DEV_FLAGS`).
+     - **Probes Implemented**:
+       - *Probe A (GIC Distributor)*: Read-only `GICD_CTLR`, `GICD_TYPER`, `GICD_PIDR2` at `0x17A00000`.
+       - *Probe B (GIC Redistributors)*: Read-only `GICR_TYPER` and `GICR_WAKER` for Gold cores 0..3 at `0x17B80000 + n * 0x20000`.
+       - *Probe C (CPU Interface System Registers)*: Read-only `ICC_SRE_EL1`, `ICC_PMR_EL1`, `ICC_CTLR_EL1`.
+       - *Probe D (Architectural Timers)*: Read-only `CNTFRQ_EL0`, `CNTVCT_EL0`, `CNTPCT_EL0`, `CNTKCTL_EL1`; 1 ms countdown test on `CNTV` (`ISTATUS` polling with interrupts masked in `DAIF 0x3C0`); repeat on `CNTP` with trap containment.
+       - *Probe E (Timer PPI Routing)*: Read-only `GICR_ISENABLER0`, `GICR_IGROUPR0`, `GICR_ICFGR1` on Gold Core 0 Redistributor (`0x17B90000`).
+     - **Dual Telemetry**:
+       - Visual framebuffer: Pass/fail summary table and probe counts on continuous splash FB (`0x9D400000`).
+       - Persistent pstore: Complete decoded log in 2 MB console buffer at `0xA0000000` ('DBGC' header).
+  2. **Stage 2a Results Template Authored (`docs/lavender/STAGE2A_RESULTS_TEMPLATE.md`)**:
+     - Master comparison table covering all 24 probes with expected values, decoded field explanations, and file:line citations from `live.dts`, `NazgulPkg.dsc.inc`, and `MemoryMapLib.c`.
+  3. **Stage 2 Plan Updated (`docs/lavender/STAGE2_PLAN.md`)**:
+     - Updated implementation status and Gate 2 specifications to reflect compiled status and fault-handling architecture.
+  4. **Compilation & Audit Passed (`shim/audit.sh`)**:
+     - 0 ABS64 relocations across all objects.
+     - 0 atomic/exclusive instructions.
+     - `sec_vectors` strictly 2 KB aligned (`0x1000`).
+     - `pt_pool` strictly 16 KB aligned (`0x10000`).
+     - Arm64 header `image_size` matches `_end` (`0x39000` = 233,472 B).
+     - SMC calls = 1 (`psci_call` only), HVC = 0, SVC = 0.
+- **Prebuilt Bootable Artifacts (`shim/out/`)**:
+  - `stage2a-boot-gz-ramdisk.img`: 536,576 B | SHA-256: `d001669962c2c1c591d6c5828c216e8b760e4ff2685da9a65307777543e76c6b` (Recommended)
+  - `stage2a-boot-gz.img`: 532,480 B | SHA-256: `ceca01c037990d46766d057d024537c19c69d04e44a83e6ebf2195d79970a868`
+  - `stage2a-boot-ramdisk.img`: 757,760 B | SHA-256: `cd4bc7af8fe02eb7e0d563ad40f742d101583be6e9fc5e9ab37b7b60dfd84058`
+  - `stage2a-boot.img`: 753,664 B | SHA-256: `f2fb1f6c92881d49ad768cdf7b3d0436652f3b52290ec6dc596ca118291b6db0`
+- **Next Concrete Actions**:
+  - User boots `stage2a-boot-gz-ramdisk.img` via `fastboot boot`.
+  - User pulls `/sys/fs/pstore/console-ramoops-0` from recovery and provides log.
+  - Compare observed register values against `docs/lavender/STAGE2A_RESULTS_TEMPLATE.md`.
+
+---
+
+## Agent handoff / active work (2026-11-07, archive)
 
 ### >>> UPDATE 2026-11-07 (MILESTONE): Stage 1b Hardware Confirmation, XNU Patch Triage (137 Patches), Hardware Constant Audit, and Stage 3 Fake-Kernel Handoff Design <<<
 
