@@ -47,6 +47,8 @@
        - Gold Core `0x100` jumps to `0xa4000000` under exact XNU entry contract: EL1, MMU off, Caches off, DAIF masked (`0x3C0`), `x0 = 0xa4020000`.
        - Test kernel validates `boot_args`, reports success to persistent ramoops (`0xa0000000`) and framebuffer (`0x9d400000`), and parks in WFE.
      - Fully cited comparison to Topaz `shim/shim.c` (lines 513-529, 297-301) and `shim/loader.c` (lines 82-186).
+  5. **Comprehensive Technical Breakdown & Implementation Plan Authored (docs/lavender/FULL_BREAKDOWN.md)**:
+     - Consolidated complete project history, lineage (Sweet -> Topaz -> Lavender), core ground rules, hardware ground truth catalog (confirmed vs unverified vs unknown), detailed bring-up stage progress (Stage 0 through Stage 1b), 137 XNU patch triage matrix, execution roadmap (Stages 2, 3, 4, Phase 3, Phase 4), and prebuilt bootable artifact inventory.
 - **Inventory of UNKNOWN / UNVERIFIED**:
   1. Large Ramdisk Ingestion Upper Bound (>20 MB): `UNVERIFIED` (Stage 0c 64 MB / 160 MB probe).
   2. Ramdisk Data Integrity (Position Pattern): `UNVERIFIED` (Stage 0c position pattern test with `0x1FF800` formula).
