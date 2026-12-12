@@ -2,6 +2,19 @@
 
 ## Active lavender handoff, 2026-12-12
 
+### Stage 3 fake-kernel handoff, first on-device result (Claude, 2026-12-12)
+
+One RAM boot of the preflight image after owner approval ("port it and execute it on my phone"). `adb reboot bootloader` from recovery; read-only getvar product = lavender. `fastboot boot` of stage3-boot-gz-ramdisk.img (SHA-256 1c7641d1..., matching preflight): transfer OKAY 0.013 s, boot OKAY 0.144 s. No flash. Owner observed a RED box, then entered recovery. Pulled shim/out/stage3/first-boot.log (26 lines, 867 B, SHA-256 f5c1644394898d913b8feb91852ecc76d496169621258a2243d05b7ddf3d29d4, gitignored). The first automatic pull failed because Git Bash rewrote /sys/... into a Windows path; use MSYS_NO_PATHCONV=1.
+
+- Boot core MPIDR 0x80000000 (Silver 0) (log:2). Payload 0x1c0 B, FNV-1a src = dst 0x062E74C8FAFAFF66 (log:3-4). ADT 0x6c B at 0xa4010000 and boot_args at 0xa4020000 (log:5-6).
+- CPU_ON(0x100) = 0; mailbox after 0x3F791F ticks (~0.22 s at 19.2 MHz) (log:7-8).
+- Fake kernel on Gold: x0 = 0xA4020000, CurrentEL = EL1, SCTLR_EL1 = 0x00C00800 (exactly the plan's value; M/C/I off), MPIDR 0x80000100, MIDR 0x51AF8002 (log:9-14). SP left by PSCI = 0x1C0F9950 (not usable; XNU sets its own).
+- boot_args read back correctly: Rev/Ver 2/2, phys 0xA4000000, mem 0x5C000000, top 0xA4024000, fb 0x9D400000 / row 0x10E0 / 1080x2340, DT 0xA4010000 len 0x6C, cmdline "stag..." (log:16-22).
+- Only failing gate: DAIF = 0x80 at entry (log:12, 23-24). This PSCI firmware masks only IRQ; D, A and F are clear. The plan's 0x3C0 expectation (docs/lavender/STAGE3_PLAN.md:22,240) does not match this firmware. That explains the red box.
+- Impact on XNU: xnu-8796.141.3 start_first_cpu masks everything at its second instruction (osfmk/arm64/start.s:461, after the `msr OSLAR_EL1, xzr` unlock), so the exposure is one instruction. Decision for the real loader: enter Gold through a trampoline `msr daifset, #0xf; b <xnu entry>` with x0 preserved, closing even that window.
+- Verdict: handoff mechanics CONFIRMED on hardware (payload, ADT and boot_args placement, Gold entry at PHYS_BASE under EL1 with MMU and caches off, x0 contract). Gate 3 fails as written, for the documented firmware reason. Pstore record observed; framebuffer box observed by the owner (red).
+- Next concrete action: XNU board port for lavender: SWEET GIC base 0x17a00000 / 0x17b00000, framebuffer 0x9d400000 stride 4320 1080x2340, 4 Gold cores 0x100-0x103, storage/USB/touch/modem drivers disabled. Also an ADT from live.dtb (tools/mkadt.py) and a loader built from shim/stage3.c with the DAIF trampoline and a VA deviceTreeP.
+
 ### Stage 3 fake-kernel handoff, preflight (Claude, 2026-12-12)
 
 Owner asked to port and run on the phone. A real XNU boot now would be blind: the SWEET board patches still carry topaz GIC, framebuffer, storage and CPU-topology values. So Stage 3 runs first as planned (docs/lavender/STAGE3_PLAN.md), proving the loader, ADT, boot_args and Gold entry that XNU needs.
