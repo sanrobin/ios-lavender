@@ -2,6 +2,16 @@
 
 ## Active lavender handoff, 2026-12-12
 
+### Stage 3 fake-kernel handoff, preflight (Claude, 2026-12-12)
+
+Owner asked to port and run on the phone. A real XNU boot now would be blind: the SWEET board patches still carry topaz GIC, framebuffer, storage and CPU-topology values. So Stage 3 runs first as planned (docs/lavender/STAGE3_PLAN.md), proving the loader, ADT, boot_args and Gold entry that XNU needs.
+
+- New files: shim/stage3.c (boot core), shim/start_stage3.S (entry, PSCI CPU_ON, payload .incbin), shim/stage3_kernel.S (fake kernel), shim/build_stage3.sh (boot.img v0, gzip Image + appended DTB, as in Stage 2b).
+- Flow: zero 0xa4000000-0xa4030000. Copy the fake kernel to PHYS_BASE 0xa4000000 and compare FNV-1a source/destination. Write a minimal ADT (root node: name, compatible) at 0xa4010000 and boot_args Rev 2 / Ver 2 at 0xa4020000 (top 0xa4024000, fb 0x9d400000 / row 4320 / 1080x2340 / 32 bpp). Call CPU_ON(0x100, 0xa4000000, ctx 0xa4020000). The fake kernel records x0, CurrentEL, SCTLR, DAIF (read before masking), MPIDR, MIDR, SP and the boot_args fields to the mailbox at 0xa402c000, sets verdict bits, paints a 480x360 box at (300,1700) (green = pass, red = fail) from the boot_args framebuffer, then writes the magic "MAILSTG3" last. The boot core prints everything to fb and pstore.
+- Deviations from the plan: deviceTreeP is a PA (XNU's loader passes a VA), virtBase is 0, memSize is the rest of bank 1 (XNU must exclude carveouts). The gate checks SCTLR M/C/I clear rather than the exact value 0x00C00800, and the raw value is logged. The pstore record comes from the boot core relaying the mailbox; the fake kernel itself draws only the box.
+- live.dts reserved-memory check: fb 0x9d400000-0x9f700000 = splash_region, pstore 0xa0000000-0xa0400000 = pstore_reserve_mem_region, 0xa4000000-0xa4030000 overlaps nothing.
+- Local build (WSL GCC): kernel.bin 448 B, SHA-256 66465e0c7694ba82f7086ed3aa939d56ff6f9b388095e0118996046e1330c068, embedded once in Image at 0x3100. stage3-boot-gz-ramdisk.img 532480 B, SHA-256 1c7641d16be77cb5023680671622ea6b5a6a991a382ce603daf41e4217ec7f20. No ABS64 relocations.
+
 ### Stage 2b Gold ID-register result (decoded by Claude, 2026-12-12)
 
 Source: shim/out/stage2b/first-boot.log (63 lines, 1648 B, SHA-256 073d27331805b198088603226eef912fd04de8bb9afe4e7782d40732a4d0064b, gitignored). Probe source shim/stage2b.c, shim/start_stage2b.S, shim/stage2b_regs.def (committed with this entry). Codex ran the boot; the boot image itself (stage2b-boot-gz-ramdisk.img, shim/build_stage2b.sh:27-29) is NOT present in shim/out/stage2b, so the booted image hash cannot be verified. Present: Image SHA-256 302c3e427a7af1d65457160643e8c9751794dd9ec954db4e03169840f09061a4; probe.dis lines 58-106 show the 13 `mrs x6` reads on the secondary path only.
