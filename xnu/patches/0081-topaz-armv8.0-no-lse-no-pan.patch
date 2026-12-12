@@ -53,7 +53,7 @@ diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_a
 index 2449334..9faf940 100644
 --- a/osfmk/arm64/machine_routines_asm.s
 +++ b/osfmk/arm64/machine_routines_asm.s
-@@ -1315,3 +1315,88 @@ Lsign_ret:
+@@ -1315,3 +1315,90 @@ Lsign_ret:
  	COPYIO_RECOVER_TABLE_SYM	copyio_recover_table_end
  
  /* vim: set sw=4 ts=4: */
@@ -120,10 +120,12 @@ index 2449334..9faf940 100644
 +	cmp	\r\()12, \r\()13
 +	csel	\r\()11, \r\()10, \r\()2, lt
 +	b	5f
-+27:	cmp	\r\()10, \r\()2
++27:	cmp	w1, #6
++	b.ne	28f
++	cmp	\r\()10, \r\()2
 +	csel	\r\()11, \r\()10, \r\()2, hi
-+	cmp	w1, #6
-+	b.eq	5f
++	b	5f
++28:	cmp	\r\()10, \r\()2	/* UMIN: flags from this compare, not from w1 */
 +	csel	\r\()11, \r\()10, \r\()2, lo
 +5:	\stx	w9, \r\()11, [x0]
 +	cbnz	w9, 1b
