@@ -212,6 +212,7 @@ gold_mmu_park:
  */
 .macro sec_vent slot
 	.balign	0x80
+	str	x18, [sp, #-16]!
 	mov	x18, #\slot
 	b	sec_exc_handler
 .endm
@@ -290,8 +291,7 @@ sec_exc_handler:
 	 * Emergency write to pstore fault mailbox at 0xA01FFF00.
 	 * Preserves raw fault trace in DRAM even if system hangs later.
 	 */
-	mov	x7, #0xa0000000
-	movk	x7, #0x1f, lsl #16
+	movz	x7, #0xa01f, lsl #16
 	movk	x7, #0xff00, lsl #0	/* 0xa01fff00 */
 	ldr	x8, =0x4641554c545f4558	/* "FAULT_EX" */
 	str	x8, [x7, #0]
@@ -320,6 +320,7 @@ sec_exc_handler:
 	ldp	x4, x5, [sp], #16
 	ldp	x2, x3, [sp], #16
 	ldp	x0, x1, [sp], #16
+	ldr	x18, [sp], #16
 
 	eret
 

@@ -41,6 +41,7 @@ extern struct stage2a_boot_info stage2a_boot_info;
 #define PROBE_OK	0
 #define PROBE_FAULT	1
 #define PROBE_SKIPPED	2
+#define PROBE_TIMEOUT	3
 
 struct probe_u32 {
 	uint32_t val;
@@ -66,7 +67,7 @@ struct gicr_core {
 
 struct timer_test {
 	uint32_t initial_tval;
-	uint32_t status;		/* 0=OK, 1=TIMEOUT, 2=FAULT */
+	uint32_t status;		/* PROBE_OK, PROBE_TIMEOUT or PROBE_FAULT */
 	uint64_t start_count;
 	uint64_t end_count;
 	uint64_t elapsed_ticks;
@@ -500,7 +501,7 @@ void gold_core_stage2a_probes(struct stage2a_shared *s)
 		s->cntv_test.status = PROBE_OK;
 		passed++;
 	} else {
-		s->cntv_test.status = 1;	/* TIMEOUT */
+		s->cntv_test.status = PROBE_TIMEOUT;
 		faulted++;
 	}
 
@@ -517,28 +518,37 @@ void gold_core_stage2a_probes(struct stage2a_shared *s)
 		faulted++;
 	} else {
 		uint64_t p_cur = 0;
-		uint64_t p_limit = s->cntp_test.start_count + 38400ULL;
-		int p_fired = 0;
-		while (safe_read_cntpct_el0(&p_cur, &p_esr, &p_far) == 0 && p_cur < p_limit) {
+		struct timer_test *test = &s->cntp_test;
+		test->status = PROBE_TIMEOUT;
+		for (;;) {
 			uint32_t ctl = 0;
-			if (safe_read_cntp_ctl_el0(&ctl, &p_esr, &p_far) == 0) {
-				if (ctl & (1 << 2)) {
-					p_fired = 1;
-					break;
-				}
+			if (safe_read_cntpct_el0(&p_cur, &test->esr, &test->far)) {
+				test->status = PROBE_FAULT;
+				break;
+			}
+			if (p_cur - test->start_count >= 38400ULL)
+				break;
+			if (safe_read_cntp_ctl_el0(&ctl, &test->esr, &test->far)) {
+				test->status = PROBE_FAULT;
+				break;
+			}
+			if (ctl & (1U << 2)) {
+				test->status = PROBE_OK;
+				break;
 			}
 		}
-		safe_read_cntpct_el0(&s->cntp_test.end_count, &p_esr, &p_far);
-		s->cntp_test.elapsed_ticks = s->cntp_test.end_count - s->cntp_test.start_count;
-		safe_write_cntp_ctl_el0(0, &p_esr, &p_far);
-
-		if (p_fired) {
-			s->cntp_test.status = PROBE_OK;
-			passed++;
-		} else {
-			s->cntp_test.status = 1; /* TIMEOUT */
-			faulted++;
+		test->end_count = p_cur;
+		test->elapsed_ticks = p_cur - test->start_count;
+		/* Always disable after enabling. Preserve the first fault syndrome. */
+		if (safe_write_cntp_ctl_el0(0, &p_esr, &p_far) && test->status != PROBE_FAULT) {
+			test->status = PROBE_FAULT;
+			test->esr = p_esr;
+			test->far = p_far;
 		}
+		if (test->status == PROBE_OK)
+			passed++;
+		else
+			faulted++;
 	}
 
 	/*
