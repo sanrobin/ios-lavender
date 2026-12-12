@@ -68,11 +68,21 @@ static void gicr_prepare(uint32_t aff)
 		for (int i = 0; i < 100000 && (rd32(r + GICR_WAKER) & 4); i++)
 			;
 	}
+	/*
+	 * Boot 1-5: ABL leaves PPIs enabled that xnu never disables (it only
+	 * sets its own enable bits); INTID 21 and 30 read pending all the time.
+	 * Start from all-disabled, as Linux's GICv3 driver does.
+	 */
+	uint32_t en0 = rd32(r + GICR_ISENABLER0);
+	wr32(r + GICR_SGI + 0x180, 0xffffffff);	/* ICENABLER0 */
+	for (int i = 0; i < 100000 && (rd32(r) & (1U << 3)); i++)	/* GICR_CTLR.RWP */
+		;
 	wr32(r + GICR_IGROUPR0, 0xffffffff);	/* NS view: secure bits are WI */
 	for (int id = 0; id < 32; id++)
 		wr8(r + GICR_IPRIORITYR + id, 0xa0);
-	wr32(r + GICR_ISENABLER0, (1U << VTIMER_INTID) | (1U << PTIMER_INTID) | (1U << SGI_INTID));
-	con_hex2("GICR", "aff=", aff, "waker=", rd32(r + GICR_WAKER));
+	/* only what xnu handles: the vtimer and its IPI SGI (pe_fiq.c) */
+	wr32(r + GICR_ISENABLER0, (1U << VTIMER_INTID) | (1U << SGI_INTID));
+	con_hex2("GICR", "aff=", aff, "en_before=", en0);
 }
 
 /*
@@ -134,6 +144,19 @@ void gold_main(void)
 		for (int i = 0; i < 1000000 && (rd32(GICD_BASE) & (1U << 31)); i++)
 			;
 		con_hex2("GICD", "ctlr0=", dctlr, "ctlr=", rd32(GICD_BASE));
+		/* Disable every SPI ABL left enabled (GICD_TYPER.ITLinesNumber). */
+		uint32_t lines = ((rd32(GICD_BASE + 0x4) & 0x1f) + 1) * 32, spis_on = 0;
+		for (uint32_t n = 1; n < lines / 32; n++) {
+			uint32_t on = rd32(GICD_BASE + 0x100 + 4 * n);
+			if (on) {
+				con_hex2("SPI ON", "reg=", n, "mask=", on);
+				spis_on++;
+			}
+			wr32(GICD_BASE + 0x180 + 4 * n, 0xffffffff);
+		}
+		for (int i = 0; i < 1000000 && (rd32(GICD_BASE) & (1U << 31)); i++)
+			;
+		con_hex2("SPI", "lines=", lines, "regs_on=", spis_on);
 		for (uint32_t aff = 0x100; aff <= 0x103; aff++)
 			gicr_prepare(aff);
 		wsr("icc_ctlr_el1", rsr("icc_ctlr_el1") & ~2ULL);	/* EOImode 0 */
