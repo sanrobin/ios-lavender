@@ -20,6 +20,36 @@ Source: shim/out/stage2b/first-boot.log (63 lines, 1648 B, SHA-256 073d27331805b
 - MMFR2 0x0 (log:14): UAO=0, CnP=0, VARange=48-bit, AT=0. MMFR3/MMFR4 0x0 (log:15-16): RAZ on v8.0.
 - Bottom line: the Gold cluster is plain ARMv8.0-A + Crypto + CRC32. Anything in iOS userland requiring v8.1+ (LSE, RDM, PAN), v8.2 (FP16, DPB, UAO), v8.3 (PAC, LRCPC, JSCVT, FCMA) or v8.4 DotProd will fault with UNDEFINED at EL0 unless guarded or emulated.
 
+### Userland ISA audit, iOS 16.7.x 20H392 arm64 cache (Claude, 2026-12-12)
+
+**Verdict: GO-WITH-EMULATION.** Almost all v8.1+ code is behind commpage capability bits or LSE resolvers, which our kernel controls. Two blocks remain: 20 unconditional LSE `cas` sites in libsystem_malloc and 2 `casa` sites in libsystem_platform whose reachability is unresolved. EL0 CAS emulation (or patching those sites) is required before the unmodified userland can run on the Gold cores.
+
+Method and coverage. Disassembly is GNU objdump 2.46, which decodes every extension by default; every undecoded `.inst` word I sampled was data (byte tables, SHA-256 K constants, ASCII). The listings are inputs/isa-20H392/audit/*.dis, launchd.dis and dyld.headers, plus my own dumps of every non-`__text` code section (`__stubs`, `__stub_helper`, `__objc_stubs`) and of libcorecrypto_noasm and libsystem_collections, which Codex never disassembled. Scripts are in tools/isa-audit/ (README there). Codex's audit/cache_inventory.py:39 dumped only sections named `__text` and dropped resolver exports (lines 56-58), so the exports it listed (audit/inventory.txt:40-48) are resolver stubs, not code. All 42 subcache UUIDs matched (inventory.txt:1).
+
+- ABI: launchd and dyld are `ARM64 ALL`, not arm64e (launchd.headers:3, dyld.headers:4). No non-hint PAC instruction appears in any code. BTI and PACIASP-type hints appear only as hint-space NOPs, e.g. `bti c` at audit/dyld.dis:1481.
+- launchd (launchd.dis, 77753 instructions): zero v8.1+ instructions, zero `mrs`/`msr`, no undecoded words. Clean.
+- dyld (audit/dyld.dis):
+  - The `ldumaxah` at :102841 is data (SHA-256 K table, :102826-102849).
+  - SHA512 (144 instructions, routine starting at 0x1a46765a0, :103044) is selected only when `CPU_CAPABILITIES64` bit 31 (kHasFeatSHA512) is set (:102524-102528); otherwise software 0x1a461d770 runs.
+  - DIT reads are gated on bit 57 (kHasFeatDIT) at :102649-102652 and :103985-103988.
+  - All 104 accesses to the Apple-private register `s3_6_c15_c1_5` (TPRO/SPRR) follow a check of commpage byte +0x10C (x25 set at 0x1a46178b0-b4; idiom `ldrb/and #0xfe/cmp #2/b.ne`, :6478-6497), always within 40 instructions. This is a proximity heuristic, not a CFG proof.
+  - The timebase read (:4782-4812) dispatches on `USER_TIMEBASE` (+0x090): 0 takes the fallback at 0x1a4615e6c, 2 reads `cntvctss_el0` (FEAT_ECV, UNDEF here), 3 reads Apple ACNTVCT `s3_4_c15_c10_6` (UNDEF here), and the remaining value reads `cntvct_el0`. Continuous time behaves the same way (:104039-104048).
+- Resolvers: libsystem_platform, libsystem_pthread and libdispatch export 366 symbols through 358 resolvers (66/22/270). Every one tests commpage+0x023 bit 1, i.e. `_COMM_PAGE_CPU_CAPABILITIES` bit 25 = kHasFeatLSE, and uses `csel …, eq` to pick the LL/SC or the LSE body. Example: os_unfair_lock_lock, audit/libsystem_platform.dylib.dis:2092-2101.
+  - pthread 86/86 and dispatch 697/697 LSE instructions lie in LSE-selected bodies.
+  - platform: 79/81 lie in LSE-selected bodies. No LL/SC body contains LSE between its entry and first `ret`/`b`.
+- Residual LSE, unconditional:
+  - libsystem_malloc: 20 `cas` sites (first at audit/libsystem_malloc.dylib.dis:2480, 2497, 3297). malloc has no commpage+0x023 or +0x010 load at all. A global-byte branch at :2438-2440 leads to a per-CPU index computation (`tpidr_el0`, :2567-2572) that returns into the same `cas` path, so it is not an LSE switch. Nearest exported symbols are malloc_zone_free, malloc_zone_batch_malloc, malloc_zone_from_ptr, malloc_engaged_nano and malloc_memory_event_handler. Reachability from launchd startup is not proven; treat it as reachable.
+  - libsystem_platform: `casa` at :6246 (0x1d1b07e20, function 0x1d1b07e04, a spin-then-WFE lock) and :6288 (0x1d1b07ec8, function 0x1d1b07e68, timed wait slow path). Neither function is exported, a resolver target, or referenced from code. Their only references are a cache-level 16-byte `{0x11e00000001, ptr}` table at 0x22609e9c0, outside every image section, that also lists LL/SC and LSE resolver bodies. It looks like patch/variant metadata. Reachability is unresolved.
+- Other libraries: libcorecrypto, libcorecrypto_trace and libcorecrypto_noasm contain real SHA512 and DIT code. Each DIT access is within 12 instructions of a `CPU_CAPABILITIES64` load (1041/1041 in libcorecrypto; noasm has 521 loads for 521 `msr dit`), and 96 `tbnz #31` SHA512 selectors exist. libsystem_kernel's `cntvctss_el0`/ACNTVCT reads follow a USER_TIMEBASE load within 24 instructions (audit/libsystem_kernel.dylib.dis:408,415,698,705). In libsystem_m, 33 of 34 feature hits sit inside embedded data, and the 34th (`fmlalb … .b[6]`, :6985) is an FP8 form, also data. All other libraries in audit/ and every stub section had no hits.
+
+Kernel requirements that follow (inputs for later stages, not started):
+1. The commpage capabilities must match the Gold ID registers. Set crypto, CRC32, AdvSIMD, VFP and FMA. Clear LSE (bit 25), FP16, SHA512, SHA3, DotProd, RDM, FCMA, JSCVT, LRCPC, PAuth, DPB, DIT and FlagM.
+2. Commpage +0x10C must be 0.
+3. `USER_TIMEBASE` must select plain `cntvct_el0` (or 0 for the syscall fallback), with `CNTKCTL_EL1.EL0VCTEN=1`.
+4. EL0 undefined-instruction emulation is needed for LSE CAS/CASA/CASL/CASAL (W/X), ideally all LSE. It must run on the user address with an LL/SC loop and proper ordering and fault handling. This costs a trap on malloc hot paths: acceptable for bring-up. Patching libsystem_malloc is the alternative.
+
+Open: whether stock XNU's commpage capability init derives these bits from the ID registers on this core is unverified. Reachability of the 2 platform sites is unresolved. Code outside launchd, dyld and /usr/lib/system was not audited.
+
 ### Stage 2a on-device
 
 Stage 2a on-device result, image from 12a0d37, boot acceptance in 54278b9. Recovered shim/out/stage2a-12a0d37-first-boot.log (2680 bytes, SHA-256 40d9e8895e4215c39fd63f1a2de4421d4cfc105f53a432a5376b617a269462af). Recovery ADB came online after restarting the host server. No second boot, flash, build or CI run.
@@ -856,3 +886,4 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
 - Userland ISA audit of iOS 20H392 in inputs/isa-20H392/ (audit/, decoder/, *.dis) was in progress: searching for LSE atomics (cas/ldadd/swp/stadd), ldapr, PAC, sdot/udot in libsystem_pthread, launchd, dyld shared cache. No conclusion recorded; do not assume either way.
 - Next concrete action: finish both, give GO / NO-GO / GO-WITH-EMULATION with evidence, record here with file:line refs. Do not start Stage 3 before that.
 - Unknown: whether the Stage 2a GIC/timer log was ever interpreted (look in shim/out/stage2a/).
+- RESOLVED 2026-12-12 (Claude): Stage 2b decoded and ISA verdict GO-WITH-EMULATION, both recorded in the active handoff at the top ("Stage 2b Gold ID-register result", "Userland ISA audit"). The Stage 2a log was interpreted (top of file, shim/out/stage2a-12a0d37-first-boot.log). Stage 3 not started. Next concrete action: decide with the owner between EL0 LSE-CAS emulation in the kernel and patching libsystem_malloc, and verify XNU commpage capability init against the Stage 2b ID registers.
