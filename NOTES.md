@@ -2,6 +2,8 @@
 
 ## Active lavender handoff, 2026-12-12
 
+Stage 2a RAM boot attempted once after owner approval to continue with separate recovery files. One fastboot device, product lavender. Rehashed shim/out/stage2a-boot-gz-ramdisk.img from 12a0d37, 536576 bytes, SHA-256 f1aa47acc3ed37c6bf3c9446af46a514c9434085fdc5827189288fba1634d0e1. Fastboot accepted transfer (524 KB, OKAY 0.020 s) and boot (OKAY 0.144 s), total 0.177 s, exit 0. No flash, new build or CI run. No recovery ADB endpoint at first check. No observed screen or pstore verdict yet. Shim parks after output (shim/stage2a.c:988-1001). User needs to enter recovery with Power + Volume Up. Next action is host-side adb pull /sys/fs/pstore/console-ramoops-0 into a gitignored local log, then evaluate individual readings against live.dts:2169-2187. Do not repeat the RAM boot before collecting this attempt.
+
 Latest preflight, commit 12a0d37. Built Stage 2a locally with WSL GCC, no CI run. Timer timeout is distinct from trap (shim/stage2a.c:44,522-550). Poll and disable faults preserve first syndrome. Fixed exception mailbox high half and preserved x18 (shim/start_stage2a.S:215,294-295,323). Re-read diff, unpacked image, matched raw Image and DTB to build outputs. ELF .text size 0x68b4, .bss at 0x8000, sec_vectors 0x1000, pt_pool 0x10000, raw Image 233472 B, appended DTB 514758 B, ramdisk 44 B. Linked mailbox write address 0xa01fff00 (shim/out/stage2a.dis:1055-1056). Local shim/out build artifacts, bytes and SHA-256:
 
 - stage2a-boot-gz-ramdisk.img 536576 f1aa47acc3ed37c6bf3c9446af46a514c9434085fdc5827189288fba1634d0e1
