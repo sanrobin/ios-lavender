@@ -6,6 +6,7 @@
 #define FB_H		2340
 #define FB_STRIDE_4BPP	(FB_W * 4)	/* 4320 bytes */
 #define FB_STRIDE_3BPP	(FB_W * 3)	/* 3240 bytes */
+#define FB_STRIDE	FB_STRIDE_4BPP	/* loader.c boot_args Video.v_rowBytes */
 
 #define RED		0x00ff0000U
 #define GREEN		0x0000ff00U

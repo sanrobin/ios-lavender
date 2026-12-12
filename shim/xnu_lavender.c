@@ -1,0 +1,133 @@
+/*
+ * Lavender XNU loader (first XNU boot). Silver CPU0 comes from ABL with the
+ * MMU off; xnu needs the 16K granule, which only the Kryo Gold cores have
+ * (Stage 2b), so silver starts gold 0x100 with PSCI CPU_ON (proven in Stage 3)
+ * and parks. Gold prepares the GICv3 like the topaz shim (shim.c test_gic /
+ * gold_gicr_prepare: without it topaz xnu hung after initCPU on gold), then
+ * loader.c copies the SWEETXNU payload from the ramdisk to PHYS_BASE, writes
+ * the ADT and boot_args behind the kernel and jumps with DAIF masked.
+ * Everything printed here also lands in pstore (console-ramoops-0).
+ */
+#include <stdint.h>
+#include "console.h"
+#include "fdt.h"
+#include "loader.h"
+
+#define GICD_BASE	0x17a00000UL	/* live.dts intc@17a00000 */
+#define GICR_BASE	0x17b00000UL
+#define GICR_SIZE	0x100000UL
+#define GICR_PE_SIZE	0x20000UL
+#define GICR_TYPER	0x08
+#define GICR_WAKER	0x14
+#define GICR_SGI	0x10000
+#define GICR_IGROUPR0	(GICR_SGI + 0x080)
+#define GICR_ISENABLER0	(GICR_SGI + 0x100)
+#define GICR_IPRIORITYR	(GICR_SGI + 0x400)
+#define VTIMER_INTID	19	/* live.dts timer: 3rd entry <GIC_PPI 3> */
+#define PTIMER_INTID	18
+#define SGI_INTID	1
+
+#define rsr(r) ({ uint64_t _v; __asm__ volatile("mrs %0, " r : "=r"(_v)); _v; })
+#define wsr(r, v) __asm__ volatile("msr " r ", %0" : : "r"((uint64_t)(v)))
+static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
+static inline uint64_t rd64(uintptr_t a) { return *(volatile uint64_t *)a; }
+static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
+static inline void wr8(uintptr_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
+
+extern char gold_entry[];
+int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
+void gold_main(void);
+void xnu_main(uint64_t dtb);
+
+static volatile uint64_t gold_dtb;
+static volatile uint32_t silver_done;	/* console has one owner at a time */
+
+static uintptr_t gicr_for(uint32_t aff)
+{
+	for (uintptr_t off = 0; off < GICR_SIZE; off += GICR_PE_SIZE) {
+		uint64_t typer = rd64(GICR_BASE + off + GICR_TYPER);
+		if ((uint32_t)(typer >> 32) == aff)
+			return GICR_BASE + off;
+		if (typer & (1 << 4))	/* Last */
+			break;
+	}
+	return 0;
+}
+
+/* Wake one redistributor, SGIs/PPIs to Group 1 at priority 0xa0, timers + SGI1 on. */
+static void gicr_prepare(uint32_t aff)
+{
+	uintptr_t r = gicr_for(aff);
+	if (!r) {
+		con_hex("GICR MISS", aff);
+		return;
+	}
+	uint32_t waker = rd32(r + GICR_WAKER);
+	if (waker & 2) {
+		wr32(r + GICR_WAKER, waker & ~2U);
+		for (int i = 0; i < 100000 && (rd32(r + GICR_WAKER) & 4); i++)
+			;
+	}
+	wr32(r + GICR_IGROUPR0, 0xffffffff);	/* NS view: secure bits are WI */
+	for (int id = 0; id < 32; id++)
+		wr8(r + GICR_IPRIORITYR + id, 0xa0);
+	wr32(r + GICR_ISENABLER0, (1U << VTIMER_INTID) | (1U << PTIMER_INTID) | (1U << SGI_INTID));
+	con_hex2("GICR", "aff=", aff, "waker=", rd32(r + GICR_WAKER));
+}
+
+void gold_main(void)
+{
+	for (uint64_t i = 0; i < 100000000 && !silver_done; i++)
+		;
+	con_hex2("GOLD", "mpidr=", rsr("mpidr_el1"), "daif=", rsr("daif"));
+	con_hex2("MMFR0", "tg16=", (rsr("id_aa64mmfr0_el1") >> 20) & 0xf, "el=", rsr("CurrentEL") >> 2);
+
+	uint64_t sre = rsr("icc_sre_el1");
+	if (!(sre & 1)) {
+		wsr("icc_sre_el1", sre | 1);
+		__asm__ volatile("isb");
+	}
+	con_hex("ICC_SRE", rsr("icc_sre_el1"));
+	if (rsr("icc_sre_el1") & 1) {
+		uint32_t dctlr = rd32(GICD_BASE);
+		wr32(GICD_BASE, dctlr | 0x13);	/* EnableGrp1, EnableGrp1A, ARE_NS (as Linux) */
+		for (int i = 0; i < 1000000 && (rd32(GICD_BASE) & (1U << 31)); i++)
+			;
+		con_hex2("GICD", "ctlr0=", dctlr, "ctlr=", rd32(GICD_BASE));
+		for (uint32_t aff = 0x100; aff <= 0x103; aff++)
+			gicr_prepare(aff);
+		wsr("icc_ctlr_el1", rsr("icc_ctlr_el1") & ~2ULL);	/* EOImode 0 */
+		wsr("icc_pmr_el1", 0xf0);
+		wsr("icc_bpr1_el1", 0);
+		wsr("icc_igrpen1_el1", 1);
+		__asm__ volatile("isb");
+	} else {
+		con_str("GIC", "no sysreg interface; xnu will not get interrupts");
+	}
+	con_skip();
+	con_str("LOADER", loader_boot(gold_dtb));	/* returns only on error */
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
+void xnu_main(uint64_t dtb)
+{
+	con_init(4);
+	con_clear(0x00202020);
+	con_str("LAVENDER", "xnu loader");
+	con_hex2("SILVER", "mpidr=", rsr("mpidr_el1"), "dtb=", dtb);
+	uint64_t lo = 0, hi = 0;
+	if (fdt_chosen_initrd(dtb, &lo, &hi))
+		con_hex2("INITRD", "lo=", lo, "hi=", hi);
+	gold_dtb = dtb;
+	__asm__ volatile("dsb sy" ::: "memory");
+	int64_t r = psci_cpu_on(0x100, (uintptr_t)gold_entry, 0);
+	con_hex("CPU_ON", (uint64_t)r);
+	if (r != 0)
+		con_str("FAIL", "gold did not start");
+	__asm__ volatile("dsb sy" ::: "memory");
+	silver_done = 1;
+	__asm__ volatile("dsb sy; sev" ::: "memory");
+	for (;;)	/* parked; gold owns the console from here */
+		__asm__ volatile("wfi");
+}

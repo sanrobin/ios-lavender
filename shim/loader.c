@@ -95,8 +95,8 @@ const char *loader_boot(uintptr_t dtb)
 		rd_end = emb + 0x8000000;
 		con_hex("EMBED", emb);
 	} else {
-		if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
-		    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
+		/* lavender: fdt.c has one helper for both /chosen initrd properties */
+		if (!fdt_chosen_initrd(dtb, &rd_start, &rd_end))
 			return "no initrd in /chosen";
 		con_hex2("INITRD", "lo=", rd_start, "hi=", rd_end);
 	}
@@ -180,7 +180,8 @@ const char *loader_boot(uintptr_t dtb)
 	con_str("XNU", "jumping (fbcon clears screen)");
 
 	/* Everything was written with the MMU and caches off; drop any stale I-cache lines too. */
-	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
+	/* lavender: PSCI enters gold with DAIF=0x80 (Stage 3); xnu wants all four masked. */
+	__asm__ volatile("msr daifset, #0xf; dsb sy; ic iallu; dsb sy; isb" ::: "memory");
 	((xnu_entry_t)entry_pa)(ba_pa);
 	return "xnu returned";
 }
