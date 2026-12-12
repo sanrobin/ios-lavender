@@ -1,0 +1,78 @@
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -758,9 +758,66 @@
+ 	return 1;
+ }
+ 
++/*
++ * lavender: no UART, no USB or storage driver yet, so the console is also
++ * appended to the Linux ramoops console zone (ADT "sweet-pstore": reg =
++ * <phys size>). The recovery reads it back as
++ * /sys/fs/pstore/console-ramoops-0 after a warm reset. The layout is struct
++ * persistent_ram_buffer: "DBGC" sig, u32 start, u32 size, then data. The
++ * loader (shim/console.c) starts the zone and xnu continues after its text.
++ * No wrap: the zone holds megabytes, and the first lines of a boot matter most.
++ */
++struct sweet_pstore_buf {
++	uint32_t sig, start, size;
++	uint8_t data[];
++};
++static volatile struct sweet_pstore_buf *pstore_buf;
++static uint32_t pstore_cap;
++
++static void
++pstore_putc(uint8_t c)
++{
++	volatile struct sweet_pstore_buf *b = pstore_buf;
++	if (b == NULL || b->start >= pstore_cap) {
++		return;
++	}
++	b->data[b->start] = c;
++	b->start = b->start + 1;
++	b->size = b->start;
++}
++
++static void
++pstore_probe(void)
++{
++	DTEntry entry;
++	uint64_t const *reg;
++	unsigned int size;
++
++	if (SecureDTFindEntry("name", "sweet-pstore", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 16 || reg[1] < 4096) {
++		return;
++	}
++	volatile struct sweet_pstore_buf *b = (volatile struct sweet_pstore_buf *)ml_io_map(reg[0], reg[1]);
++	if (b == NULL) {
++		return;
++	}
++	pstore_cap = (uint32_t)reg[1] - 12;
++	if (b->sig != 0x43474244 || b->start > pstore_cap) {
++		b->sig = 0x43474244;
++		b->start = 0;
++	}
++	pstore_buf = b;
++	const char *hello = "\n[xnu] console mirror on\n";
++	while (*hello) {
++		pstore_putc((uint8_t)*hello++);
++	}
++}
++
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++	pstore_putc(c);
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;
+@@ -834,6 +891,7 @@
+ 	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
+ 		return;
+ 	}
++	pstore_probe();
+ 	sweet_early_mark(17, "fbcon config read; mapping");
+ 	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
+ 	sweet_early_mark(18, "fbcon mapping returned");

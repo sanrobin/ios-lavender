@@ -217,6 +217,11 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('stride', u32(FB_STRIDE)),
     ])
 
+    # lavender (patch 0141): xnu appends its console to the Linux ramoops
+    # console zone (shim/console.h PSTORE_BASE/SIZE); recovery shows it as
+    # /sys/fs/pstore/console-ramoops-0 after a warm reset.
+    pstore = node('sweet-pstore', [ph(), ('reg', u64(0xa0000000, 0x200000))])
+
     # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
     ufs = node('sweet-ufs', [
         ph(),
@@ -260,7 +265,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu or lavender else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
