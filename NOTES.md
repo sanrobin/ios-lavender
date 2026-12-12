@@ -2,6 +2,26 @@
 
 ## Active lavender handoff, 2026-12-12
 
+### Stage 2b Gold ID-register result (decoded by Claude, 2026-12-12)
+
+Source: shim/out/stage2b/first-boot.log (63 lines, 1648 B, SHA-256 073d27331805b198088603226eef912fd04de8bb9afe4e7782d40732a4d0064b, gitignored). Probe source shim/stage2b.c, shim/start_stage2b.S, shim/stage2b_regs.def (committed with this entry). Codex ran the boot; the boot image itself (stage2b-boot-gz-ramdisk.img, shim/build_stage2b.sh:27-29) is NOT present in shim/out/stage2b, so the booted image hash cannot be verified. Present: Image SHA-256 302c3e427a7af1d65457160643e8c9751794dd9ec954db4e03169840f09061a4; probe.dis lines 58-106 show the 13 `mrs x6` reads on the secondary path only.
+
+- Which core: every register read runs on the woken Gold core in `gold:` (shim/start_stage2b.S:39-66) via PSCI CPU_ON with its own 128-byte slot (shim/stage2b.c:12-17,45-47); the boot core only prints. Reported MPIDR per block = 0x80000100/101/102/103 (log:4,19,34,49), matching TARGET (log:2,17,32,47); AFFINITY MATCHES 4 (log:62). CPU_ON returned 0 for all four. So each set was reported by the intended core 0x100-0x103.
+- Trap vs zero: a trapped read would print "<REG> TRAP ESR" (shim/stage2b.c:59, handler start_stage2b.S:81-89). No TRAP label appears: all 13 reads on all 4 cores completed without exception. Zeros are real reads (stale-cache zeros ruled out: ISAR1 shares a cache line with the fresh per-core MPIDR, slot offsets 16-56).
+- The four reports are byte-identical apart from MPIDR (log:5-16 vs 20-31, 35-46, 50-61). CurrentEL=0x4 = EL1 on all.
+- MIDR 0x51AF8002 (log:5): Qualcomm, variant 0xA, part 0x800 = Kryo 2xx Gold (Cortex-A73 derived), r2. ARMv8.0. Matches stage1a_ramoops.log:17 and stage1b_ramoops.log:23.
+- ISAR0 0x11120 (log:7): AES=2 (AES+PMULL), SHA1=1, SHA2=1 (SHA-256 only), CRC32=1, **Atomic=0 (no LSE: no CAS/LDADD/SWP/STADD)**, RDM=0 (no SQRDMLAH/SQRDMLSH), SHA3/SM3/SM4=0, **DP=0 (no SDOT/UDOT)**, FHM=0, TS=0, TLB=0, RNDR=0.
+- ISAR1 0x0 (log:8): **APA=API=GPA=GPI=0 (no PAC)**, **LRCPC=0 (no LDAPR)**, JSCVT=0 (no FJCVTZS), FCMA=0 (no FCMLA/FCADD), DPB=0 (no DC CVAP), FRINTTS/SB/SPECRES/BF16/I8MM=0.
+- ISAR2 0x0 (log:9): reserved/RAZ on v8.0, consistent.
+- PFR0 0x01002222 (log:10): EL0-EL3 AArch64+AArch32; **FP=0, AdvSIMD=0 (implemented, no FP16 arithmetic)**; GIC=1 (system-register interface, agrees with Stage 2a ICC_SRE_EL1=1); RAS/SVE/CSV2/CSV3=0.
+- PFR1 0x0 (log:11): BT=0 (no BTI; BTI/PACIASP are HINT-space NOPs here), SSBS=0, MTE=0.
+- MMFR0 0x101122 (log:12): PARange=2 (40-bit PA), ASIDBits=2 (16-bit), BigEnd=1, SNSMem=1, TGran16=1 (16 KB granule supported), TGran64=0 and TGran4=0 (supported). Matches stage1a_ramoops.log:20 and stage1b_ramoops.log:25.
+- MMFR1 0x0 (log:13): **PAN=0**, VH=0, HAFDBS=0 (no hardware AF/dirty), VMIDBits=8, LO=0, HPDS=0.
+- MMFR2 0x0 (log:14): UAO=0, CnP=0, VARange=48-bit, AT=0. MMFR3/MMFR4 0x0 (log:15-16): RAZ on v8.0.
+- Bottom line: the Gold cluster is plain ARMv8.0-A + Crypto + CRC32. Anything in iOS userland requiring v8.1+ (LSE, RDM, PAN), v8.2 (FP16, DPB, UAO), v8.3 (PAC, LRCPC, JSCVT, FCMA) or v8.4 DotProd will fault with UNDEFINED at EL0 unless guarded or emulated.
+
+### Stage 2a on-device
+
 Stage 2a on-device result, image from 12a0d37, boot acceptance in 54278b9. Recovered shim/out/stage2a-12a0d37-first-boot.log (2680 bytes, SHA-256 40d9e8895e4215c39fd63f1a2de4421d4cfc105f53a432a5376b617a269462af). Recovery ADB came online after restarting the host server. No second boot, flash, build or CI run.
 
 - Lines 9-19: CPU_ON returned zero. Distributor CTLR=0, TYPER=0x007b04f3 (ITLinesNumber=19), PIDR2=0x3b. DT gives GICv3 and both register windows at live.dts:2169-2178. CTLR and line count differ from the expectations in docs/lavender/STAGE2A_RESULTS_TEMPLATE.md:16-17. Reads alone establish neither secure state nor interrupt delivery.
@@ -831,3 +851,8 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
      cpu_init, before arm_vm_init.
   5. panic hook at top of panic_trap_to_debugger: va_copy + _doprnt(fmt, &copy, sweet_early_putc, 16).
   Verify with tools/xnu-cc.py (compile+symbols) and patch-order simulation before the single CI run.
+## Handoff (2026-12-12, Codex, cut off by usage limit)
+- Stage 2b was run; log pulled to shim/out/stage2b/first-boot.log. Its decoded result was NOT recorded. Re-read it, verify which core reported each register set, decode Gold-core ID_AA64ISAR0/1, PFR0/1, MMFR*.
+- Userland ISA audit of iOS 20H392 in inputs/isa-20H392/ (audit/, decoder/, *.dis) was in progress: searching for LSE atomics (cas/ldadd/swp/stadd), ldapr, PAC, sdot/udot in libsystem_pthread, launchd, dyld shared cache. No conclusion recorded; do not assume either way.
+- Next concrete action: finish both, give GO / NO-GO / GO-WITH-EMULATION with evidence, record here with file:line refs. Do not start Stage 3 before that.
+- Unknown: whether the Stage 2a GIC/timer log was ever interpreted (look in shim/out/stage2a/).
