@@ -1,0 +1,67 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1928,6 +1928,7 @@
+ #if defined(SWEET)
+ /* lavender bring-up: IRQs taken per kind (timer, IPI, other); IOKitInitializeTime prints them */
+ volatile uint32_t sweet_irq_count[3];
++extern void sweet_pstore_irq(uint32_t intid);
+ #endif
+ 
+ void
+@@ -1947,6 +1948,7 @@
+ 	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+ 	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
+ 
++	sweet_pstore_irq(intid);
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+ 	}
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -786,6 +786,44 @@
+ 	b->size = b->start;
+ }
+ 
++/*
++ * lavender bring-up: called from sleh_irq for every IRQ, no locks, no
++ * printf. Records the first 32 INTIDs as "<I id>", then "<N count id>"
++ * every 4096 IRQs, so an interrupt storm shows up in pstore even when no
++ * thread ever runs again.
++ */
++static void
++pstore_hex(uint32_t v)
++{
++	for (int sh = 28; sh >= 0; sh -= 4) {
++		uint32_t d = (v >> sh) & 0xf;
++		if (d || sh == 0 || v >> sh) {
++			pstore_putc((uint8_t)(d < 10 ? '0' + d : 'a' + d - 10));
++		}
++	}
++}
++
++void sweet_pstore_irq(uint32_t intid);
++void
++sweet_pstore_irq(uint32_t intid)
++{
++	static uint32_t n;
++	n++;
++	if (n <= 32) {
++		pstore_putc('<');
++		pstore_putc('I');
++		pstore_hex(intid);
++		pstore_putc('>');
++	} else if ((n & 0xfff) == 0) {
++		pstore_putc('<');
++		pstore_putc('N');
++		pstore_hex(n);
++		pstore_putc(' ');
++		pstore_hex(intid);
++		pstore_putc('>');
++	}
++}
++
+ static void
+ pstore_probe(void)
+ {
