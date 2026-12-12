@@ -2,6 +2,14 @@
 
 ## Active lavender handoff, 2026-12-12
 
+### XNU boots 7-9 on lavender (Claude, 2026-12-12)
+
+- Boot 7 (f556971: 0143 IRQ trace + 0144 DEBUG_BSDINIT, wfi default): only six IRQs were traced, all `<I13>` (vtimer), then none. No storm. The log ends at `SWEET HID: touch registered`, early (no SWEET TIME lines). The bsd_init kprintf traces were invisible.
+- Boot 8 (+`wfi=0`): same progress as boot 6 (through stf0). Fewer than 4096 IRQs in total (no `<N>` record). So `wfi=0` does not fix it.
+- Boot 9 (+`-enable_kprintf_spam`, needed for kprintf on DEVELOPMENT; pe_kprintf.c:48): the bsd_init trace shows memorystatus_init, sysctl_mib_init, bsd_autoconf/kminit, loopattach, ether_family_init, net_init_run, inittodr, **setconf**. IOFindBSDRoot (IOKitBSDInit.cpp:686) begins with `waitForMatchingService(IOResources/IOBSD, 30 s)` and never printed `!BSD` or `Waiting on` in 2 min.
+- Pattern (observation): every 30 s IOKit wait (IORTC, IOBSD) never ends, while the 10 ms quantum timer fires at 100 Hz when a thread runs. Guess: long decrementer deadlines are not delivered, or not armed. Patch 0145 (0f20b3f, CI 48987447869) logs `<P ticks>` for every armed decrementer > 0.5 s and `<G ms>` for every IRQ after > 0.5 s of silence.
+- Current boot-args for tests: `debug=0xc serial=3 cpus=1 keepsyms=1 sweetcpufreq=0 wfi=0 -enable_kprintf_spam`.
+
 ### XNU boots 2-6 on lavender (Claude, 2026-12-12)
 
 Logs are in shim/out/xnu/{second..sixth}-boot.log (pstore; not in git). All loaded with `fastboot boot`.
