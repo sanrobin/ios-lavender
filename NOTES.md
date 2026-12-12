@@ -2,6 +2,17 @@
 
 ## Active lavender handoff, 2026-12-12
 
+### XNU boots 2-6 on lavender (Claude, 2026-12-12)
+
+Logs are in shim/out/xnu/{second..sixth}-boot.log (pstore; not in git). All loaded with `fastboot boot`.
+- Boot 2 (a27c99a, 0141 pstore mirror): the mirror works. Log ends `SWEET CPU: 1/1 CPUs initialized, SGI1 verified`.
+- Boot 3 (loader timer probe): CNTV ctl 5, INTID 19 pending, HPPIR1/IAR1 0x13. CNTP: INTID 0x12, same path. The GICR_ISPENDR0 snapshot also showed bits 21 and 30. The hardware timer path works. Log ends `SWEET HID: touch registered`.
+- Boot 4 (ADT without disp0/wlan, which drop the SM6225 MDP/DSI pokes in AppleCLCD::start): same end point.
+- Boot 5 (df9909d, 0142): stopped mid-word ("SWE") before the diagnostic ran.
+- Boot 6 (same kernel, loader clears all PPI/SPI enables first and enables only INTID 19 + SGI1; ABL had left none enabled, en_before=0, SPI regs on 0): **timer IRQs at 100 Hz** (`SWEET TIME 0..2: irq timer=108/208/308 ipi=1 other=0 daif=0x200 pmr=0xf0`). bsd_init continues through AMFI, Sandbox, HFS, mcache, mbinit, dlil, lo0/gif0/stf0, then nothing more for 2 min. Not reached: setconf / IOFindBSDRoot, which would print a root-device wait.
+- Not determined: which change made boot 6 get further. It could be the skipped IORTC wait (0142) or dropping the loader's INTID 18 enable. The bit 21/30 pending is unexplained.
+- Next: CI run 48985193175 (f556971) builds 0143 (IRQ INTID trace into pstore) + 0144 (DEBUG_BSDINIT). The goal is to name the bsd_init step that blocks after stf0 (candidates: the bsd_autoconf..net_init_run block, inittodr).
+
 ### First XNU boot on lavender, result (Claude, 2026-12-12)
 
 Boot image `shim/out/xnu/xnu-boot.img` (SHA-256 596860b8...), kernel run 48979901985 (8af98e6, kernel SHA-256 08a37e18...), boot-args `debug=0xc serial=3 cpus=1 keepsyms=1 sweetcpufreq=0`. Loaded with `fastboot boot`, nothing flashed.
