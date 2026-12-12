@@ -2,6 +2,15 @@
 
 ## Active lavender handoff, 2026-12-12
 
+### First XNU boot attempt, build and packaging (Claude, 2026-12-12)
+
+Commit 8af98e6. CI run 48979901985 (sanrobin/ios-lavender) builds the kernel.
+- Kernel: patches 0010/0012 now draw the early console at the lavender splash 0x9d400000, 2340 rows (start.s marker at row 2308). The existing 32 MB Normal-NC block at 0x9c000000 covers the framebuffer (it ends at 0x9dda4a80), so no mapping change. The final-VA console is `SWEET_EARLY_FB_VA + 0x1400000`.
+- ADT: `tools/mkadt.py OUT --lavender`. GIC 0x17a00000/0x17b00000, RAM 0xa4000000+0x5c000000 (below 4 GiB, above ramoops), fb 1080x2340 stride 4320, gold 0x100-0x103, vtimer INTID 19, no /sweet-ufs. Observation: live.dts timer interrupts are <1 1>,<1 2>,<1 3>,<1 0>, so virt is PPI 3 = INTID 19. XNU_PATCH_TRIAGE.md's "PPI 2" is wrong.
+- Loader: shim/xnu_lavender.c + start_xnu.S + loader.c, built by `shim/build_xnu.sh PAYLOAD`. Silver issues CPU_ON for gold 0x100 (Stage 3), then gold does the topaz GICv3 prep (SRE, GICD |= 0x13, waking GICR 0x100-0x103, Group 1, priority 0xa0, timers + SGI1, ICC regs). loader.c then copies the payload from the boot.img ramdisk and jumps with DAIF=0xf. All loader output goes to pstore too.
+- Boot-args: `debug=0xc serial=3 cpus=1 keepsyms=1 sweetcpufreq=0`. sweetcpufreq=0 skips 0094's topaz cpufreq MMIO. Modem, wifi, battery and keys/touch/USB are already off by default (boot-args modem, wifi, sweetbattery and sweethw). With no /sweet-ufs node, root mount is expected to fail: the goal of this boot is XNU console text.
+- Dry run with the dbf4c45 kernel: payload 17.2 MB, boot.img 17.7 MB. ABL placed a 20 MB ramdisk at 0x841FF000 in Stage 0c, below PHYS_BASE.
+
 ### Stage 3 fake-kernel handoff, first on-device result (Claude, 2026-12-12)
 
 One RAM boot of the preflight image after owner approval ("port it and execute it on my phone"). `adb reboot bootloader` from recovery; read-only getvar product = lavender. `fastboot boot` of stage3-boot-gz-ramdisk.img (SHA-256 1c7641d1..., matching preflight): transfer OKAY 0.013 s, boot OKAY 0.144 s. No flash. Owner observed a RED box, then entered recovery. Pulled shim/out/stage3/first-boot.log (26 lines, 867 B, SHA-256 f5c1644394898d913b8feb91852ecc76d496169621258a2243d05b7ddf3d29d4, gitignored). The first automatic pull failed because Git Bash rewrote /sys/... into a Windows path; use MSYS_NO_PATHCONV=1.
