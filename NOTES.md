@@ -1,5 +1,42 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Active lavender handoff, 2026-12-12
+
+Stage 2a awaits the user's recovery pstore log. Base commit 8385919. Existing shim/out/stage2a-boot-gz-ramdisk.img rehashed locally, 536576 bytes, SHA-256 d001669962c2c1c591d6c5828c216e8b760e4ff2685da9a65307777543e76c6b. Planning only this session, no build, CI run or phone command. The Stage 1a verdict fix is already in 5c0716b (shim/stage1a.c:222-224,275-287). The old failure is still visible in stage1a_ramoops.log:68-69.
+
+### Device repository
+
+Use the HackiOS **main** revision [manifest lines 12–21](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/devices/manifest.conf#L12-L21) and its pinned redwood and UEFI revisions. The requested hackios-xnu-kernel name redirects to hakios-xnu-kernel. The [porting guide lines 16–38](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/docs/porting/index.md#L16-L38) gives the planned scaffold command `tools/hakios-device.py new lavender --soc sdm660 --soc-title "Snapdragon 660" --fdt /path/to/live.dtb`. Review the generated values against the phone DT before enabling anything.
+
+- Device layer needs device.conf for identity and measured status, configs/lavender_defconfig including common_defconfig, sdm660.config and lavender.config, soc.args, pull-soc.sh, README and metal.args. Add the firmware collection script and UEFI platform integration when needed. Keep firmware outputs local. Use a new soc/soc.conf and soc/configs/sdm660.config. Validate with `tools/hakios-device.py check lavender`. [Scaffold layout](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/tools/hakios-device.py#L9-L21), [Redwood includes](https://github.com/oosexgang/hakios-sm7325/blob/af52dfba/configs/redwood_defconfig#L4-L7), [architecture lines 40–50](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/docs/concepts/architecture.md#L40-L50).
+- Redwood records cpus=8 bootcpu=7 cpufreq=1 in [device.conf line 14](https://github.com/oosexgang/hakios-sm7325/blob/af52dfba/device.conf#L14). Reading metal.args at that pinned revision returned HTTP 404. The generator actually emits fb_hz=60 fb_threads=3, while the guide gives CPU arguments as an example. [Generator lines 324–328](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/tools/hakios-device.py#L324-L328), [guide lines 101–103](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/docs/porting/index.md#L101-L103).
+
+### Mu platform versus phone DT
+
+| Region | Mu base + length in hex | Phone evidence |
+|---|---|---|
+| GIC distributor | 17a00000 + 10000 | live.dts:2171 |
+| GIC redistributors | 17b00000 + 100000 | live.dts:2171 |
+| Display reservation | 9d400000 + 02400000 | live.dts:16807-16808 gives 9d400000 + 02300000. Preserve reservations and derive usable RAM from the actual boot path. |
+| Kernel, DXE heap | 80000000 + 05800000, 94000000 + 09400000 | Firmware descriptors only. XNU allocation bounds unverified. |
+
+[Mu DDR descriptors lines 6–21](https://github.com/Project-Silicium/Mu-Silicium/blob/08427148/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c#L6-L21), [GIC lines 57–58](https://github.com/Project-Silicium/Mu-Silicium/blob/08427148/Platforms/Xiaomi/lavenderPkg/Library/MemoryMapLib/MemoryMapLib.c#L57-L58). Mu configures 1080 × 2340 at depth 32 ([lavender.dsc lines 52–56](https://github.com/Project-Silicium/Mu-Silicium/blob/08427148/Platforms/Xiaomi/lavenderPkg/lavender.dsc#L52-L56)). The phone DT includes Shenchao NT36672A and BOE TD4320, with Shenchao selected in bootargs (live.dts:15864,15970,16630). Nazgul sets USE_PHYSICAL_TIMER and HAS_PSCI_MEMPROTECT_FAILING_ERRATA to 1 and configures secure/physical timer interrupt numbers 17/18 ([DSC lines 13–23](https://github.com/Project-Silicium/Mu-Silicium/blob/08427148/Silicon/Qualcomm/NazgulPkg/NazgulPkg.dsc.inc#L13-L23), [lines 44–53](https://github.com/Project-Silicium/Mu-Silicium/blob/08427148/Silicon/Qualcomm/NazgulPkg/NazgulPkg.dsc.inc#L44-L53)). Phone timer tuples and frequency are in live.dts:2183-2187. EL1 accessibility, delivery and erratum impact remain unverified.
+
+### Stage 2b proposal
+
+1. After Stage 2a review, run one baseline AArch64 probe image. Wake each Gold sequentially. Log slot, raw MPIDR/MIDR, EL, raw ISAR0/1/2, PFR0/1 and MMFR0–4, recording exceptions per read and a completion marker per core. Distinguish trapped from zero. Compare the four reports before combining them. Gold measurements to match are in stage1a_ramoops.log:9-49 and stage1b_ramoops.log:21-32.
+2. Decode Atomic (LSE), DP (dot product), FP and AdvSIMD (scalar/vector FP16 separately), address/generic authentication fields and BT (BTI), plus TGran16. Retain raw values and flag reserved encodings. [Linux architectural encodings, PFR](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/tools/sysreg#L862-L1006), [ISAR and MMFR](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/tools/sysreg#L1306-L1833).
+3. Target plain arm64. The reference extractor expects iPhone10,3/10,6 build 20F66 and identifies the arm64 shared cache ([unpack.sh lines 8–19](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/sysimage/unpack.sh#L8-L19)). Verify the user's IPSW hash/build, Mach-O CPU subtypes, cache UUID and subcache set. Disassemble executable ranges of launchd, dyld and libSystem plus startup dependencies. Record each candidate instruction's bytes, image, symbol/offset, feature, and guard or reachable caller. Check authenticated pointers/fixups as well as opcodes. Separate hint-compatible encodings and guarded fast paths from mandatory instructions. A mnemonic count alone cannot establish reachability.
+4. No-go for the unmodified image if a mandatory startup path requires an unsupported instruction or pointer ABI. Conditional go for a ramdisk trial if required paths fit all four Gold cores and all flagged alternatives have verified fallbacks. Incomplete disassembly, unresolved dispatch, missing subcaches or missing core reports keep the verdict open. No ISA verdict this session.
+
+### Stage 3 proposal
+
+Use the existing RAM shim first. Redwood converts a single-digit bootcpu to an MPIDR by shifting, enumerates secondaries the same way and writes their affinities into the ADT ([loader.c lines 3016–3017](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/xnuloader/loader.c#L3016-L3017), [lines 3364–3406](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/xnuloader/loader.c#L3364-L3406)). A CPU count of four cannot select lavender's two-level affinity layout. Plan an explicit logical-ID to MPIDR table for 0x100–0x103, shared by handoff, ADT construction and secondary startup. Park Silver after publishing the handoff. Start XNU on 0x100 first. Admit the other three only after validating their affinities and per-core interrupt delivery. Stage 1b provides a single-core 16 KB translation result (stage1b_ramoops.log:21-37).
+
+Validate nonoverlap of payload, kernel, ADT, boot arguments, ramdisk, shim, stacks, firmware reservations, splash and pstore against the live map. Validate framebuffer stride and accessible extent separately. Use Stage 2a results to choose timer and GIC access, then prove one actual interrupt with acknowledge and EOI before relying on timer delivery. Persist milestones from Silver handoff, Gold entry, XNU entry and first kernel print, with matching framebuffer text. Accept Stage 3 only on XNU-origin text from both outputs. Keep storage drivers out of this stage. Upstream documents a default end-of-run partition log write ([architecture lines 53–59](https://github.com/oosexgang/hakios-xnu-kernel/blob/63fc2b463/docs/concepts/architecture.md#L53-L59)). Any later UEFI integration must use RAM/pstore logging.
+
+Next input is the complete Stage 2a console-ramoops-0. Compare individual reads and fault/timeout records with live.dts:2169-2187 before interpreting the summary (shim/stage2a.c:894-923,980-983). Backup checksum comparison, IPSW inventory, pmOS panel matching, actual interrupt delivery and XNU entry remain unverified.
+
 ## Agent handoff / active work (2026-11-08, latest)
 
 ### >>> UPDATE 2026-11-08 (MILESTONE): Stage 2a Diagnostic Shim Implemented & Compiled (GICv3 & Architectural Timers) <<<
