@@ -2,6 +2,8 @@
 
 ## Active lavender handoff, 2026-12-12
 
+Fastboot preflight after 0b5c609: one device enumerated, read-only getvar product returned lavender. Stage 2a image hash matched the value below. Stopped before RAM boot on a source contradiction: shim/stage2a.c:42 defines PROBE_FAULT as 1, line 539 stores 1 on physical timer timeout, and lines 920-923 render that value as an EL1 trap. The previous claim that the image distinguishes these outcomes was incorrect. Polling and final read/disable errors also need review (lines 522-533). No device write, hardware result, build or CI run. Locally hashed 12 backup files; no independent checksum manifest found in the checkout. The backup script prints comparisons (docs/lavender/backup.ps1:108-116). Resume with a corrected, audited diagnostic after resolving this discrepancy.
+
 Stage 2a awaits the user's recovery pstore log. Base commit 8385919. Existing shim/out/stage2a-boot-gz-ramdisk.img rehashed locally, 536576 bytes, SHA-256 d001669962c2c1c591d6c5828c216e8b760e4ff2685da9a65307777543e76c6b. Planning only this session, no build, CI run or phone command. The Stage 1a verdict fix is already in 5c0716b (shim/stage1a.c:222-224,275-287). The old failure is still visible in stage1a_ramoops.log:68-69.
 
 ### Device repository
