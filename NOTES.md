@@ -48,6 +48,8 @@ Kernel requirements that follow (inputs for later stages, not started):
 3. `USER_TIMEBASE` must select plain `cntvct_el0` (or 0 for the syscall fallback), with `CNTKCTL_EL1.EL0VCTEN=1`.
 4. EL0 undefined-instruction emulation is needed for LSE CAS/CASA/CASL/CASAL (W/X), ideally all LSE. It must run on the user address with an LL/SC loop and proper ordering and fault handling. This costs a trap on malloc hot paths: acceptable for bring-up. Patching libsystem_malloc is the alternative.
 
+CORRECTION (same day): requirement 4 already exists. xnu/patches/0081-topaz-armv8.0-no-lse-no-pan.patch emulates EL0 LSE (LD<op>, SWP, CAS; CASP excluded) and LDAPR with LDAXR/STLXR on the user address in `handle_uncategorized` (sleh.c hunk at patch lines 145-240). It also builds XNU for cortex-a53, rewrites the commpage PFZ `casa` and drops PAN. It came in topaz commit d3d155b (2026-10-18); topaz (ARMv8.0 A73/A53, same 20H392 userland) then booted iOS standalone (90 later topaz commits, RECOVERY.md "iOS boots standalone from boot_b"). It is triaged REQUIRED for lavender (docs/lavender/XNU_PATCH_TRIAGE.md:68). The owner chose "patch libsystem_malloc" before this was surfaced; the choice is pending re-confirmation. Patching the cache would need trampolines (an LL/SC loop does not fit the 1-instruction `cas` slot), free executable space in the cache, and recomputed subcache page hashes.
+
 Open: whether stock XNU's commpage capability init derives these bits from the ID registers on this core is unverified. Reachability of the 2 platform sites is unresolved. Code outside launchd, dyld and /usr/lib/system was not audited.
 
 ### Stage 2a on-device
