@@ -1,0 +1,50 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2053,6 +2053,13 @@
+ 	} else {
+ 		__builtin_arm_wsr64("CNTV_TVAL_EL0", (uint64_t)dec_value);
+ 	}
++#if defined(SWEET)
++	/* lavender bring-up: long deadlines armed, in ticks (pe_serial.c pstore) */
++	if (dec_value > 9600000) {
++		extern void sweet_pstore_note(char tag, uint32_t v);
++		sweet_pstore_note('P', dec_value);
++	}
++#endif
+ }
+ 
+ /**
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -803,11 +803,29 @@
+ 	}
+ }
+ 
++/* "<tag value>" record, e.g. P = long decrementer armed (rtclock.c setPop) */
++void sweet_pstore_note(char tag, uint32_t v);
++void
++sweet_pstore_note(char tag, uint32_t v)
++{
++	pstore_putc('<');
++	pstore_putc((uint8_t)tag);
++	pstore_hex(v);
++	pstore_putc('>');
++}
++
+ void sweet_pstore_irq(uint32_t intid);
+ void
+ sweet_pstore_irq(uint32_t intid)
+ {
+ 	static uint32_t n;
++	static uint64_t last;
++	uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
++	/* G = an IRQ after more than 0.5 s without any: did a long wakeup fire? */
++	if (last && now - last > 9600000) {
++		sweet_pstore_note('G', (uint32_t)((now - last) / 19200));	/* ms */
++	}
++	last = now;
+ 	n++;
+ 	if (n <= 32) {
+ 		pstore_putc('<');
