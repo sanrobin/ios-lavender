@@ -175,6 +175,9 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('virtual-timer-intid', u32(QEMU_VTIMER_INTID if qemu else VTIMER_INTID)),
         ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
     ])
+    # lavender: no wlan/disp0. AppleCLCD::start (disp0) reads the SM6225
+    # DSI/MDP at 0x05e94000/0x05e05000 and writes INTF1 0x05e6b000; on SDM660
+    # that hangs the boot (first XNU boots stopped at a varying IOKit line).
     arm_io = node('arm-io', [
         ph(),
         ('device_type', cstr('sweet-io')),
@@ -208,6 +211,9 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
             ('canvas-width', u32(1080 if native else 1125)),
             ('canvas-height', u32(2400 if native else 2436)),
         ])])
+    if lavender:
+        arm_io.children = [c for c in arm_io.children
+                           if c.props[0][2] not in (cstr('wlan'), cstr('disp0'))]
 
     fbcon = node('sweet-fbcon', [
         ph(),

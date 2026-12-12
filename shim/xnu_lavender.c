@@ -75,6 +75,46 @@ static void gicr_prepare(uint32_t aff)
 	con_hex2("GICR", "aff=", aff, "waker=", rd32(r + GICR_WAKER));
 }
 
+/*
+ * Timer interrupt path probe, polled with DAIF masked (no vectors needed):
+ * arm the timer 1 ms ahead, then look at the timer ISTATUS, the
+ * redistributor pending bit, the CPU interface's highest pending Group 1
+ * INTID, and finally acknowledge it (IAR1) and EOI. phys=0: CNTV (INTID 19),
+ * phys=1: CNTP (INTID 18).
+ */
+static void timer_probe(int phys)
+{
+	uintptr_t r = gicr_for(0x100);
+	uint64_t f = rsr("cntfrq_el0");
+	uint64_t t0 = phys ? rsr("cntpct_el0") : rsr("cntvct_el0");
+	if (phys) {
+		wsr("cntp_cval_el0", t0 + f / 1000);
+		wsr("cntp_ctl_el0", 1);
+	} else {
+		wsr("cntv_cval_el0", t0 + f / 1000);
+		wsr("cntv_ctl_el0", 1);
+	}
+	__asm__ volatile("isb");
+	uint64_t end = t0 + f / 50, now, ctl;
+	do {
+		now = phys ? rsr("cntpct_el0") : rsr("cntvct_el0");
+	} while (now < end);
+	ctl = phys ? rsr("cntp_ctl_el0") : rsr("cntv_ctl_el0");
+	uint32_t pend = r ? rd32(r + GICR_SGI + 0x200) : 0;	/* ISPENDR0 */
+	uint64_t hppir = rsr("S3_0_C12_C12_2");		/* ICC_HPPIR1_EL1 */
+	uint64_t iar = rsr("S3_0_C12_C12_0");		/* ICC_IAR1_EL1 */
+	if (phys)
+		wsr("cntp_ctl_el0", 2);	/* masked, disabled */
+	else
+		wsr("cntv_ctl_el0", 2);
+	__asm__ volatile("isb");
+	if ((iar & 0xffffff) < 1020)
+		wsr("S3_0_C12_C12_1", iar);			/* ICC_EOIR1_EL1 */
+	__asm__ volatile("isb");
+	con_hex2(phys ? "CNTP" : "CNTV", "ctl=", ctl, "pend=", pend);
+	con_hex2(phys ? "CNTP" : "CNTV", "hppir=", hppir, "iar=", iar);
+}
+
 void gold_main(void)
 {
 	for (uint64_t i = 0; i < 100000000 && !silver_done; i++)
@@ -104,6 +144,10 @@ void gold_main(void)
 	} else {
 		con_str("GIC", "no sysreg interface; xnu will not get interrupts");
 	}
+	con_hex2("ICC", "pmr=", rsr("icc_pmr_el1"), "igrpen1=", rsr("icc_igrpen1_el1"));
+	con_hex2("CNT", "frq=", rsr("cntfrq_el0"), "kctl=", rsr("cntkctl_el1"));
+	timer_probe(0);
+	timer_probe(1);
 	con_skip();
 	con_str("LOADER", loader_boot(gold_dtb));	/* returns only on error */
 	for (;;)
