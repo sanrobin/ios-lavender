@@ -2,6 +2,14 @@
 
 ## Active lavender handoff, 2026-12-12
 
+### First XNU boot on lavender, result (Claude, 2026-12-12)
+
+Boot image `shim/out/xnu/xnu-boot.img` (SHA-256 596860b8...), kernel run 48979901985 (8af98e6, kernel SHA-256 08a37e18...), boot-args `debug=0xc serial=3 cpus=1 keepsyms=1 sweetcpufreq=0`. Loaded with `fastboot boot`, nothing flashed.
+- Loader log `shim/out/xnu/first-boot.log` (pstore): INITRD 0x8459B000-0x855FEC60, CPU_ON 0, gold MPIDR 0x80000100 DAIF 0x3C0, TG16 1, ICC_SRE 1, GICD_CTLR 0 -> 0x12 (bit 0 is RES0 in the NS view), GICR 0x100-0x103 awake. PHYS 0xA4000000/0x5C000000, VIRT 0xFFFFFE0006000000, ENTRY 0xFFFFFE00074B6488, 10 segments, end 0xA657C000, boot_args PA 0xA6580000, jump PA 0xA54B6488.
+- Screen (reported by the user): green bar. Last line shown: `MAC Framework successfully initialized` / `using 1835 buffer headers and 1835 cluster IO buffer headers`. **XNU ran start.s, VM, the scheduler and early bsd_init on SDM660 gold.**
+- The next call is bsd_init.c:688 `IOKitInitializeTime()`. It waits 30 s for an "IORTC" resource that nothing publishes on this port, then continues. Not yet known: whether the user waited past 30 s. If it never continues, the timer interrupt (vtimer INTID 19) is the suspect.
+- Next: patch 0141 (a27c99a, CI run 48981403571) mirrors the fbcon console into the ramoops zone (ADT `sweet-pstore` 0xa0000000/0x200000), so every boot's XNU log can be pulled from recovery.
+
 ### First XNU boot attempt, build and packaging (Claude, 2026-12-12)
 
 Commit 8af98e6. CI run 48979901985 (sanrobin/ios-lavender) builds the kernel.
