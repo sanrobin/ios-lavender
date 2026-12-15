@@ -2,10 +2,16 @@
 
 ## Active lavender handoff, 2026-12-15
 
-### Boot 13 dispatched, awaiting recovery capture
+### Boot 14 dispatched with a RAM root, awaiting recovery capture
+
+- Boot 13 (loader commit `a4505b1`) recovery capture `shim/out/xnu/thirteenth-boot.log`, 10,255 bytes, SHA-256 `865aaf05a177bfbfe51ab5efe8f7528c663c8a83909718c257879b3eab645341`. Starts at the loader banner. BSD called setconf; virtual timer IRQ samples 108/208/308. Last recorded line was SWEET HID touch registration. No root device or panic recorded. Display endpoint and elapsed time before recovery unverified.
+- Boot 14 uses the same kernel (local scratchpad `k0f20b3f/kernel.development.sweet`, original CI 48987447869). Rebuilding the previous payload from this kernel and the extracted ADT reproduced the boot 13 payload byte for byte. Compiled existing `tools/sweet-init.S` with clang targeting arm64-apple-ios16.0, wrapped with `tools/mkinit.py` and packed with `tools/mkpayload.py --ramdisk`. Only boot argument added was `rd=md0`. RAMDisk PA 0xa657c000, reserved length 0x8000. This tests the kernel's mockfs/PID 1 path.
+- Image SHA-256 `1e14ecad86b22440cc989d5da646f5f26c4a08b6f40e76a030e7590daf2e3b52`; lavender fastboot transfer OKAY 0.402 s, boot OKAY 0.146 s. Boot 13 image retained in `shim/out/xnu/boot13.img`. On return to recovery, pull the console to `shim/out/xnu/fourteenth-boot.log`, then check for md0 registration, root selection and PID 1 output.
+
+### Boot 13 build
 
 - Loader initializes the ramoops header before its first console write. Built locally with both diagnostic flags unset, using the byte-for-byte boot 12 ramdisk (17,185,840 bytes, SHA-256 `bdbd82a92643c154dc7b65ddc1aeeae84ea491c7af2af7db4b74548bcad03b38`). No new kernel CI run. Boot 12 image retained locally as `shim/out/xnu/boot12-heartbeat.img`.
-- Boot 13 image `shim/out/xnu/xnu-boot.img`, SHA-256 `8cadb4afee7ded9b18ff792b8314d9cf0320a6bd13ab16d7ebc24baf9d387f4a`. Fastboot product lavender, temporary boot transfer OKAY 0.473 s, boot OKAY 0.144 s. Owner asked to observe the last line and return to recovery after two minutes of stable display. Pull console-ramoops-0 to `shim/out/xnu/thirteenth-boot.log` before another reboot and compare with the screen. Kernel outcome pending.
+- Boot 13 image SHA-256 `8cadb4afee7ded9b18ff792b8314d9cf0320a6bd13ab16d7ebc24baf9d387f4a`. Fastboot product lavender, temporary boot transfer OKAY 0.473 s, boot OKAY 0.144 s.
 
 ### Boot 12 completed the 120-second heartbeat; recovery console reached capacity
 
