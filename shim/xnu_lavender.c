@@ -55,6 +55,40 @@ static uintptr_t gicr_for(uint32_t aff)
 	return 0;
 }
 
+#ifdef SILVER_TRACE
+/* Reserve rows before CPU_ON. Silver edits only these bytes after handoff,
+ * leaving the append cursor and the framebuffer exclusively to Gold. */
+static const char trace_row[] = "........ ........ ........ ........ ........\n";
+static const unsigned trace_secs[] = {1, 5, 15, 30, 60, 120};
+
+static void trace_hex(volatile uint8_t *dst, uint32_t value)
+{
+	for (int i = 7; i >= 0; i--) {
+		dst[i] = "0123456789abcdef"[value & 15];
+		value >>= 4;
+	}
+}
+
+static void silver_trace(uint32_t offset)
+{
+	uintptr_t r = gicr_for(0x100);
+	uint64_t start = rsr("cntvct_el0"), freq = rsr("cntfrq_el0");
+	if (!r || !freq)
+		return;
+	for (unsigned i = 0; i < sizeof(trace_secs) / sizeof(trace_secs[0]); i++) {
+		while (rsr("cntvct_el0") - start < freq * trace_secs[i])
+			;
+		volatile uint8_t *row = pstore_data() + offset + i * (sizeof(trace_row) - 1);
+		trace_hex(row + 9, pstore_length());
+		trace_hex(row + 18, rd32(r + GICR_ISENABLER0));
+		trace_hex(row + 27, rd32(r + GICR_SGI + 0x200)); /* ISPENDR0 */
+		trace_hex(row + 36, rd32(r + GICR_SGI + 0x300)); /* ISACTIVER0 */
+		trace_hex(row, trace_secs[i]);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+}
+#endif
+
 /* Wake one redistributor, SGIs/PPIs to Group 1 at priority 0xa0, timers + SGI1 on. */
 static void gicr_prepare(uint32_t aff)
 {
@@ -200,6 +234,12 @@ void gold_main(void)
 void xnu_main(uint64_t dtb)
 {
 	pstore_init();
+#ifdef SILVER_TRACE
+	pstore_write("SILVER samples (hex): seconds console_bytes gold_enable gold_pending gold_active\n");
+	uint32_t trace_offset = pstore_length();
+	for (unsigned i = 0; i < sizeof(trace_secs) / sizeof(trace_secs[0]); i++)
+		pstore_write(trace_row);
+#endif
 	con_init(4);
 	con_clear(0x00202020);
 	con_str("LAVENDER", "xnu loader");
@@ -216,6 +256,10 @@ void xnu_main(uint64_t dtb)
 	__asm__ volatile("dsb sy" ::: "memory");
 	silver_done = 1;
 	__asm__ volatile("dsb sy; sev" ::: "memory");
+#ifdef SILVER_TRACE
+	if (!r)
+		silver_trace(trace_offset);
+#endif
 	for (;;)	/* parked; gold owns the console from here */
 		__asm__ volatile("wfi");
 }

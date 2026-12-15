@@ -53,6 +53,16 @@ struct persistent_ram_buffer {
 
 #define RAM_SIG		0x43474244U	/* "DBGC" in little-endian */
 
+uint32_t pstore_length(void)
+{
+	return ((volatile struct persistent_ram_buffer *)PSTORE_BASE)->size;
+}
+
+volatile uint8_t *pstore_data(void)
+{
+	return ((volatile struct persistent_ram_buffer *)PSTORE_BASE)->data;
+}
+
 void pstore_init(void)
 {
 	volatile struct persistent_ram_buffer *buf = (volatile struct persistent_ram_buffer *)PSTORE_BASE;

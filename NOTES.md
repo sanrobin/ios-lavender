@@ -2,7 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
-### Boot 14 dispatched with a RAM root, awaiting recovery capture
+### Boot 15 dispatched with independent Silver samples
+
+- Boot 14 recovery log `shim/out/xnu/fourteenth-boot.log`, 6,217 bytes, SHA-256 `4fb6e9a0f4b8cadfe42239ca186573d313906a7fc58c3ad771f82d36a15cc3af`. Loader copied 11 segments, kernel enumerated the RAMDisk property, seven virtual timer IRQ tags appear, last line is touch registration. No md0 or PID 1 output. Owner confirmed manual Power + Volume Up; recovery PMIC SID0 reports long power key. No evidence of a spontaneous reboot.
+- Boot 15 keeps the boot 14 payload and adds `LOADER_DEFS=-DSILVER_TRACE`. Silver samples Gold 0x100's GICR enable/pending/active masks and current pstore byte count 1, 5, 15, 30, 60, 120 seconds after Silver releases Gold. Reserved fixed-width rows are hex. Bit 19 = virtual timer. Silver leaves the XNU console append cursor alone. Missing rows can also mean the reset happened early or the sampler stopped.
+- Image SHA-256 `5484719cac083c44818ea4890c2d55d7dffd8f13212f9d83656e22537ec78540`, boot 14 saved as `shim/out/xnu/boot14.img`. Fastboot product lavender, transfer OKAY 0.396 s, boot OKAY 0.144 s. Waiting for owner to return to recovery after 130 seconds and collect `shim/out/xnu/fifteenth-boot.log`. No new CI.
+
+### Boot 14 RAM root and boot 13 result
 
 - Boot 13 (loader commit `a4505b1`) recovery capture `shim/out/xnu/thirteenth-boot.log`, 10,255 bytes, SHA-256 `865aaf05a177bfbfe51ab5efe8f7528c663c8a83909718c257879b3eab645341`. Starts at the loader banner. BSD called setconf; virtual timer IRQ samples 108/208/308. Last recorded line was SWEET HID touch registration. No root device or panic recorded. Display endpoint and elapsed time before recovery unverified.
 - Boot 14 uses the same kernel (local scratchpad `k0f20b3f/kernel.development.sweet`, original CI 48987447869). Rebuilding the previous payload from this kernel and the extracted ADT reproduced the boot 13 payload byte for byte. Compiled existing `tools/sweet-init.S` with clang targeting arm64-apple-ios16.0, wrapped with `tools/mkinit.py` and packed with `tools/mkpayload.py --ramdisk`. Only boot argument added was `rd=md0`. RAMDisk PA 0xa657c000, reserved length 0x8000. This tests the kernel's mockfs/PID 1 path.

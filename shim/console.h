@@ -51,3 +51,5 @@ void clean_and_invalidate_range(uintptr_t start, uintptr_t end);
 /* Ramoops / pstore mirroring functions */
 void pstore_init(void);
 void pstore_write(const char *s);
+uint32_t pstore_length(void);
+volatile uint8_t *pstore_data(void);
