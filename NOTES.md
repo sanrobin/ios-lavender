@@ -2,7 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
-### Boot 15 dispatched with independent Silver samples
+### Boot 16 idle-path comparison in progress
+
+- Boot 15 log `shim/out/xnu/fifteenth-boot.log`, 8,424 bytes, SHA-256 `67cb418e8afd0e985c4b440f7b1a209fcc1955ecfec2f5a8a2b7042f626684a8`. All Silver samples through 120 s survived. At 1/5 s the console length was 0x30c/0x4be; from 15 through 120 s all four samples read length 0x20e8, enabled 0x80002, pending 0x40280000, active 0. Final line bsd_init calling setconf. Gold's vtimer INTID 19 was pending and enabled at each late sample. Silver kept running. Snapshots alone do not identify Gold's PC, interrupt mask, or the state between samples.
+- Boot 16 is identical to boot 15 except for adding `jtag=1` (verified packed payload equality outside the command-line field). In xnu-8796 osfmk/arm64/cpu.c this disables `idle_enable`, taking the early Idle_load_context() branch before timer/WFE idle handling. Boot 15 image archived as `shim/out/xnu/boot15.img`. Boot 16 image SHA-256 `d832237116a195b7f25e370a2baecd9dabdf5c780ba47a2ad931c7b2823f8912`. Temporary boot transfer OKAY 0.451 s, boot OKAY 0.144 s. Awaiting 130-second observation and recovery capture. No flash or new CI.
+
+### Boot 15 independent Silver sampler
 
 - Boot 14 recovery log `shim/out/xnu/fourteenth-boot.log`, 6,217 bytes, SHA-256 `4fb6e9a0f4b8cadfe42239ca186573d313906a7fc58c3ad771f82d36a15cc3af`. Loader copied 11 segments, kernel enumerated the RAMDisk property, seven virtual timer IRQ tags appear, last line is touch registration. No md0 or PID 1 output. Owner confirmed manual Power + Volume Up; recovery PMIC SID0 reports long power key. No evidence of a spontaneous reboot.
 - Boot 15 keeps the boot 14 payload and adds `LOADER_DEFS=-DSILVER_TRACE`. Silver samples Gold 0x100's GICR enable/pending/active masks and current pstore byte count 1, 5, 15, 30, 60, 120 seconds after Silver releases Gold. Reserved fixed-width rows are hex. Bit 19 = virtual timer. Silver leaves the XNU console append cursor alone. Missing rows can also mean the reset happened early or the sampler stopped.
