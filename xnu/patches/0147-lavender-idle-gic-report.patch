@@ -1,0 +1,60 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -368,6 +368,36 @@
+ 	return isr_value != 0;
+ }
+ 
++#if defined(SWEET)
++/*
++ * lavender bring-up: the boot stalls when the system first goes idle, with
++ * Gold's vtimer pending+enabled at the GIC but never taken. Report Gold's own
++ * view at most once a second, from idle entry ('W') and from inside the
++ * masked WFE poll below ('L'): seconds, DAIF, ISR_EL1, ICC_RPR, ICC_HPPIR1,
++ * ICC_PMR, ICC_IGRPEN1, CNTV_CTL and CVAL-CNT (low 32 bits).
++ */
++extern void sweet_pstore_note(char tag, uint32_t v);
++static void
++sweet_idle_report(char where)
++{
++	static uint64_t last;
++	uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
++	if (last && now - last < 19200000ULL) {
++		return;
++	}
++	last = now;
++	sweet_pstore_note(where, (uint32_t)(now / 19200000ULL));
++	sweet_pstore_note('d', (uint32_t)__builtin_arm_rsr64("DAIF"));
++	sweet_pstore_note('i', (uint32_t)__builtin_arm_rsr64("ISR_EL1"));
++	sweet_pstore_note('r', (uint32_t)__builtin_arm_rsr64("S3_0_C12_C11_3"));	/* ICC_RPR_EL1 */
++	sweet_pstore_note('h', (uint32_t)__builtin_arm_rsr64("S3_0_C12_C12_2"));	/* ICC_HPPIR1_EL1 */
++	sweet_pstore_note('m', (uint32_t)__builtin_arm_rsr64("S3_0_C4_C6_0"));	/* ICC_PMR_EL1 */
++	sweet_pstore_note('g', (uint32_t)__builtin_arm_rsr64("S3_0_C12_C12_7"));	/* ICC_IGRPEN1_EL1 */
++	sweet_pstore_note('v', (uint32_t)__builtin_arm_rsr64("CNTV_CTL_EL0"));
++	sweet_pstore_note('c', (uint32_t)(__builtin_arm_rsr64("CNTV_CVAL_EL0") - now));
++}
++#endif
++
+ static bool
+ cpu_proximate_timer(void)
+ {
+@@ -418,6 +448,9 @@
+ 	}
+ 
+ 	while ((ipending = (cpu_interrupt_is_pending())) == false) {
++#if defined(SWEET)
++		sweet_idle_report('L');
++#endif
+ 		if (unmask) {
+ 			/* If WFE was issued with IRQs unmasked, an
+ 			 * interrupt may have been processed.
+@@ -488,6 +521,9 @@
+ 	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
+ 	bool idle_disallowed = false;
+ 
++#if defined(SWEET)
++	sweet_idle_report('W');
++#endif
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
