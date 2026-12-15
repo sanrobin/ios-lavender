@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 18 result: Gold debug block unreachable; 0147 build (Claude, 2026-12-15)
+
+- Boot 18 capture `shim/out/xnu/eighteenth-boot.log`, 11,941 bytes. **All six GOLD PC rows stayed unfilled ("........")**: Silver's first read of 0x7c10000 (EDPRSR) never returned, so the external debug APB is not usable from the non-secure world on this phone. XNU stalled exactly as in boot 17 (`<R1> <R2>`, no R3, last line `bsd_init: calling setconf`). Drop PC_TRACE.
+- Reading cpu.c: when idle is entered with a proximate timer (`cpu_proximate_timer()` = `!SetIdlePop()`), `cpu_idle` calls `wfe_to_deadline_or_interrupt(cid, ~0ULL, ..., false)` (`idle_proximate_timer_wfe` = 1). It spins with IRQs masked until `ISR_EL1 != 0`. With the vtimer pending+enabled at GICR, this loops forever only if the CPU interface stops signalling it (ISR.I = 0: RPR/PMR/IGRPEN1/priority). This is a guess until measured.
+- Patch 0147 (main e2d2156; CI branch `lavender-irq-trace` c12fcf6; run 49592899865). Gold logs to pstore at most once a second, from cpu_idle entry `<W s>` and inside that WFE poll `<L s>`: `<d DAIF> <i ISR_EL1> <r ICC_RPR> <h ICC_HPPIR1> <m ICC_PMR> <g ICC_IGRPEN1> <v CNTV_CTL> <c CVAL-CNT>`. Run 49592783727 (dispatched by mistake on 4cb127b, without 0147) was cancelled.
+- Plan for boot 19: boot 17 args (payload17 cmdline) with the 0147 kernel, loader without PC_TRACE.
+
 ### Boot 17 result and boot 18 (Gold PC sampling) (Claude, 2026-12-15)
 
 - Boot 17 capture `shim/out/xnu/seventeenth-boot.log`, 13,969 bytes, SHA-256 `55647f7f974d1918628bc3a11f554e63c57ccef0ff28490aa09ab37e01da52e0`. 333 `<C>` PC records, `<R1>` (root selection entered) and `<R2>` (entering the 30 s IOBSD waitForMatchingService). **No `<R3>`: the wait never returns.** No `<X>` (no panic). The console ends `bsd_init: calling setconf` ... `SWEET HID: touch registered`.
