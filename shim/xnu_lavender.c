@@ -35,6 +35,7 @@ static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; 
 static inline void wr8(uintptr_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
 
 extern char gold_entry[];
+extern char sev_pump[];
 int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 void gold_main(void);
 void xnu_main(uint64_t dtb);
@@ -171,6 +172,25 @@ void gold_main(void)
 	con_hex2("CNT", "frq=", rsr("cntfrq_el0"), "kctl=", rsr("cntkctl_el1"));
 	timer_probe(0);
 	timer_probe(1);
+#ifdef SEV_PUMP
+	/* WFE test (boot 11: no change): gold 0x101 sends SEV every ~1 ms. */
+	con_hex("SEV PUMP", (uint64_t)psci_cpu_on(0x101, (uintptr_t)sev_pump, 0));
+#endif
+#ifdef HEARTBEAT_S
+	/*
+	 * Does something outside the normal world (watchdog bark, hypervisor)
+	 * stop this core after a fixed time? Spin with DAIF masked and log a
+	 * line to pstore every second; xnu only starts after the last one.
+	 */
+	{
+		uint64_t f = rsr("cntfrq_el0"), t0 = rsr("cntvct_el0");
+		for (uint64_t sec = 1; sec <= HEARTBEAT_S; sec++) {
+			while (rsr("cntvct_el0") < t0 + sec * f)
+				;
+			con_hex2("HB", "s=", sec, "isr=", rsr("isr_el1"));
+		}
+	}
+#endif
 	con_skip();
 	con_str("LOADER", loader_boot(gold_dtb));	/* returns only on error */
 	for (;;)

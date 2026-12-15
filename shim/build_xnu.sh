@@ -16,7 +16,7 @@ flags=(-O2 -Wall -Wextra -Werror -march=armv8-a -mgeneral-regs-only -mstrict-ali
 objs=()
 for src in start_xnu.S xnu_lavender.c loader.c console.c fdt.c; do
     obj="$out/${src%.*}.o"
-    "${prefix}gcc" "${flags[@]}" -c "$src" -o "$obj"
+    "${prefix}gcc" "${flags[@]}" ${LOADER_DEFS:-} -c "$src" -o "$obj"
     objs+=("$obj")
 done
 "${prefix}readelf" -r "${objs[@]}" > "$out/relocations.txt"

@@ -40,6 +40,23 @@ gold_entry:
 	bl gold_main
 	b park
 
+/*
+ * Diagnostic SEV pump for gold 0x101 (xnu runs with cpus=1 and never touches
+ * it): about every 1 ms (19200 ticks) send SEV, waking any core stuck in WFE.
+ * No stack, no memory accesses; runs from loader memory below PHYS_BASE.
+ */
+.global sev_pump
+sev_pump:
+	msr daifset, #0xf
+	mov x3, #19200
+1:	mrs x1, cntvct_el0
+	add x1, x1, x3
+2:	mrs x2, cntvct_el0
+	cmp x2, x1
+	b.lo 2b
+	sev
+	b 1b
+
 /* int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context) */
 .global psci_cpu_on
 psci_cpu_on:

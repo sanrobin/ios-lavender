@@ -1,6 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
-## Active lavender handoff, 2026-12-12
+## Active lavender handoff, 2026-12-15
+
+### Boot 12 completed the 120-second heartbeat; recovery console reached capacity
+
+- Recovery ADB identified the phone as `lavender`. Before rebooting, pulled `/sys/fs/pstore/console-ramoops-0` to `shim/out/xnu/pre-heartbeat-20261215.raw` (2,097,140 bytes, SHA-256 `8f25dc1c7747fe2473bb204031875ddae9503abcff91e9ea2669eabad453b954`). The file already contained boot 12. No new boot or flash was issued on Dec 15. The local heartbeat image hashes to `b5439ce2b6f40105fca3a7c3d16fd3c5a56f6c17d1d402a82f6bfa756b91a319`.
+- Saved the contiguous loader/XNU portion as `shim/out/xnu/twelfth-boot.log` (8,286 bytes, SHA-256 `00f19b5b29b78d4105c14ad6637d9ca46f4db99e2a8ff9ae7e9b3023334e3590`). Verified every heartbeat from 1 through 120 in sequence on Gold 0x100, all ISR samples zero. The loader jumped to XNU, which logged VM bootstrap and ATM initialization. This run excludes a fixed halt within the first 120 seconds in the masked loader loop. It leaves behavior after XNU entry open.
+- The raw console is exactly the 2 MiB zone minus its 12-byte header. Older Linux output occupies all but the last 8,286 bytes. The final bytes are `Long logs support configured: size: 1`, mid-line. The loader's `xnu_main` omits `pstore_init()`; both the loader writer and patch 0141 stop appending at capacity. Treat the end of boot 12 as a full log. XNU's subsequent progress is unknown.
+- Boots 10 and 11 are saved in `shim/out/xnu/tenth-boot.log` and `eleventh-boot.log`. Boot 10 logged stf0 and platform expert registration. Boot 11 logged a successful CPU_ON for the SEV pump and ended at touch registration. There is no independent confirmation of continued SEV delivery. Kernel trace patch 0145 was built under commit `0f20b3f`, run 48987447869. The SEV and heartbeat probes are loader-only build options (`LOADER_DEFS=-DSEV_PUMP` or `-DHEARTBEAT_S=120`). No new kernel CI run for this handoff.
+- Next experiment: call the existing `pstore_init()` once at the start of `xnu_main` before any console write. The previous recovery console has been saved. Rebuild with the same payload, omit both optional probes, and RAM-boot once. After returning to recovery, compare the framebuffer's last line with the fresh pstore tail and check the recovered length against capacity before diagnosing a CPU halt.
 
 ### XNU boots 7-9 on lavender (Claude, 2026-12-12)
 
