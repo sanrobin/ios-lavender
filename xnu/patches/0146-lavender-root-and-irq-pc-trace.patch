@@ -1,0 +1,109 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1928,7 +1928,7 @@
+ #if defined(SWEET)
+ /* lavender bring-up: IRQs taken per kind (timer, IPI, other); IOKitInitializeTime prints them */
+ volatile uint32_t sweet_irq_count[3];
+-extern void sweet_pstore_irq(uint32_t intid);
++extern void sweet_pstore_irq(uint32_t intid, uint32_t pc);
+ #endif
+ 
+ void
+@@ -1948,7 +1948,7 @@
+ 	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+ 	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
+ 
+-	sweet_pstore_irq(intid);
++	sweet_pstore_irq(intid, (uint32_t)get_saved_state_pc(state));
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+ 	}
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -814,9 +814,11 @@
+ 	pstore_putc('>');
+ }
+ 
+-void sweet_pstore_irq(uint32_t intid);
++static uint32_t pstore_irq_pc;
++
++void sweet_pstore_irq(uint32_t intid, uint32_t pc);
+ void
+-sweet_pstore_irq(uint32_t intid)
++sweet_pstore_irq(uint32_t intid, uint32_t pc)
+ {
+ 	static uint32_t n;
+ 	static uint64_t last;
+@@ -827,6 +829,9 @@
+ 	}
+ 	last = now;
+ 	n++;
++	if (pstore_irq_pc && n <= 2048) {
++		sweet_pstore_note('C', pc);
++	}
+ 	if (n <= 32) {
+ 		pstore_putc('<');
+ 		pstore_putc('I');
+@@ -863,6 +868,7 @@
+ 		b->sig = 0x43474244;
+ 		b->start = 0;
+ 	}
++	PE_parse_boot_argn("pstoreirqpc", &pstore_irq_pc, sizeof(pstore_irq_pc));
+ 	pstore_buf = b;
+ 	const char *hello = "\n[xnu] console mirror on\n";
+ 	while (*hello) {
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1073,6 +1073,8 @@
+ #pragma clang diagnostic pop
+ 
+ #if defined(SWEET)
++	extern void sweet_pstore_note(char, uint32_t);
++	sweet_pstore_note('X', (uint32_t)panic_caller);
+ 	/* No CPU/thread/debugger state is required for this first panic copy. */
+ 	sweet_early_panic(panic_format_str, panic_args);
+ #endif
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -651,6 +651,10 @@
+ 	return true;
+ }
+ 
++#if defined(SWEET)
++extern "C" void sweet_pstore_note(char, uint32_t);
++#endif
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -678,16 +682,26 @@
+ 
+ 	int xchar, dchar;
+ 
++	// R1: entered root selection; R2/R3: start/end of the IOBSD wait.
++#if defined(SWEET)
++	sweet_pstore_note('R', 1);
++#endif
+ 	// stall here for anyone matching on the IOBSD resource to finish (filesystems)
+ 	matching = IOService::serviceMatching(gIOResourcesKey);
+ 	assert(matching);
+ 	matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
+ 
++#if defined(SWEET)
++	sweet_pstore_note('R', 2);
++#endif
+ 	if ((service = IOService::waitForMatchingService(matching, 30ULL * kSecondScale))) {
+ 		OSSafeReleaseNULL(service);
+ 	} else {
+ 		IOLog("!BSD\n");
+ 	}
++#if defined(SWEET)
++	sweet_pstore_note('R', 3);
++#endif
+ 	matching->release();
+ 	matching = NULL;
+ 
