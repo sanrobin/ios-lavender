@@ -89,6 +89,46 @@ static void silver_trace(uint32_t offset)
 }
 #endif
 
+#ifdef PC_TRACE
+/*
+ * Gold 0x100's external debug block (CoreSight: ETM 0x7c40000 is cpu@100 in
+ * live.dts, debug is the +0x10000 slot = 0x7c10000). Silver samples EDPRSR
+ * (0x314) and four EDPCSR reads (lo 0x0a0 then hi 0x0ac) per row, so a
+ * spinning loop and a stopped core look different. Fused-off debug reads as
+ * 0 or all-ones. Rows are reserved before CPU_ON like SILVER_TRACE.
+ */
+#define GOLD0_DBG	0x07c10000UL
+static const char pc_row[] = "........ ........ ........ ........ ........ ........ ........ ........ ........ ........\n";
+static const unsigned pc_secs[] = {1, 5, 15, 30, 60, 120};
+
+static void pc_hex(volatile uint8_t *dst, uint32_t value)
+{
+	for (int i = 7; i >= 0; i--) {
+		dst[i] = "0123456789abcdef"[value & 15];
+		value >>= 4;
+	}
+}
+
+static void pc_trace(uint32_t offset)
+{
+	uint64_t start = rsr("cntvct_el0"), freq = rsr("cntfrq_el0");
+	for (unsigned i = 0; i < sizeof(pc_secs) / sizeof(pc_secs[0]); i++) {
+		while (rsr("cntvct_el0") - start < freq * pc_secs[i])
+			;
+		volatile uint8_t *row = pstore_data() + offset + i * (sizeof(pc_row) - 1);
+		pc_hex(row + 9, rd32(GOLD0_DBG + 0x314));		/* EDPRSR */
+		for (int k = 0; k < 4; k++) {
+			uint32_t lo = rd32(GOLD0_DBG + 0x0a0);		/* EDPCSRlo: samples */
+			uint32_t hi = rd32(GOLD0_DBG + 0x0ac);		/* EDPCSRhi */
+			pc_hex(row + 18 + k * 18, hi);
+			pc_hex(row + 27 + k * 18, lo);
+		}
+		pc_hex(row, pc_secs[i]);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+}
+#endif
+
 /* Wake one redistributor, SGIs/PPIs to Group 1 at priority 0xa0, timers + SGI1 on. */
 static void gicr_prepare(uint32_t aff)
 {
@@ -240,6 +280,12 @@ void xnu_main(uint64_t dtb)
 	for (unsigned i = 0; i < sizeof(trace_secs) / sizeof(trace_secs[0]); i++)
 		pstore_write(trace_row);
 #endif
+#ifdef PC_TRACE
+	pstore_write("GOLD PC samples (hex): seconds edprsr then 4x (pc_hi pc_lo)\n");
+	uint32_t pc_offset = pstore_length();
+	for (unsigned i = 0; i < sizeof(pc_secs) / sizeof(pc_secs[0]); i++)
+		pstore_write(pc_row);
+#endif
 	con_init(4);
 	con_clear(0x00202020);
 	con_str("LAVENDER", "xnu loader");
@@ -259,6 +305,10 @@ void xnu_main(uint64_t dtb)
 #ifdef SILVER_TRACE
 	if (!r)
 		silver_trace(trace_offset);
+#endif
+#ifdef PC_TRACE
+	if (!r)
+		pc_trace(pc_offset);
 #endif
 	for (;;)	/* parked; gold owns the console from here */
 		__asm__ volatile("wfi");

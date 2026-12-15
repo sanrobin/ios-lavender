@@ -2,7 +2,17 @@
 
 ## Active lavender handoff, 2026-12-15
 
-### Boot 16 reproduced the stall; kernel trace build running
+### Boot 17 result and boot 18 (Gold PC sampling) (Claude, 2026-12-15)
+
+- Boot 17 capture `shim/out/xnu/seventeenth-boot.log`, 13,969 bytes, SHA-256 `55647f7f974d1918628bc3a11f554e63c57ccef0ff28490aa09ab37e01da52e0`. 333 `<C>` PC records, `<R1>` (root selection entered) and `<R2>` (entering the 30 s IOBSD waitForMatchingService). **No `<R3>`: the wait never returns.** No `<X>` (no panic). The console ends `bsd_init: calling setconf` ... `SWEET HID: touch registered`.
+- The last interrupted PCs, resolved against boot17.symbols (low 32 bits of 0xfffffe00_xxxxxxxx): 0x7afad3c/0x7afae74/0x7afacec `_fbcon_transmit_data`, after `_lck_rw_assert`, `_zalloc_item`, `_ml_set_interrupts_enabled_with_debug+0x114` (repeated), `_dev_add_name`, `_ccsha256_ltc_compress`. After the console output, Gold takes no IRQ at all. With boots 15/16 (vtimer enabled+pending, never active, 15-120 s; jtag=1 made no difference): Gold either runs with PSTATE.I masked forever or is halted. Its PC is needed.
+- Boot 18: same payload as boot 17 (`shim/out/xnu/payload17.bin`, boot 17 image saved as `boot17.img`), loader built with `LOADER_DEFS=-DPC_TRACE`. Silver reads Gold 0x100's external debug block at 0x7c10000 (CoreSight +0x10000 slot beside ETM 0x7c40000 = cpu@100 in live.dts): EDPRSR (0x314) and 4x EDPCSR (lo 0x0a0, hi 0x0ac) at 1/5/15/30/60/120 s into reserved pstore rows ("GOLD PC samples"). Fused-off debug may read 0/all-ones. Image SHA-256 `4e0dc6a72a320b776c8c299f4d5d6ad8a8a4806197b23e4a84ce69c9a4c365a3`, temporary fastboot boot OKAY. Awaiting recovery capture `shim/out/xnu/eighteenth-boot.log`.
+
+### Boot 17 dispatched with diagnostic kernel
+
+- Run 49588477766 succeeded in 4m36s (job 152698918226). Its build log confirms 0146 applied. Verified kernel artifact against SHA256SUMS, kernel SHA-256 `fc69731c66f7ae076fd0773d36ed0f95bc7c6eec3ccb09fbd7fc6d728bb05094`. Boot 17 image SHA-256 `c014d59bc73192464d3589adfd580757ed94d28d7804089c3522edb52ccffcb8`. Fastboot product lavender, transfer OKAY 0.396 s, boot OKAY 0.144 s. Same RAM root and Silver sampler as boot 15, with pstoreirqpc=1. Awaiting recovery capture `shim/out/xnu/seventeenth-boot.log`. Symbol table `shim/out/xnu/boot17.symbols` and local decoder `read_irq_trace.py` in the same directory.
+
+### Boot 16 reproduced the stall
 
 - Captured `shim/out/xnu/sixteenth-boot.log`, 10,628 bytes, SHA-256 `fae53020162fb7d3fbc7265ced7bffe60eb181a633b0e3dcc1c1e3ecc33432c8`. Like boot 15: Gold vtimer enabled/pending/inactive at 15, 30, 60 and 120 s; no further console bytes. Reached setconf, early timer samples 109/209/309. No md0/PID 1. Disabling the normal cpu_idle path did not resolve the stall.
 - Patch 0146 records `<C...>` (interrupted PC low 32 bits for the first 2048 IRQs when pstoreirqpc=1), R1 on entry to root selection, R2/R3 around the matching-service wait and X on panic entry with low caller PC. Local commit `8a656d0`, source-only public diagnostic branch `lavender-irq-trace` at `4cb127b`. Owner approved the push and CI. GitHub Actions kernel run 49588477766 dispatched. Boot 17 should use the boot 15 RAM-root args plus pstoreirqpc=1 and Silver tracing; compare last PC/markers and resolve PCs against the matching Mach-O. Phone in recovery.
