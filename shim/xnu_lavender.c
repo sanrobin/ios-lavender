@@ -199,6 +199,7 @@ void gold_main(void)
 
 void xnu_main(uint64_t dtb)
 {
+	pstore_init();
 	con_init(4);
 	con_clear(0x00202020);
 	con_str("LAVENDER", "xnu loader");

@@ -2,6 +2,11 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 13 dispatched, awaiting recovery capture
+
+- Loader initializes the ramoops header before its first console write. Built locally with both diagnostic flags unset, using the byte-for-byte boot 12 ramdisk (17,185,840 bytes, SHA-256 `bdbd82a92643c154dc7b65ddc1aeeae84ea491c7af2af7db4b74548bcad03b38`). No new kernel CI run. Boot 12 image retained locally as `shim/out/xnu/boot12-heartbeat.img`.
+- Boot 13 image `shim/out/xnu/xnu-boot.img`, SHA-256 `8cadb4afee7ded9b18ff792b8314d9cf0320a6bd13ab16d7ebc24baf9d387f4a`. Fastboot product lavender, temporary boot transfer OKAY 0.473 s, boot OKAY 0.144 s. Owner asked to observe the last line and return to recovery after two minutes of stable display. Pull console-ramoops-0 to `shim/out/xnu/thirteenth-boot.log` before another reboot and compare with the screen. Kernel outcome pending.
+
 ### Boot 12 completed the 120-second heartbeat; recovery console reached capacity
 
 - Recovery ADB identified the phone as `lavender`. Before rebooting, pulled `/sys/fs/pstore/console-ramoops-0` to `shim/out/xnu/pre-heartbeat-20261215.raw` (2,097,140 bytes, SHA-256 `8f25dc1c7747fe2473bb204031875ddae9503abcff91e9ea2669eabad453b954`). The file already contained boot 12. No new boot or flash was issued on Dec 15. The local heartbeat image hashes to `b5439ce2b6f40105fca3a7c3d16fd3c5a56f6c17d1d402a82f6bfa756b91a319`.
