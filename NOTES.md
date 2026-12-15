@@ -2,7 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
-### Boot 16 idle-path comparison in progress
+### Boot 16 reproduced the stall; kernel trace build running
+
+- Captured `shim/out/xnu/sixteenth-boot.log`, 10,628 bytes, SHA-256 `fae53020162fb7d3fbc7265ced7bffe60eb181a633b0e3dcc1c1e3ecc33432c8`. Like boot 15: Gold vtimer enabled/pending/inactive at 15, 30, 60 and 120 s; no further console bytes. Reached setconf, early timer samples 109/209/309. No md0/PID 1. Disabling the normal cpu_idle path did not resolve the stall.
+- Patch 0146 records `<C...>` (interrupted PC low 32 bits for the first 2048 IRQs when pstoreirqpc=1), R1 on entry to root selection, R2/R3 around the matching-service wait and X on panic entry with low caller PC. Local commit `8a656d0`, source-only public diagnostic branch `lavender-irq-trace` at `4cb127b`. Owner approved the push and CI. GitHub Actions kernel run 49588477766 dispatched. Boot 17 should use the boot 15 RAM-root args plus pstoreirqpc=1 and Silver tracing; compare last PC/markers and resolve PCs against the matching Mach-O. Phone in recovery.
+
+### Boot 16 idle-path comparison
 
 - Boot 15 log `shim/out/xnu/fifteenth-boot.log`, 8,424 bytes, SHA-256 `67cb418e8afd0e985c4b440f7b1a209fcc1955ecfec2f5a8a2b7042f626684a8`. All Silver samples through 120 s survived. At 1/5 s the console length was 0x30c/0x4be; from 15 through 120 s all four samples read length 0x20e8, enabled 0x80002, pending 0x40280000, active 0. Final line bsd_init calling setconf. Gold's vtimer INTID 19 was pending and enabled at each late sample. Silver kept running. Snapshots alone do not identify Gold's PC, interrupt mask, or the state between samples.
 - Boot 16 is identical to boot 15 except for adding `jtag=1` (verified packed payload equality outside the command-line field). In xnu-8796 osfmk/arm64/cpu.c this disables `idle_enable`, taking the early Idle_load_context() branch before timer/WFE idle handling. Boot 15 image archived as `shim/out/xnu/boot15.img`. Boot 16 image SHA-256 `d832237116a195b7f25e370a2baecd9dabdf5c780ba47a2ad931c7b2823f8912`. Temporary boot transfer OKAY 0.451 s, boot OKAY 0.144 s. Awaiting 130-second observation and recovery capture. No flash or new CI.
