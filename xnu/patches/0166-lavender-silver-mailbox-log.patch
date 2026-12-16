@@ -1,0 +1,112 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1c53572..2fa7816 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -52,7 +52,7 @@ extern "C" int sweet_console_copy_dirty(void *dst);
+  */
+ #define SILVERBOX_PA            0x9f000000ull
+ #define SILVERBOX_MAGIC         0x534c5652u
+-#define SILVERBOX_VERSION       1u
++#define SILVERBOX_VERSION       2u
+ #define SILVERBOX_MAX           4
+ #define SB_MAGIC                0x00
+ #define SB_VERSION              0x04
+@@ -71,6 +71,7 @@ extern "C" int sweet_console_copy_dirty(void *dst);
+ #define SB_JOBS(k)              (0xa0 + 8 * (k))
+ #define SB_PSCI(k)              (0xc0 + 8 * (k))
+ #define SB_BAD                  0xe0
++#define SB_FAULT(k)             (0x100 + 0x20 * (k))   /* esr, elr, far, vector | 0x10000 */
+ 
+ /*
+  * topaz: a surface the MDP may still be fetching counts as in use, so
+@@ -244,6 +245,7 @@ public:
+ 	void          silverStart(void);
+ 	bool          silverIdle(void);
+ 	void          silverPost(void);
++	void          silverLog(const char *why);
+ 	uint32_t      sb32(uint32_t o) { return *(volatile uint32_t *)(fSilver + o); }
+ 	uint64_t      sb64(uint32_t o) { return *(volatile uint64_t *)(fSilver + o); }
+ 	void          sbw32(uint32_t o, uint32_t v) { *(volatile uint32_t *)(fSilver + o) = v; }
+@@ -542,6 +544,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
++	if ((count % 300) == 0) {
++		fb->silverLog("5 s");
++	}
+ 	bool flush = fb->fDirty && count >= fb->fNextFlush && fb->silverIdle();
+ 	if (flush) {
+ 		fb->fNextFlush = count + fb->fFlushTicks;
+@@ -1101,10 +1106,6 @@ AppleCLCD::silverStart(void)
+ {
+ 	uint32_t want = SILVERBOX_MAX;
+ 	PE_parse_boot_argn("silverfb", &want, sizeof(want));
+-	if (want == 0) {
+-		IOLog("SWEET SILVER: off (silverfb=0)\n");
+-		return;
+-	}
+ 	if (want > SILVERBOX_MAX) {
+ 		want = SILVERBOX_MAX;
+ 	}
+@@ -1112,6 +1113,11 @@ AppleCLCD::silverStart(void)
+ 	if (fSilver == NULL) {
+ 		return;
+ 	}
++	silverLog("start");
++	if (want == 0) {
++		IOLog("SWEET SILVER: frames stay on Gold (silverfb=0); mailbox logged every 5 s\n");
++		return;
++	}
+ 	uint64_t hb[SILVERBOX_MAX];
+ 	for (int k = 0; k < SILVERBOX_MAX; k++) {
+ 		hb[k] = sb64(SB_HEARTBEAT(k));
+@@ -1132,7 +1138,6 @@ AppleCLCD::silverStart(void)
+ 	}
+ 	if (sb32(SB_MAGIC) != SILVERBOX_MAGIC || sb32(SB_VERSION) != SILVERBOX_VERSION || parts == 0) {
+ 		IOLog("SWEET SILVER: no helpers, Gold copies frames\n");
+-		fSilver = NULL;
+ 		return;
+ 	}
+ 	vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
+@@ -1142,7 +1147,6 @@ AppleCLCD::silverStart(void)
+ 	if (fShadow == NULL || fShadowPhys < 0xa4000000ull || fShadowPhys + fsz > 0x100000000ull) {
+ 		IOLog("SWEET SILVER: no shadow frame (pa 0x%llx), Gold copies frames\n", fShadowPhys);
+ 		OSSafeReleaseNULL(fShadow);
+-		fSilver = NULL;
+ 		return;
+ 	}
+ 	memcpy(fShadow->getBytesNoCopy(), (const void *)fPixels, fsz);
+@@ -1173,7 +1177,7 @@ AppleCLCD::silverIdle(void)
+ 				    k, sb64(SB_DONE(k)), fSilverReq, sb64(SB_HEARTBEAT(k)));
+ 				memcpy((void *)fPixels, fShadow->getBytesNoCopy(), (size_t)fRowBytes * fHeight);
+ 				OSSafeReleaseNULL(fShadow);
+-				fSilver = NULL;
++				silverLog("stuck");
+ 				return true;
+ 			}
+ 			return false;
+@@ -1182,6 +1186,24 @@ AppleCLCD::silverIdle(void)
+ 	return true;
+ }
+ 
++void
++AppleCLCD::silverLog(const char *why)
++{
++	if (fSilver == NULL) {
++		return;
++	}
++	IOLog("SWEET SILVER: %s: magic 0x%08x v%u helpers %u req %llu bad %llu hb %llu/%llu/%llu/%llu done %llu/%llu/%llu/%llu\n",
++	    why, sb32(SB_MAGIC), sb32(SB_VERSION), sb32(SB_HELPERS), sb64(SB_REQ), sb64(SB_BAD),
++	    sb64(SB_HEARTBEAT(0)), sb64(SB_HEARTBEAT(1)), sb64(SB_HEARTBEAT(2)), sb64(SB_HEARTBEAT(3)),
++	    sb64(SB_DONE(0)), sb64(SB_DONE(1)), sb64(SB_DONE(2)), sb64(SB_DONE(3)));
++	for (uint32_t k = 0; k < SILVERBOX_MAX; k++) {
++		if (sb64(SB_FAULT(k) + 24) != 0) {
++			IOLog("SWEET SILVER: helper %u fault: esr 0x%llx elr 0x%llx far 0x%llx vector 0x%llx\n", k,
++			    sb64(SB_FAULT(k)), sb64(SB_FAULT(k) + 8), sb64(SB_FAULT(k) + 16), sb64(SB_FAULT(k) + 24) & 0xfff);
++		}
++	}
++}
++
+ void
+ AppleCLCD::silverPost(void)
+ {

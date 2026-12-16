@@ -6,7 +6,7 @@
 
 #define SILVERBOX_PA		0x9f000000ull	/* splash region, after the framebuffer */
 #define SILVERBOX_MAGIC		0x534c5652u	/* 'SLVR' */
-#define SILVERBOX_VERSION	1u
+#define SILVERBOX_VERSION	2u
 #define SILVERBOX_MAX		4
 
 struct silverbox {
@@ -23,7 +23,11 @@ struct silverbox {
 	uint64_t jobs[SILVERBOX_MAX];		/* 0xa0 */
 	uint64_t psci[SILVERBOX_MAX];		/* 0xc0 CPU_ON results */
 	uint64_t bad;				/* 0xe0 rejected jobs */
-	uint64_t pad2[3];
+	uint64_t stage[SILVERBOX_MAX >> 1];	/* 0xe8 not used */
+	uint64_t pad2;
+	struct {				/* 0x100 + 0x20 * k: first exception */
+		uint64_t esr, elr, far, vec;
+	} fault[SILVERBOX_MAX];
 };
-_Static_assert(sizeof(struct silverbox) == 0x100, "silverbox layout");
+_Static_assert(sizeof(struct silverbox) == 0x180, "silverbox layout");
 #endif

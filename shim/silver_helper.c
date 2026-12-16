@@ -23,6 +23,7 @@
 
 extern char _head[], _end[];
 extern char silver_entry[];
+extern char silver_vectors[];
 int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 
 #define BLK_VALID	(1ull << 0)
@@ -150,6 +151,8 @@ __attribute__((noreturn)) static void serve(uint32_t k)
 /* Silver 1-3 from PSCI CPU_ON (silver_entry in start_xnu.S set the stack). */
 __attribute__((noreturn)) void silver_helper_main(uint64_t k)
 {
+	wsr("vbar_el1", (uint64_t)(uintptr_t)silver_vectors);	/* faults -> box->fault[k], park */
+	__asm__ volatile("isb" ::: "memory");
 	mmu_on();
 	wsr("cntkctl_el1", (rsr("cntkctl_el1") & ~0xf4ull) | (1ull << 2) | (13ull << 4));	/* event stream ~0.85 ms */
 	serve((uint32_t)k);
