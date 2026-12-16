@@ -1,0 +1,29 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 2870313..8f4daec 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -104,9 +104,16 @@ deadline_ms(uint32_t ms)
+ 	return mach_absolute_time() + abs;
+ }
+ 
++static uint32_t sdhc_ready_is;  /* INTSTAT when the last buffer-ready fired */
++
+ static void
+ sdhc_recover(void)
+ {
++	/* 0150: state at the failure, before the reset clears it */
++	printf("SWEET SDHC: fail: blk 0x%08x xfer 0x%08x present 0x%08x intstat 0x%08x "
++	    "ready_is 0x%08x ctrl2 0x%08x adma_err 0x%08x host 0x%08x clk 0x%08x\n",
++	    rd(R_BLKSZ), rd(R_XFER), rd(R_PRESENT), rd(R_INTSTAT), sdhc_ready_is,
++	    rd(R_CTRL2), rd(0x54), rd(R_HOSTCTL), rd(R_CLKCTL));
+ 	/* software reset of the CMD and DAT lines only: card state is kept */
+ 	wr(R_CLKCTL, rd(R_CLKCTL) | (0x6u << 24));
+ 	uint64_t end = deadline_ms(CMD_TIMEOUT_MS);
+@@ -190,6 +197,7 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 			sdhc_recover();
+ 			return EIO;
+ 		}
++		sdhc_ready_is = is;
+ 		wr(R_INTSTAT, IS_BUF_RD);
+ 		uint32_t *w = (uint32_t *)(buf + b * BLK);
+ 		for (uint32_t i = 0; i < BLK / 4; i++) {
