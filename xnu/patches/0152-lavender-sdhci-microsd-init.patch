@@ -1,0 +1,809 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 2d6db93..0766f9f 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1,21 +1,26 @@
+ /*
+- * lavender: Qualcomm SDHCI (sdhci-msm-v5) eMMC/SD driver, step 1: read-only
+- * eMMC test.
++ * lavender: Qualcomm SDHCI (sdhci-msm-v5) eMMC/SD driver, read-only tests.
+  *
+- * ABL loads our boot image from the internal eMMC (sdhc_1, 0x0c0c4000) and
+- * leaves the host and card running: clocks on, HS200 at 192 MHz, 8-bit bus,
+- * tuned (shim/sdhc_probe.c, 2026-12-16). This driver keeps that state: no
+- * reset, no clock or timing change. It finds the card's RCA with CMD13,
+- * selects it with CMD7 if needed, and reads with CMD17/CMD18 by polled PIO
+- * through the buffer data port (the SDHCI interrupt is not routed).
++ * eMMC (sdhc_1, 0x0c0c4000): ABL loads our boot image from it and leaves the
++ * host and card running: clocks on, HS200 at 192 MHz, 8-bit bus, tuned
++ * (shim/sdhc_probe.c, 2026-12-16). The driver keeps that state: no reset, no
++ * clock or timing change. It finds the card's RCA with CMD13 and reads with
++ * CMD17/CMD18 by ADMA2 (boot 24: matches Android byte for byte). PIO does not
++ * work on this host in ABL's state (boot 23/24: the data port reads zeros).
++ * Internal storage stays Android's (AGENTS.md): only CMD7/8/12/13/17/18.
+  *
+- * Read-only by construction: sdhc_cmd() refuses every command outside
+- * CMD7/8/12/13/17/18. Internal storage stays Android's (AGENTS.md).
++ * microSD (sdhc_2, 0x0c084000, 0152): ABL leaves it off (GCC branches and RCG
++ * root off). The PM660L rails are on at handoff after a warm boot (SID 3
++ * LDO2 vdd-io / LDO5 vdd, 2960 mV; probe 4), so the driver checks them over
++ * SPMI and refuses to start if either is off. It programs the GCC SDCC2 RCG
++ * from XO only (400 kHz to identify, 19.2 MHz for data: no PLL dependency),
++ * resets the host, answers the msm power-IRQ handshake, then runs the SD init
++ * (CMD0, CMD8, ACMD41, CMD2, CMD3, CMD9, CMD7, ACMD6 4-bit) and reads by
++ * ADMA2. No write command is allowed yet.
+  *
+- * Boot-arg sdhctest=1 (IOFindBSDRoot) runs the test: EXT_CSD summary, the GPT
+- * partition list, and FNV-1a 64 over the first 4 MiB of the partition named
+- * by sdhctest_part= (default "boot"), to compare with the same bytes read
+- * under Android recovery.
++ * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
++ * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
++ * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -33,11 +38,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+-/*
+- * 0151: ADMA2 (64-bit, SDHCI 3.0 12-byte descriptors), the mode ABL leaves
+- * selected (host 0x38: DMA select 3). Boot 23 showed PIO leaves "buffer read
+- * enable" set after 512 bytes, so PIO is kept only as a diagnostic.
+- */
++/* ADMA2, 64-bit, SDHCI 3.0 12-byte descriptors (host control DMA select 3) */
+ struct __attribute__((packed)) adma_desc {
+ 	uint16_t attr, len;
+ 	uint32_t lo, hi;
+@@ -55,6 +56,7 @@ struct __attribute__((packed)) adma_desc {
+ 
+ #define SDHC1_PA        0x0c0c4000u
+ #define CQE_PA          0x0c0c5000u
++#define SDHC2_PA        0x0c084000u
+ 
+ #define R_BLKSZ         0x04    /* [15:0] block size, [31:16] block count */
+ #define R_ARG           0x08
+@@ -63,23 +65,29 @@ struct __attribute__((packed)) adma_desc {
+ #define R_RESP1         0x14
+ #define R_RESP2         0x18
+ #define R_RESP3         0x1c
+-#define R_DATA          0x20
+ #define R_PRESENT       0x24
+-#define R_HOSTCTL       0x28
++#define R_HOSTCTL       0x28    /* [7:0] host control, [15:8] power control */
+ #define R_CLKCTL        0x2c    /* [15:0] clock, [23:16] timeout, [31:24] reset */
+ #define R_INTSTAT       0x30
+ #define R_INTENA        0x34
+ #define R_SIGENA        0x38
+ #define R_CTRL2         0x3c
++#define R_CAPS          0x40
++#define R_ADMA_ERR      0x54
++
++/* msm v5 power-IRQ handshake (Linux sdhci-msm: sdhci_msm_v5_offset) */
++#define R_PWR_STATUS    0xdc
++#define R_PWR_MASK      0xe0
++#define R_PWR_CLEAR     0xe4
++#define R_PWR_CTL       0xe8
+ 
+ #define PS_CMD_INHIBIT  (1u << 0)
+ #define PS_DAT_INHIBIT  (1u << 1)
++#define PS_CARD_IN      (1u << 16)
+ 
+ #define IS_CMD_DONE     (1u << 0)
+ #define IS_XFER_DONE    (1u << 1)
+-#define IS_BUF_RD       (1u << 5)
+ #define IS_ERROR        (1u << 15)
+-#define IS_ERRMASK      0xffff0000u
+ 
+ #define XM_BLKCNT_EN    (1u << 1)
+ #define XM_AUTO_CMD12   (1u << 2)
+@@ -95,34 +103,56 @@ struct __attribute__((packed)) adma_desc {
+ #define CMD_DATA        (1u << 5)
+ 
+ #define R1              (RSP_48 | CMD_CRC | CMD_INDEX)
++#define R1B             (RSP_48_BUSY | CMD_CRC | CMD_INDEX)
++#define R2              (RSP_136 | CMD_CRC)
++#define R3              (RSP_48)
+ 
+ #define BLK             512u
+ #define MAX_BLOCKS      128u    /* 64 KiB per CMD18 */
+ #define CMD_TIMEOUT_MS  100u
+ #define DATA_TIMEOUT_MS 1000u
+ 
+-static struct {
++/* GCC SDCC2 (Linux gcc-sdm660.c), offsets in the page at 0x00114000 */
++#define GCC_SDCC2_PA    0x00114000u
++#define G_APPS_CBCR     0x004
++#define G_AHB_CBCR      0x008
++#define G_RCG_CMD       0x010
++#define G_RCG_CFG       0x014
++#define G_RCG_M         0x018
++#define G_RCG_N         0x01c
++#define G_RCG_D         0x020
++#define CBCR_OFF        (1u << 31)
++
++/* SPMI arbiter v3 (probe 2-4): apid table at core+0x800, observer channels */
++#define SPMI_CORE_PA    0x0800f000u
++#define SPMI_OBS_PA     0x09400000u
++
++struct sdhc_host {
++	const char *name;
+ 	vm_offset_t regs;
+ 	uint32_t rca;
+ 	uint64_t sectors;
++	bool is_sd;
+ 	bool ready;
+-	bool use_dma;
+ 	vm_offset_t dma;
+ 	uint64_t dma_pa;
+-} sh;
++};
+ 
+-static uint32_t sdhc_pio_extra, sdhc_pio_after;  /* 0151 PIO diagnostics */
++static struct sdhc_host emmc_host = { .name = "eMMC" };
++static struct sdhc_host sd_host = { .name = "SD", .is_sd = true };
++static struct sdhc_host *sh = &emmc_host;       /* host of the command in flight */
++static uint32_t cmd_blksz = BLK;                /* block size of the next data command */
+ 
+ static inline uint32_t
+ rd(uint32_t off)
+ {
+-	return *(volatile uint32_t *)(sh.regs + off);
++	return *(volatile uint32_t *)(sh->regs + off);
+ }
+ 
+ static inline void
+ wr(uint32_t off, uint32_t v)
+ {
+-	*(volatile uint32_t *)(sh.regs + off) = v;
++	*(volatile uint32_t *)(sh->regs + off) = v;
+ }
+ 
+ static uint64_t
+@@ -133,16 +163,39 @@ deadline_ms(uint32_t ms)
+ 	return mach_absolute_time() + abs;
+ }
+ 
+-static uint32_t sdhc_ready_is;  /* INTSTAT when the last buffer-ready fired */
++static void
++spin_ms(uint32_t ms)
++{
++	uint64_t end = deadline_ms(ms);
++	while (mach_absolute_time() < end) {
++	}
++}
++
++/* msm: acknowledge bus-power / IO-voltage requests the host raises */
++static uint32_t
++sdhc_pwr_ack(uint32_t ms)
++{
++	uint32_t seen = 0;
++	uint64_t end = deadline_ms(ms);
++	do {
++		uint32_t st = rd(R_PWR_STATUS);
++		if (st) {
++			wr(R_PWR_CLEAR, st);
++			uint32_t ack = ((st & 0x3) ? 0x1 : 0) | ((st & 0xc) ? 0x4 : 0);
++			wr(R_PWR_CTL, ack);
++			seen |= st;
++		}
++	} while (mach_absolute_time() < end);
++	return seen;
++}
+ 
+ static void
+ sdhc_recover(void)
+ {
+-	/* 0150: state at the failure, before the reset clears it */
+-	printf("SWEET SDHC: fail: blk 0x%08x xfer 0x%08x present 0x%08x intstat 0x%08x "
+-	    "ready_is 0x%08x ctrl2 0x%08x adma_err 0x%08x host 0x%08x clk 0x%08x\n",
+-	    rd(R_BLKSZ), rd(R_XFER), rd(R_PRESENT), rd(R_INTSTAT), sdhc_ready_is,
+-	    rd(R_CTRL2), rd(0x54), rd(R_HOSTCTL), rd(R_CLKCTL));
++	printf("SWEET SDHC: %s fail: blk 0x%08x xfer 0x%08x present 0x%08x intstat 0x%08x "
++	    "ctrl2 0x%08x adma_err 0x%08x host 0x%08x clk 0x%08x\n", sh->name,
++	    rd(R_BLKSZ), rd(R_XFER), rd(R_PRESENT), rd(R_INTSTAT),
++	    rd(R_CTRL2), rd(R_ADMA_ERR), rd(R_HOSTCTL), rd(R_CLKCTL));
+ 	/* software reset of the CMD and DAT lines only: card state is kept */
+ 	wr(R_CLKCTL, rd(R_CLKCTL) | (0x6u << 24));
+ 	uint64_t end = deadline_ms(CMD_TIMEOUT_MS);
+@@ -157,6 +210,16 @@ sdhc_recover(void)
+ static bool
+ sdhc_cmd_allowed(uint32_t idx)
+ {
++	if (sh->is_sd) {
++		/* identification, select, status, reads; ACMD6/41/51 after CMD55 */
++		switch (idx) {
++		case 0: case 2: case 3: case 6: case 7: case 8: case 9: case 12:
++		case 13: case 16: case 17: case 18: case 41: case 51: case 55:
++			return true;
++		default:
++			return false;
++		}
++	}
+ 	switch (idx) {
+ 	case 7: case 8: case 12: case 13: case 17: case 18:
+ 		return true;
+@@ -166,17 +229,22 @@ sdhc_cmd_allowed(uint32_t idx)
+ }
+ 
+ /*
+- * One command; with data (blocks > 0) the blocks are read by PIO into buf.
+- * Returns 0, ETIMEDOUT or EIO; *resp gets response word 0.
++ * One command; with data (blocks > 0) the blocks of cmd_blksz bytes are read
++ * by ADMA2 into buf. Returns 0, ETIMEDOUT or EIO; *resp gets response word 0.
+  */
+ static int
+ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t blocks,
+     uint32_t *resp, uint32_t *errbits)
+ {
+ 	uint32_t is = 0;
++	uint32_t len = blocks * cmd_blksz;
+ 
+ 	if (!sdhc_cmd_allowed(idx)) {
+-		panic("SWEET SDHC: command %u refused (read-only driver)", idx);
++		panic("SWEET SDHC: %s command %u refused (read-only driver)", sh->name, idx);
++	}
++	if (blocks && (!sh->dma || len > MAX_BLOCKS * BLK)) {
++		*errbits = 0x08000000u;
++		return EINVAL;
+ 	}
+ 	uint64_t end = deadline_ms(CMD_TIMEOUT_MS);
+ 	while (rd(R_PRESENT) & (PS_CMD_INHIBIT | (blocks || (flags & 3) == RSP_48_BUSY ? PS_DAT_INHIBIT : 0))) {
+@@ -189,25 +257,22 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 	wr(R_INTSTAT, 0xffffffffu);
+ 	uint32_t xm = 0;
+ 	if (blocks) {
+-		wr(R_BLKSZ, (blocks << 16) | BLK);
+-		xm = XM_READ | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
++		wr(R_BLKSZ, (blocks << 16) | cmd_blksz);
++		xm = XM_DMA | XM_READ | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
+ 		flags |= CMD_DATA;
+-		if (sh.use_dma) {
+-			struct adma_desc *d = (struct adma_desc *)(sh.dma + DMA_DESC_OFF);
+-			uint32_t len = blocks * BLK, n = 0;
+-			for (uint32_t off = 0; off < len; off += ADMA_CHUNK, n++) {
+-				uint64_t pa = sh.dma_pa + DMA_DATA_OFF + off;
+-				d[n].attr = (uint16_t)(ADMA_VALID | ADMA_TRAN | (off + ADMA_CHUNK >= len ? ADMA_END : 0));
+-				d[n].len = (uint16_t)MIN(ADMA_CHUNK, len - off);
+-				d[n].lo = (uint32_t)pa;
+-				d[n].hi = (uint32_t)(pa >> 32);
+-			}
+-			flush_dcache64((addr64_t)(sh.dma_pa + DMA_DESC_OFF), (unsigned)(n * sizeof(*d)), TRUE);
+-			flush_dcache64((addr64_t)(sh.dma_pa + DMA_DATA_OFF), len, TRUE);
+-			wr(R_ADMA_LO, (uint32_t)(sh.dma_pa + DMA_DESC_OFF));
+-			wr(R_ADMA_HI, (uint32_t)((sh.dma_pa + DMA_DESC_OFF) >> 32));
+-			xm |= XM_DMA;
++		struct adma_desc *d = (struct adma_desc *)(sh->dma + DMA_DESC_OFF);
++		uint32_t n = 0;
++		for (uint32_t off = 0; off < len; off += ADMA_CHUNK, n++) {
++			uint64_t pa = sh->dma_pa + DMA_DATA_OFF + off;
++			d[n].attr = (uint16_t)(ADMA_VALID | ADMA_TRAN | (off + ADMA_CHUNK >= len ? ADMA_END : 0));
++			d[n].len = (uint16_t)MIN(ADMA_CHUNK, len - off);
++			d[n].lo = (uint32_t)pa;
++			d[n].hi = (uint32_t)(pa >> 32);
+ 		}
++		flush_dcache64((addr64_t)(sh->dma_pa + DMA_DESC_OFF), (unsigned)(n * sizeof(*d)), TRUE);
++		flush_dcache64((addr64_t)(sh->dma_pa + DMA_DATA_OFF), len, TRUE);
++		wr(R_ADMA_LO, (uint32_t)(sh->dma_pa + DMA_DESC_OFF));
++		wr(R_ADMA_HI, (uint32_t)((sh->dma_pa + DMA_DESC_OFF) >> 32));
+ 	}
+ 	wr(R_ARG, arg);
+ 	wr(R_XFER, ((idx << 8 | flags) << 16) | xm);
+@@ -228,35 +293,6 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 	wr(R_INTSTAT, IS_CMD_DONE);
+ 	*resp = rd(R_RESP0);
+ 
+-	for (uint32_t b = 0; !sh.use_dma && b < blocks; b++) {
+-		end = deadline_ms(DATA_TIMEOUT_MS);
+-		while (!((is = rd(R_INTSTAT)) & (IS_BUF_RD | IS_ERROR))) {
+-			if (mach_absolute_time() > end) {
+-				*errbits = is | 0x20000000u;
+-				sdhc_recover();
+-				return ETIMEDOUT;
+-			}
+-		}
+-		if (is & IS_ERROR) {
+-			*errbits = is;
+-			sdhc_recover();
+-			return EIO;
+-		}
+-		sdhc_ready_is = is;
+-		wr(R_INTSTAT, IS_BUF_RD);
+-		uint32_t *w = (uint32_t *)(buf + b * BLK);
+-		for (uint32_t i = 0; i < BLK / 4; i++) {
+-			w[i] = rd(R_DATA);
+-		}
+-		/* 0151 diagnostic: does the buffer still hold data after 512 bytes? */
+-		sdhc_pio_after = rd(R_PRESENT);
+-		uint32_t extra = 0;
+-		while ((rd(R_PRESENT) & (1u << 11)) && extra < 4096) {
+-			(void)rd(R_DATA);
+-			extra++;
+-		}
+-		sdhc_pio_extra += extra;
+-	}
+ 	if (blocks || (flags & 3) == RSP_48_BUSY) {
+ 		end = deadline_ms(DATA_TIMEOUT_MS);
+ 		while (!((is = rd(R_INTSTAT)) & (IS_XFER_DONE | IS_ERROR))) {
+@@ -272,9 +308,9 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 			return EIO;
+ 		}
+ 		wr(R_INTSTAT, IS_XFER_DONE);
+-		if (blocks && sh.use_dma) {
+-			flush_dcache64((addr64_t)(sh.dma_pa + DMA_DATA_OFF), blocks * BLK, TRUE);
+-			memcpy(buf, (const void *)(sh.dma + DMA_DATA_OFF), blocks * BLK);
++		if (blocks) {
++			flush_dcache64((addr64_t)(sh->dma_pa + DMA_DATA_OFF), len, TRUE);
++			memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
+ 		}
+ 	}
+ 	*errbits = 0;
+@@ -285,11 +321,13 @@ static int
+ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+ {
+ 	uint32_t resp, err;
++	/* SDSC cards address bytes, SDHC/SDXC and eMMC > 2 GB address sectors */
+ 	while (blocks) {
+ 		uint32_t n = MIN(blocks, MAX_BLOCKS);
+ 		int e = sdhc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, R1, buf, n, &resp, &err);
+ 		if (e) {
+-			printf("SWEET SDHC: read lba 0x%llx n %u failed %d (bits 0x%08x)\n", lba, n, e, err);
++			printf("SWEET SDHC: %s read lba 0x%llx n %u failed %d (bits 0x%08x)\n",
++			    sh->name, lba, n, e, err);
+ 			return e;
+ 		}
+ 		lba += n;
+@@ -302,15 +340,15 @@ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+ static int
+ sdhc_find_card(void)
+ {
+-	uint32_t resp, err;
+-	/* the bootloader assigned the RCA; Linux uses 1, others 2 or more */
++	uint32_t resp, err = 0;
++	/* the bootloader assigned the RCA: ABL uses 2 (boot 22) */
+ 	for (uint32_t rca = 1; rca <= 16; rca++) {
+ 		if (sdhc_cmd(13, rca << 16, R1, NULL, 0, &resp, &err) == 0) {
+ 			uint32_t state = (resp >> 9) & 0xf;
+ 			printf("SWEET SDHC: RCA %u answers, status 0x%08x (state %u)\n", rca, resp, state);
+-			sh.rca = rca;
++			sh->rca = rca;
+ 			if (state == 3) {       /* stby: select it */
+-				if (sdhc_cmd(7, rca << 16, RSP_48_BUSY | CMD_CRC | CMD_INDEX, NULL, 0, &resp, &err)) {
++				if (sdhc_cmd(7, rca << 16, R1B, NULL, 0, &resp, &err)) {
+ 					printf("SWEET SDHC: CMD7 failed (bits 0x%08x)\n", err);
+ 					return EIO;
+ 				}
+@@ -350,56 +388,30 @@ gpt_name(const struct gpt_entry *e, char *out, size_t len)
+ 	out[i] = 0;
+ }
+ 
+-static void
+-sdhc_test(void)
++/* List the GPT of the current host and find one partition by name. */
++static int
++sdhc_gpt_find(uint8_t *buf, const char *want, uint64_t *first, uint64_t *last)
+ {
+-	uint8_t *buf = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
+-	uint32_t resp, err;
+-	char want[40] = "boot", name[40];
+-	uint64_t part_first = 0, part_last = 0;
+-
+-	if (!buf) {
+-		return;
+-	}
+-	PE_parse_boot_argn("sdhctest_part", want, sizeof(want));
+-
+-	/* 0151: EXT_CSD once by PIO (diagnostic), then by ADMA2 */
+-	sh.use_dma = false;
+-	sdhc_pio_extra = 0;
+-	int pe = sdhc_cmd(8, 0, R1, buf, 1, &resp, &err);
+-	printf("SWEET SDHC: PIO CMD8 %d bits 0x%08x, present after 512 B 0x%08x, %u extra words, "
+-	    "first %02x %02x %02x %02x, rev byte %u, sec %02x%02x%02x%02x\n", pe, err, sdhc_pio_after,
+-	    sdhc_pio_extra, buf[0], buf[1], buf[2], buf[3], buf[192], buf[215], buf[214], buf[213], buf[212]);
+-	uint32_t force_pio = 0;
+-	PE_parse_boot_argn("sdhcpio", &force_pio, sizeof(force_pio));
+-	sh.use_dma = sh.dma != 0 && !force_pio;
+-	bzero(buf, BLK);
+-	if (sdhc_cmd(8, 0, R1, buf, 1, &resp, &err) == 0) {
+-		uint32_t sec = (uint32_t)buf[212] | (uint32_t)buf[213] << 8 | (uint32_t)buf[214] << 16 | (uint32_t)buf[215] << 24;
+-		sh.sectors = sec;
+-		printf("SWEET SDHC: EXT_CSD rev %u, %u sectors (%u MiB), part_config 0x%02x, "
+-		    "bus_width %u, hs_timing 0x%02x, cmdq %u\n", buf[192], sec, sec >> 11,
+-		    buf[179], buf[183], buf[185], buf[15]);
+-	} else {
+-		printf("SWEET SDHC: CMD8 failed (bits 0x%08x)\n", err);
+-	}
++	char name[40];
++	uint32_t shown = 0;
+ 
++	*first = *last = 0;
+ 	if (sdhc_read(1, 1, buf)) {
+-		goto out;
++		return EIO;
+ 	}
+ 	struct gpt_header h;
+ 	memcpy(&h, buf, sizeof(h));
+ 	if (memcmp(h.sig, "EFI PART", 8) != 0) {
+-		printf("SWEET SDHC: LBA 1 is not a GPT header (%02x %02x %02x %02x)\n",
+-		    buf[0], buf[1], buf[2], buf[3]);
+-		goto out;
++		printf("SWEET SDHC: %s LBA 1 is not a GPT header (%02x %02x %02x %02x)\n",
++		    sh->name, buf[0], buf[1], buf[2], buf[3]);
++		return ENXIO;
+ 	}
+-	printf("SWEET SDHC: GPT %u entries of %u bytes at LBA %llu, last usable %llu\n",
+-	    h.count, h.entsize, h.entries, h.last);
+-	uint32_t per = h.entsize == 128 ? BLK / 128 : 1, shown = 0;
++	printf("SWEET SDHC: %s GPT %u entries of %u bytes at LBA %llu, last usable %llu\n",
++	    sh->name, h.count, h.entsize, h.entries, h.last);
++	uint32_t per = h.entsize == 128 ? BLK / 128 : 1;
+ 	for (uint32_t i = 0; h.entsize == 128 && i < h.count && i < 256; i++) {
+ 		if (i % per == 0 && sdhc_read(h.entries + i / per, 1, buf)) {
+-			goto out;
++			return EIO;
+ 		}
+ 		struct gpt_entry e;
+ 		memcpy(&e, buf + (i % per) * h.entsize, sizeof(e));
+@@ -411,33 +423,274 @@ sdhc_test(void)
+ 		    name, e.first, e.last - e.first + 1);
+ 		shown++;
+ 		if (strcmp(name, want) == 0) {
+-			part_first = e.first;
+-			part_last = e.last;
++			*first = e.first;
++			*last = e.last;
+ 		}
+ 	}
+-	printf("\nSWEET SDHC: %u partitions\n", shown);
+-	if (!part_first) {
+-		printf("SWEET SDHC: no partition \"%s\"\n", want);
+-		goto out;
++	printf("\nSWEET SDHC: %s %u partitions\n", sh->name, shown);
++	if (!*first) {
++		printf("SWEET SDHC: %s no partition \"%s\"\n", sh->name, want);
++		return ENOENT;
+ 	}
++	return 0;
++}
+ 
++static void
++sdhc_hash(uint8_t *buf, const char *name, uint64_t first, uint64_t last)
++{
+ 	uint64_t hash = 0xcbf29ce484222325ull;
+-	uint64_t total = MIN(8192ull, part_last - part_first + 1);   /* 4 MiB */
++	uint64_t total = MIN(8192ull, last - first + 1);   /* 4 MiB */
+ 	uint64_t t0 = mach_absolute_time(), ns;
+ 	for (uint64_t done = 0; done < total; done += MAX_BLOCKS) {
+ 		uint32_t n = (uint32_t)MIN((uint64_t)MAX_BLOCKS, total - done);
+-		if (sdhc_read(part_first + done, n, buf)) {
+-			goto out;
++		if (sdhc_read(first + done, n, buf)) {
++			return;
+ 		}
+ 		for (uint32_t i = 0; i < n * BLK; i++) {
+ 			hash = (hash ^ buf[i]) * 0x100000001b3ull;
+ 		}
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	printf("SWEET SDHC: \"%s\" first %llu sectors fnv1a64 %016llx (%llu ms)\n",
+-	    want, total, hash, ns / NSEC_PER_MSEC);
+-out:
+-	kfree_data(buf, MAX_BLOCKS * BLK);
++	printf("SWEET SDHC: %s \"%s\" first %llu sectors fnv1a64 %016llx (%llu ms)\n",
++	    sh->name, name, total, hash, ns / NSEC_PER_MSEC);
++}
++
++static void
++sdhc_emmc_test(uint8_t *buf)
++{
++	uint32_t resp, err;
++	char want[40] = "boot";
++	uint64_t first, last;
++
++	PE_parse_boot_argn("sdhctest_part", want, sizeof(want));
++	cmd_blksz = BLK;
++	if (sdhc_cmd(8, 0, R1, buf, 1, &resp, &err) == 0) {
++		uint32_t sec = (uint32_t)buf[212] | (uint32_t)buf[213] << 8 | (uint32_t)buf[214] << 16 | (uint32_t)buf[215] << 24;
++		sh->sectors = sec;
++		printf("SWEET SDHC: EXT_CSD rev %u, %u sectors (%u MiB), part_config 0x%02x, "
++		    "bus_width %u, hs_timing 0x%02x, cmdq %u\n", buf[192], sec, sec >> 11,
++		    buf[179], buf[183], buf[185], buf[15]);
++	} else {
++		printf("SWEET SDHC: CMD8 failed (bits 0x%08x)\n", err);
++	}
++	if (sdhc_gpt_find(buf, want, &first, &last) == 0) {
++		sdhc_hash(buf, want, first, last);
++	}
++}
++
++/* ---- microSD (0152) ---- */
++
++static int
++spmi_read(vm_offset_t core, uint32_t sid, uint32_t addr, uint32_t *val)
++{
++	uint32_t ppid = (sid << 8) | ((addr >> 8) & 0xff);
++	int apid = -1;
++	for (int i = 0; i < 512; i++) {
++		uint32_t v = *(volatile uint32_t *)(core + 0x800 + 4 * (uint32_t)i);
++		if (v && ((v >> 8) & 0xfff) == ppid) {
++			apid = i;
++			break;
++		}
++	}
++	if (apid < 0) {
++		return ENOENT;
++	}
++	vm_offset_t ch = ml_io_map(SPMI_OBS_PA + 0x8000u * (uint32_t)apid, 0x1000);
++	if (!ch) {
++		return ENOMEM;
++	}
++	*(volatile uint32_t *)(ch + 0x00) = (1u << 27) | ((addr & 0xff) << 4);  /* EXT_READL, 1 byte */
++	uint64_t end = deadline_ms(2);
++	uint32_t st = 0;
++	while (!(st = *(volatile uint32_t *)(ch + 0x08)) && mach_absolute_time() < end) {
++	}
++	if (st != 1) {
++		return EIO;
++	}
++	*val = *(volatile uint32_t *)(ch + 0x18) & 0xff;
++	return 0;
++}
++
++/* PM660L LDO2 (SD vdd-io) and LDO5 (SD vdd), SID 3: on and ready? */
++static bool
++sd_rails_on(void)
++{
++	vm_offset_t core = ml_io_map(SPMI_CORE_PA, 0x1000);
++	static const struct { const char *name; uint32_t base; } ldo[] = {
++		{ "pm660l_l2 vdd-io", 0x4100 }, { "pm660l_l5 vdd", 0x4400 },
++	};
++	bool ok = core != 0;
++	for (unsigned i = 0; core && i < 2; i++) {
++		uint32_t st = 0, en = 0, lo = 0, hi = 0;
++		int e = spmi_read(core, 3, ldo[i].base + 0x08, &st) | spmi_read(core, 3, ldo[i].base + 0x46, &en) |
++		    spmi_read(core, 3, ldo[i].base + 0x40, &lo) | spmi_read(core, 3, ldo[i].base + 0x41, &hi);
++		printf("SWEET SDHC: %s status 0x%02x en_ctl 0x%02x %u mV (spmi %d)\n",
++		    ldo[i].name, st, en, (hi << 8) | lo, e);
++		if (e || !(en & 0x80) || !(st & 0x80)) {
++			ok = false;
++		}
++	}
++	return ok;
++}
++
++/* GCC SDCC2 apps RCG: source 0 = XO; hid = 2 * divider - 1; M/N width 8 */
++static int
++sd_clock(vm_offset_t gcc, uint32_t hid, uint32_t m, uint32_t n)
++{
++	volatile uint32_t *g = (volatile uint32_t *)gcc;
++	uint32_t cfg = hid & 0x1f;      /* source select 0: XO */
++	if (m && m != n) {
++		g[G_RCG_M / 4] = m;
++		g[G_RCG_N / 4] = ~(n - m) & 0xff;
++		g[G_RCG_D / 4] = ~n & 0xff;
++		cfg |= 2u << 12;        /* dual-edge M/N mode */
++	}
++	g[G_RCG_CFG / 4] = cfg;
++	g[G_RCG_CMD / 4] = g[G_RCG_CMD / 4] | 0x3;    /* ROOT_EN + UPDATE */
++	uint64_t end = deadline_ms(10);
++	while (g[G_RCG_CMD / 4] & 0x1) {
++		if (mach_absolute_time() > end) {
++			return ETIMEDOUT;
++		}
++	}
++	return 0;
++}
++
++static int
++sd_init(void)
++{
++	uint32_t resp, err;
++	vm_offset_t gcc = ml_io_map(GCC_SDCC2_PA, 0x1000);
++	if (!gcc) {
++		return ENOMEM;
++	}
++	volatile uint32_t *g = (volatile uint32_t *)gcc;
++
++	if (!sd_rails_on()) {
++		printf("SWEET SDHC: SD rails are not both on: not touching the SD host\n");
++		return ENXIO;
++	}
++	/* clocks before any register access to the host (an unclocked read can stall) */
++	int e = sd_clock(gcc, 23, 1, 4);        /* XO / 12 * 1/4 = 400 kHz */
++	g[G_AHB_CBCR / 4] = g[G_AHB_CBCR / 4] | 1;
++	g[G_APPS_CBCR / 4] = g[G_APPS_CBCR / 4] | 1;
++	uint64_t end = deadline_ms(10);
++	while ((g[G_AHB_CBCR / 4] | g[G_APPS_CBCR / 4]) & CBCR_OFF) {
++		if (mach_absolute_time() > end) {
++			break;
++		}
++	}
++	printf("SWEET SDHC: SD clocks rcg %d cmd 0x%08x cfg 0x%08x ahb 0x%08x apps 0x%08x\n",
++	    e, g[G_RCG_CMD / 4], g[G_RCG_CFG / 4], g[G_AHB_CBCR / 4], g[G_APPS_CBCR / 4]);
++	if (e || ((g[G_AHB_CBCR / 4] | g[G_APPS_CBCR / 4]) & CBCR_OFF)) {
++		printf("SWEET SDHC: SD clocks did not come on: not touching the SD host\n");
++		return EIO;
++	}
++
++	sh->regs = ml_io_map(SDHC2_PA, 0x1000);
++	if (!sh->regs) {
++		return ENOMEM;
++	}
++	printf("SWEET SDHC: SD host ver 0x%04x caps 0x%08x present 0x%08x\n",
++	    rd(0xfc) >> 16, rd(R_CAPS), rd(R_PRESENT));
++	wr(R_PWR_MASK, 0xf);
++	wr(R_CLKCTL, 1u << 24);                 /* software reset all */
++	end = deadline_ms(100);
++	while (rd(R_CLKCTL) & (1u << 24)) {
++		sdhc_pwr_ack(0);
++		if (mach_absolute_time() > end) {
++			printf("SWEET SDHC: SD reset stuck\n");
++			return EIO;
++		}
++	}
++	uint32_t pw0 = sdhc_pwr_ack(5);
++	wr(R_INTENA, 0x07ff00ffu);
++	wr(R_SIGENA, 0);
++	wr(R_HOSTCTL, (0x0fu << 8) | (3u << 3));        /* 3.3 V bus power on, ADMA2-64, 1-bit */
++	uint32_t pw1 = sdhc_pwr_ack(10);
++	wr(R_CLKCTL, (0xeu << 16) | 1u);                /* timeout, internal clock on, divider 0 */
++	end = deadline_ms(20);
++	while (!(rd(R_CLKCTL) & 2u)) {
++		if (mach_absolute_time() > end) {
++			printf("SWEET SDHC: SD internal clock not stable (0x%08x)\n", rd(R_CLKCTL));
++			return EIO;
++		}
++	}
++	wr(R_CLKCTL, rd(R_CLKCTL) | 4u);                /* SD clock on */
++	spin_ms(2);                                     /* >= 74 clocks at 400 kHz */
++	printf("SWEET SDHC: SD host ready: pwr irq 0x%x/0x%x host 0x%08x clk 0x%08x present 0x%08x\n",
++	    pw0, pw1, rd(R_HOSTCTL), rd(R_CLKCTL), rd(R_PRESENT));
++
++	sdhc_cmd(0, 0, RSP_NONE, NULL, 0, &resp, &err);
++	if (sdhc_cmd(8, 0x1aa, R1, NULL, 0, &resp, &err) || (resp & 0xfff) != 0x1aa) {
++		printf("SWEET SDHC: SD CMD8 failed or no v2 card (resp 0x%08x bits 0x%08x)\n", resp, err);
++		return ENXIO;
++	}
++	uint32_t ocr = 0;
++	end = deadline_ms(1500);
++	do {
++		if (sdhc_cmd(55, 0, R1, NULL, 0, &resp, &err) ||
++		    sdhc_cmd(41, 0x40ff8000u, R3, NULL, 0, &ocr, &err)) {
++			printf("SWEET SDHC: SD ACMD41 failed (bits 0x%08x)\n", err);
++			return EIO;
++		}
++		if (ocr & 0x80000000u) {
++			break;
++		}
++		spin_ms(10);
++	} while (mach_absolute_time() < end);
++	if (!(ocr & 0x80000000u)) {
++		printf("SWEET SDHC: SD card stayed busy (ocr 0x%08x)\n", ocr);
++		return ETIMEDOUT;
++	}
++	if (sdhc_cmd(2, 0, R2, NULL, 0, &resp, &err) || sdhc_cmd(3, 0, R1, NULL, 0, &resp, &err)) {
++		printf("SWEET SDHC: SD CMD2/CMD3 failed (bits 0x%08x)\n", err);
++		return EIO;
++	}
++	sh->rca = resp >> 16;
++	if (sdhc_cmd(9, sh->rca << 16, R2, NULL, 0, &resp, &err)) {
++		printf("SWEET SDHC: SD CMD9 failed (bits 0x%08x)\n", err);
++		return EIO;
++	}
++	/* CSD v2: C_SIZE = CSD[69:48] = response bits [61:40] (SDHCI drops the CRC byte) */
++	uint32_t c_size = (rd(R_RESP1) >> 8) & 0x3fffff;
++	sh->sectors = ((uint64_t)c_size + 1) * 1024;
++	if (sdhc_cmd(7, sh->rca << 16, R1B, NULL, 0, &resp, &err) ||
++	    sdhc_cmd(55, sh->rca << 16, R1, NULL, 0, &resp, &err) ||
++	    sdhc_cmd(6, 2, R1, NULL, 0, &resp, &err)) {     /* ACMD6: 4-bit bus */
++		printf("SWEET SDHC: SD select / 4-bit failed (bits 0x%08x)\n", err);
++		return EIO;
++	}
++	wr(R_HOSTCTL, rd(R_HOSTCTL) | 2u);              /* host 4-bit */
++	/* data clock: XO direct, 19.2 MHz (default speed allows 25 MHz) */
++	wr(R_CLKCTL, rd(R_CLKCTL) & ~4u);
++	e = sd_clock(gcc, 1, 0, 0);
++	wr(R_CLKCTL, rd(R_CLKCTL) | 4u);
++	printf("SWEET SDHC: SD card ocr 0x%08x (%s), rca 0x%x, %llu sectors (%llu MiB), 4-bit, "
++	    "19.2 MHz (rcg %d cfg 0x%08x)\n", ocr, (ocr & 0x40000000u) ? "SDHC/SDXC" : "SDSC",
++	    sh->rca, sh->sectors, sh->sectors >> 11, e, g[G_RCG_CFG / 4]);
++	if (!(ocr & 0x40000000u)) {
++		printf("SWEET SDHC: SDSC (byte-addressed) cards are not supported\n");
++		return ENOTSUP;
++	}
++	return e;
++}
++
++static void
++sdhc_sd_test(uint8_t *buf)
++{
++	uint64_t first, last;
++	if (sdhc_gpt_find(buf, "iosroot", &first, &last)) {
++		return;
++	}
++	/* HFS+ volume header at byte 1024: signature, version, block size, blocks */
++	if (sdhc_read(first + 2, 1, buf) == 0) {
++		printf("SWEET SDHC: SD iosroot volume header '%c%c' version %u block size %u total blocks %u\n",
++		    buf[0], buf[1], (uint32_t)buf[2] << 8 | buf[3],
++		    (uint32_t)buf[40] << 24 | (uint32_t)buf[41] << 16 | (uint32_t)buf[42] << 8 | buf[43],
++		    (uint32_t)buf[44] << 24 | (uint32_t)buf[45] << 16 | (uint32_t)buf[46] << 8 | buf[47]);
++	}
++	sdhc_hash(buf, "iosroot", first, last);
+ }
+ 
+ void sweet_sdhc_test(void);
+@@ -445,33 +698,51 @@ void sweet_sdhc_test(void);
+ void
+ sweet_sdhc_test(void)
+ {
+-	sh.regs = ml_io_map(SDHC1_PA, 0x1000);
+-	vm_offset_t cqe = ml_io_map(CQE_PA, 0x1000);
+-	if (!sh.regs) {
+-		printf("SWEET SDHC: map failed\n");
+-		return;
++	uint32_t which = 1;
++	PE_parse_boot_argn("sdhctest", &which, sizeof(which));
++	uint8_t *buf = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
++	vm_offset_t dma = 0;
++	uint64_t dma_pa = 0;
++	if (kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma);
++		dma_pa = pn ? ptoa_64(pn) : 0;
++		if (!pn) {
++			dma = 0;
++		}
+ 	}
+-	printf("SWEET SDHC: eMMC host ver 0x%04x present 0x%08x host 0x%08x clk 0x%08x ctrl2 0x%08x "
+-	    "sigena 0x%08x cqcfg 0x%08x\n", rd(0xfc) >> 16, rd(R_PRESENT), rd(R_HOSTCTL), rd(R_CLKCTL),
+-	    rd(R_CTRL2), rd(R_SIGENA), cqe ? *(volatile uint32_t *)(cqe + 0x08) : 0xffffffffu);
+-	if (cqe && (*(volatile uint32_t *)(cqe + 0x08) & 1)) {
+-		printf("SWEET SDHC: command queueing engine enabled, not touching the host\n");
++	printf("SWEET SDHC: DMA buffer va 0x%lx pa 0x%llx, test mask %u\n", (unsigned long)dma, dma_pa, which);
++	if (!buf || !dma) {
+ 		return;
+ 	}
+-	if (kmem_alloc_contig(kernel_map, &sh.dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+-		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)sh.dma);
+-		sh.dma_pa = pn ? ptoa_64(pn) : 0;
+-		if (!pn) {
+-			sh.dma = 0;
++	emmc_host.dma = sd_host.dma = dma;
++	emmc_host.dma_pa = sd_host.dma_pa = dma_pa;
++
++	if (which & 1) {
++		sh = &emmc_host;
++		sh->regs = ml_io_map(SDHC1_PA, 0x1000);
++		vm_offset_t cqe = ml_io_map(CQE_PA, 0x1000);
++		if (sh->regs && cqe) {
++			printf("SWEET SDHC: eMMC host ver 0x%04x present 0x%08x host 0x%08x clk 0x%08x "
++			    "ctrl2 0x%08x cqcfg 0x%08x\n", rd(0xfc) >> 16, rd(R_PRESENT), rd(R_HOSTCTL),
++			    rd(R_CLKCTL), rd(R_CTRL2), *(volatile uint32_t *)(cqe + 0x08));
++			if (*(volatile uint32_t *)(cqe + 0x08) & 1) {
++				printf("SWEET SDHC: command queueing engine enabled, not touching the host\n");
++			} else if (sdhc_find_card() == 0) {
++				sh->ready = true;
++				sdhc_emmc_test(buf);
++			}
+ 		}
+-	} else {
+-		sh.dma = 0;
+ 	}
+-	printf("SWEET SDHC: DMA buffer va 0x%lx pa 0x%llx\n", (unsigned long)sh.dma, sh.dma_pa);
+-	if (sdhc_find_card() == 0) {
+-		sh.ready = true;
+-		sdhc_test();
++	if (which & 2) {
++		sh = &sd_host;
++		cmd_blksz = BLK;
++		if (sd_init() == 0) {
++			sh->ready = true;
++			sdhc_sd_test(buf);
++		}
+ 	}
++	sh = &emmc_host;
++	kfree_data(buf, MAX_BLOCKS * BLK);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
