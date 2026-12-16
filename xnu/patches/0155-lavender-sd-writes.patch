@@ -1,0 +1,220 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 07fd54b..dab1dca 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -21,6 +21,9 @@
+  * 0154: rd=sdroot0 roots on the microSD GPT partition named by sdroot=
+  * (default "iosroot"): /dev/sdroot0 (block) and /dev/rsdroot0 (char),
+  * read-only, polled ADMA2 under one mutex.
++ * 0155: with sdrw=1 the partition is writable (CMD24/CMD25 by ADMA2, SD
++ * host only, only inside the partition; each write is followed by CMD13
++ * until the card is back in tran). The eMMC allowlist is unchanged.
+  *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+@@ -163,6 +166,8 @@ static struct sdhc_host emmc_host = { .name = "eMMC" };
+ static struct sdhc_host sd_host = { .name = "SD", .is_sd = true };
+ static struct sdhc_host *sh = &emmc_host;       /* host of the command in flight */
+ static uint32_t cmd_blksz = BLK;                /* block size of the next data command */
++static bool cmd_write;                          /* next data command writes buf to the card */
++#define R1_ERRORS       0xfdf90008u     /* R1 card status error bits */
+ 
+ static inline uint32_t
+ rd(uint32_t off)
+@@ -237,6 +242,8 @@ sdhc_cmd_allowed(uint32_t idx)
+ 		case 0: case 2: case 3: case 6: case 7: case 8: case 9: case 12:
+ 		case 13: case 16: case 17: case 18: case 41: case 51: case 55:
+ 			return true;
++		case 24: case 25:
++			return cmd_write;
+ 		default:
+ 			return false;
+ 		}
+@@ -279,7 +286,10 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 	uint32_t xm = 0;
+ 	if (blocks) {
+ 		wr(R_BLKSZ, (blocks << 16) | cmd_blksz);
+-		xm = XM_DMA | XM_READ | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
++		xm = XM_DMA | (cmd_write ? 0 : XM_READ) | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
++		if (cmd_write) {
++			memcpy((void *)(sh->dma + DMA_DATA_OFF), buf, len);
++		}
+ 		flags |= CMD_DATA;
+ 		struct adma_desc *d = (struct adma_desc *)(sh->dma + DMA_DESC_OFF);
+ 		uint32_t n = 0;
+@@ -329,7 +339,7 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 			return EIO;
+ 		}
+ 		wr(R_INTSTAT, IS_XFER_DONE);
+-		if (blocks) {
++		if (blocks && !cmd_write) {
+ 			flush_dcache64((addr64_t)(sh->dma_pa + DMA_DATA_OFF), len, TRUE);
+ 			memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
+ 		}
+@@ -358,6 +368,51 @@ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+ 	return 0;
+ }
+ 
++/* SD only (0155): CMD24/CMD25, then CMD13 until the card is back in tran */
++static int
++sdhc_write(uint64_t lba, uint32_t blocks, const uint8_t *buf)
++{
++	uint32_t resp, err;
++	if (!sh->is_sd) {
++		panic("SWEET SDHC: write to %s refused", sh->name);
++	}
++	while (blocks) {
++		uint32_t n = MIN(blocks, MAX_BLOCKS);
++		cmd_write = true;
++		int e = sdhc_cmd(n > 1 ? 25 : 24, (uint32_t)lba, R1, (uint8_t *)(uintptr_t)buf, n, &resp, &err);
++		cmd_write = false;
++		if (!e && (resp & R1_ERRORS)) {
++			e = EIO;
++			err = resp;
++		}
++		uint64_t end = deadline_ms(2000);
++		uint32_t st = 0;
++		while (!e) {
++			e = sdhc_cmd(13, sh->rca << 16, R1, NULL, 0, &st, &err);
++			if (!e && (st & R1_ERRORS)) {
++				e = EIO;
++				err = st;
++			}
++			if (e || (((st >> 9) & 0xf) == 4 && (st & (1u << 8)))) {
++				break;
++			}
++			if (mach_absolute_time() > end) {
++				e = ETIMEDOUT;
++				err = st;
++			}
++		}
++		if (e) {
++			printf("SWEET SDHC: %s write lba 0x%llx n %u failed %d (bits 0x%08x)\n",
++			    sh->name, lba, n, e, err);
++			return e;
++		}
++		lba += n;
++		blocks -= n;
++		buf += n * BLK;
++	}
++	return 0;
++}
++
+ static int
+ sdhc_find_card(void)
+ {
+@@ -788,6 +843,8 @@ static struct {
+ 	bool ready;
+ 	uint64_t first, nsect;          /* partition, 512-byte sectors */
+ 	uint32_t secsize;               /* logical block size seen by the filesystem */
++	bool rw;                        /* sdrw=1 */
++	uint64_t writes, wsect;
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	uint8_t *bounce;
+@@ -799,7 +856,7 @@ sdp_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct pr
+ 	if (!sdp.ready) {
+ 		return ENXIO;
+ 	}
+-	return (flags & FWRITE) ? EROFS : 0;
++	return ((flags & FWRITE) && !sdp.rw) ? EROFS : 0;
+ }
+ 
+ static int
+@@ -817,8 +874,10 @@ sdp_strategy(buf_t bp)
+ 	uint32_t count = buf_count(bp);
+ 	uint64_t part_bytes = sdp.nsect * BLK;
+ 
++	bool rd = (buf_flags(bp) & B_READ) != 0;
++
+ 	buf_setresid(bp, count);
+-	if (!(buf_flags(bp) & B_READ)) {
++	if (!rd && !sdp.rw) {
+ 		error = EROFS;
+ 		goto done;
+ 	}
+@@ -841,10 +900,27 @@ sdp_strategy(buf_t bp)
+ 		uint32_t skip = (uint32_t)(pos % BLK);
+ 		uint32_t want = MIN(count - done, MAX_BLOCKS * BLK - skip);
+ 		uint32_t blocks = (skip + want + BLK - 1) / BLK;
+-		if (skip == 0 && want % BLK == 0) {
+-			error = sdhc_read(sdp.first + pos / BLK, blocks, (uint8_t *)vaddr + done);
++		uint64_t lba = sdp.first + pos / BLK;
++		if (lba < sdp.first || lba + blocks > sdp.first + sdp.nsect) {
++			panic("SWEET SDHC: I/O outside the partition (lba 0x%llx n %u)", lba, blocks);
++		}
++		if (!rd) {
++			if (skip || want % BLK) {
++				/* partial sector: read, merge, write back */
++				error = sdhc_read(lba, blocks, sdp.bounce);
++				if (!error) {
++					memcpy(sdp.bounce + skip, vaddr + done, want);
++					error = sdhc_write(lba, blocks, sdp.bounce);
++				}
++			} else {
++				error = sdhc_write(lba, blocks, (const uint8_t *)vaddr + done);
++			}
++			sdp.writes++;
++			sdp.wsect += blocks;
++		} else if (skip == 0 && want % BLK == 0) {
++			error = sdhc_read(lba, blocks, (uint8_t *)vaddr + done);
+ 		} else {
+-			error = sdhc_read(sdp.first + pos / BLK, blocks, sdp.bounce);
++			error = sdhc_read(lba, blocks, sdp.bounce);
+ 			if (!error) {
+ 				memcpy(vaddr + done, sdp.bounce + skip, want);
+ 			}
+@@ -893,13 +969,15 @@ sdp_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*o = sdp.nsect * BLK / sdp.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+-		*f = 0;
++		*f = sdp.rw;
+ 		return 0;
++	case DKIOCSYNCHRONIZE:
++		return 0;       /* every write completes before strategy returns */
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+ 		*o = MAX_BLOCKS * BLK / sdp.secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = 0;
++		*o = sdp.rw ? MAX_BLOCKS * BLK / sdp.secsize : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -935,9 +1013,12 @@ sdp_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ }
+ 
+ static int
+-sdp_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++sdp_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return EROFS;
++	if (!sdp.rw) {
++		return EROFS;
++	}
++	return physio(sdp_strategy, NULL, dev, B_WRITE, minphys, uio, (int)sdp.secsize);
+ }
+ 
+ static const struct bdevsw sdp_bdevsw = {
+@@ -1008,6 +1089,9 @@ sdp_init(void)
+ 	sdp.first = first;
+ 	sdp.nsect = last - first + 1;
+ 	sdp.secsize = DEV_BSIZE;
++	uint32_t rw = 0;
++	PE_parse_boot_argn("sdrw", &rw, sizeof(rw));
++	sdp.rw = rw != 0;
+ 	sdp.bmajor = bdevsw_add(-1, &sdp_bdevsw);
+ 	if (sdp.bmajor < 0) {
+ 		return ENXIO;
+@@ -1020,8 +1104,8 @@ sdp_init(void)
+ 	devfs_make_node(sdp.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "sdroot0");
+ 	devfs_make_node(makedev(sdp.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rsdroot0");
+ 	sdp.ready = true;
+-	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, read-only, /dev/sdroot0 major %d\n",
+-	    want, sdp.first, sdp.nsect >> 11, sdp.bmajor);
++	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
++	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
+ 	return 0;
+ }
+ 
