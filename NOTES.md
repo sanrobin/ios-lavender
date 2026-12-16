@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 20 result: no IRQ-masking caller; suspect sweet MMIO drivers; boot 21 (Claude, 2026-12-16)
+- Boot 20: `shim/out/xnu/boot20.img` (SHA-256 287b2074...), payload20 = 0148 kernel (CI 49701435953, e7383bb) + boot 19 inputs and cmdline. Left 2 h. Log `twentieth-boot.log` (pulled with `adb exec-out`), symbols `boot20.symbols`, decoder `shim/out/xnu/read_mask_slot.py LOG SYMBOLS`.
+- Observed slot: unmasked (0), 1113 masking calls. Last mask at CNTVCT 17.36 s in `semaphore_signal_internal` <- `semaphore_signal` <- `IOService::registerService` (SweetHIDTouch::start); unmasked 2 us later. No `ml_set_interrupts_enabled` call at all afterwards, for 2 h. No `<W>`, 332 `<C>`.
+- Observed: this time the backlog drain ran to the end of the ring ("SWEET HID: touch registered" is the last text). Boot 19 stopped earlier, mid-drain. The line counts differ (153 vs 181 rows), so a fixed fbcon row is ruled out.
+- Inference (guess): Gold is stalled on a bus access, not spinning with DAIF masked. A core blocked on an MMIO transaction to nothing takes no IRQ and calls nothing. The candidates are sweet/topaz drivers that are on by default and start kernel threads right after SweetHID: keys (0060/0087: SPMI 0x01c40000, 0x01c0a000, 0x03e00000) and touch (GCC 0x01400000, TLMM 0x00500000/0x00d00000; SM6115 addresses). Also USB (sweetusb defaults to 1: GCC 0x100000, DWC3 0x0a600000). AppleCLCD MDP maps (0x05e0xxxx) match disp0, which the lavender ADT lacks.
+- Boot 21 (`boot21.img`, SHA-256 82990ccb..., payload21): 0148 kernel, cmdline + `sweetkeys=0 sweettouch=0 sweetusb=0 sweetbattery=0 sweetfb_direct=0`. If it gets past setconf, make these default-off for lavender in a patch.
+
 ### Boot 19 result: Gold never enters cpu_idle; 0148 mask-slot patch (Claude, 2026-12-16)
 - Boot 19: `shim/out/xnu/boot19.img` (SHA-256 1013f982...), payload19 = 0147 kernel (run 49592899865, c12fcf6) + boot13.adt + init-ramdisk17 + boot 17 cmdline, loader `LOADER_DEFS=-DSILVER_TRACE`. Phone left 3 min. Log `shim/out/xnu/nineteenth-boot.log`, symbols `boot19.symbols` (llvm-nm; types are s/S, so read_irq_trace.py does not resolve them).
 - Observed: zero `<W>`/`<L>` records. `_cpu_idle` calls `_sweet_idle_report` at entry (checked in the disassembly), and `sweet_pstore_note` works (`<P>`, `<R1><R2>` present). So Gold never ran cpu_idle after the pstore probe. 327 `<C>` (every IRQ is logged up to 2048), no `<G>`. The last `<C>` is `_fbcon_transmit_data+0x24c`, the row-clear fill loop (not a hang loop by itself).
