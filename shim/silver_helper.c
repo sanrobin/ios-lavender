@@ -2,8 +2,8 @@
  * Silver helpers (lavender). The Kryo 260 Silver cores have no 16 KB
  * granule, so XNU never runs on them. After Gold 0x100 is started, Silver 0
  * stays in the loader, starts Silver 1-3 with PSCI CPU_ON and all four serve
- * a mailbox at SILVERBOX_PA (unused part of the ABL splash region, mapped
- * non-cacheable here and as device memory by XNU).
+ * a mailbox at SILVERBOX_PA (loader memory below XNU, mapped non-cacheable
+ * here and as device memory by XNU).
  *
  * Job (SweetFramebuffer): copy a frame from a cached, physically contiguous
  * shadow buffer in XNU memory into the scanned-out splash framebuffer. Each
@@ -48,11 +48,11 @@ static void build_tables(void)
 {
 	for (int i = 0; i < 512; i++)
 		l2_80[i] = 0;
-	/* loader: 0x80000000-0x803fffff */
-	for (uint64_t pa = 0x80000000ull; pa < 0x80400000ull; pa += 0x200000)
-		l2_80[(pa - 0x80000000ull) >> 21] = pa | (BLK_WB & ~UXN);
-	/* splash framebuffer + mailbox: 0x9d400000-0x9f7fffff */
-	for (uint64_t pa = 0x9d400000ull; pa < 0x9f800000ull; pa += 0x200000)
+	/* loader: 0x80000000-0x801fffff; mailbox block 0x80200000 NC */
+	l2_80[0] = 0x80000000ull | (BLK_WB & ~UXN);
+	l2_80[1] = SILVERBOX_PA | BLK_NC;
+	/* splash framebuffer only (NC can be read speculatively: not the rest of the region) */
+	for (uint64_t pa = 0x9d400000ull; pa < SILVERBOX_FB_END; pa += 0x200000)
 		l2_80[(pa - 0x80000000ull) >> 21] = pa | BLK_NC;
 	/* XNU DRAM */
 	for (uint64_t pa = 0xa4000000ull; pa < 0xc0000000ull; pa += 0x200000)
@@ -113,7 +113,7 @@ static int job_ok(uint64_t src, uint64_t dst, uint32_t ss, uint32_t ds, uint32_t
 	return rows && bytes && !(bytes & 7) && !(src & 7) && !(dst & 7) && !(ss & 7) && !(ds & 7) &&
 	    bytes <= ss && bytes <= ds &&
 	    src >= 0xa4000000ull && send <= 0x100000000ull &&
-	    dst >= 0x9d400000ull && dend <= SILVERBOX_PA;
+	    dst >= 0x9d400000ull && dend <= SILVERBOX_FB_END;
 }
 
 __attribute__((noreturn)) static void serve(uint32_t k)

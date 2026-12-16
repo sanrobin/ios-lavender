@@ -90,7 +90,7 @@ silver_fault:
 	mrs x10, mpidr_el1
 	and x10, x10, #3
 	lsl x10, x10, #5
-	movz x11, #0x9f00, lsl #16
+	movz x11, #0x8020, lsl #16
 	add x11, x11, #0x100
 	add x11, x11, x10
 	ldr x12, [x11, #24]

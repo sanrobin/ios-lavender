@@ -4,9 +4,11 @@
 #define SILVERBOX_H
 #include <stdint.h>
 
-#define SILVERBOX_PA		0x9f000000ull	/* splash region, after the framebuffer */
+#define SILVERBOX_PA		0x80200000ull	/* loader memory, below XNU (boot 40-42: the splash
+						 * region past the framebuffer raised SErrors) */
+#define SILVERBOX_FB_END	0x9de00000ull	/* splash framebuffer 0x9d400000 + 1080x2340x4, 2 MB up */
 #define SILVERBOX_MAGIC		0x534c5652u	/* 'SLVR' */
-#define SILVERBOX_VERSION	2u
+#define SILVERBOX_VERSION	3u
 #define SILVERBOX_MAX		4
 
 struct silverbox {
