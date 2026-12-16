@@ -46,11 +46,36 @@ static void sdhc_regs(const char *name, uintptr_t hc, uint32_t ahb, uint32_t app
 	con_hex2(name, "adma_lo=", rd32(hc + 0x58), "ctrl2=", rd32(hc + 0x3c));
 }
 
+#define SPMI_CNFG	0x0800a000UL
+static int apid_shift = 8;	/* ppid field position in the apid table entry */
+
+/* probe 2: dump the table instead of trusting the v2 layout blindly */
+static void spmi_dump(void)
+{
+	int shown = 0, nonzero = 0;
+	for (int apid = 0; apid < 512; apid++) {
+		uint32_t v = rd32(SPMI_CORE + 0x800 + 4 * apid);
+		if (!v)
+			continue;
+		nonzero++;
+		uint32_t periph = (v >> 8) & 0xff;
+		/* probe 3: every LDO-range channel (0x40-0x4f) and the SMPS/BOB ones */
+		if (shown < 48 && ((periph >= 0x40 && periph <= 0x4f) || (periph >= 0xa0 && periph <= 0xa2))) {
+			con_hex2("APID", "n=", apid, "v=", v);
+			shown++;
+		}
+	}
+	con_hex("APID nonzero", nonzero);
+	for (int apid = 0; apid < 8; apid++)
+		con_hex2("OWNER", "n=", apid, "v=", rd32(SPMI_CNFG + 0x700 + 4 * apid));
+	con_hex2("CORE", "0x0=", rd32(SPMI_CORE), "0x4=", rd32(SPMI_CORE + 4));
+}
+
 static int spmi_apid(uint32_t ppid)
 {
 	for (int apid = 0; apid < 512; apid++) {
 		uint32_t v = rd32(SPMI_CORE + 0x800 + 4 * apid);
-		if (v && ((v >> 8) & 0xfff) == ppid)
+		if (v && ((v >> apid_shift) & 0xfff) == ppid)
 			return apid;
 	}
 	return -1;
@@ -99,8 +124,20 @@ void sdhc_probe(void)
 	sdhc_regs("SDCC1", 0x0c0c4000UL, 0x16008, 0x16004);
 	sdhc_regs("SDCC2", 0x0c084000UL, 0x14008, 0x14004);
 	con_hex("SPMI ver", rd32(SPMI_CORE + 0x0));
-	ldo("L2B vio", 2, 0x4100);	/* pm660l_l2: SD vdd-io */
-	ldo("L5B vdd", 2, 0x4400);	/* pm660l_l5: SD vdd */
-	ldo("L4B emmc", 2, 0x4300);	/* pm660l_l4: eMMC vdd (should be on) */
+	spmi_dump();
+	/* known-present peripheral first: PM660 (SID 0) REVID at 0x100 */
+	uint32_t st;
+	int t = spmi_read(0, 0x104, &st);
+	con_hex2("REVID shift8", "type=", (uint32_t)t, "st=", st);
+	if (t < 0) {
+		apid_shift = 0;
+		t = spmi_read(0, 0x104, &st);
+		con_hex2("REVID shift0", "type=", (uint32_t)t, "st=", st);
+	}
+	/* PM660L regulators are on its second SID (3): probe 3 apid table */
+	ldo("L2B vio", 3, 0x4100);	/* pm660l_l2: SD vdd-io */
+	ldo("L5B vdd", 3, 0x4400);	/* pm660l_l5: SD vdd */
+	ldo("L4B emmc", 3, 0x4300);	/* pm660l_l4: eMMC vdd (must be on) */
+	ldo("L8A emmcio", 1, 0x4700);	/* pm660_l8: eMMC vdd-io (must be on) */
 	(void)clk_on;
 }

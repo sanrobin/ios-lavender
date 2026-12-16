@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### SD power rails are on at handoff (Claude, 2026-12-16)
+- SPMI arbiter v3 at 0x0800f000 works. apid table at core+0x800+4*apid, entry bits [19:8] = ppid (sid<<8|periph); 189 entries. Observer read EXT_READL, channel at 0x09400000 + 0x8000*apid, STATUS 1 = done, RDATA0 at +0x18. Checked: PM660 REVID (SID 0, 0x104) type 0x51.
+- The PMIC regulators are on the odd SIDs. PM660 LDOs: SID 1, 0x4000 + (n-1)*0x100. PM660L LDOs: SID 3 (0x4000-0x4900), BOB at SID 3 0xa000/0xa100 (probe 3, `sdprobe3.log`).
+- Probe 4 (`sdprobe4.img`, `sdprobe4.log`), the phone warm-booted from recovery: pm660l_l2 (SD vdd-io) type/sub 0x04/0x46, en_ctl 0x80, status 0x94, VSET 0x0B90 = 2960 mV. pm660l_l5 (SD vdd) 0x04/0x49, on, 2960 mV. Controls: pm660l_l4 (eMMC vdd) on 2960 mV; pm660_l8 (eMMC vdd-io) on 1800 mV. So SD vdd and vdd-io are on at XNU handoff, 3 V signalling (no UHS).
+- Caveat (not tested): only warm boots from recovery so far (Linux had the card powered). A cold power-on may leave L2/L5 off; the SD driver must check en_ctl/status first and refuse if they are off.
+- Next: 0152 SD init on sdhc_2 (GCC sdcc2 clocks + RCG 400 kHz, full SD init, 4-bit, 25/50 MHz, ADMA2), read the microSD GPT and find `iosroot`.
+
 ### Boot 24: XNU reads the eMMC by ADMA2 (Claude, 2026-12-16)
 - 0151 (`xnu/patches/0151-lavender-sdhci-adma2.patch`, CI 49761963993, a3537d7, kernel `shim/out/xnu/kernel-0151`). Boot 24 = `boot24.img` (SHA-256 cbe248fa...), payload24 = boot 22 cmdline. Log `twentyfourth-boot.log`.
 - Observed (pass): DMA buffer pa 0xa6c1c000. RCA 2, tran. EXT_CSD by ADMA2: rev 8, 244285440 sectors (119280 MiB), part_config 0, bus_width 2 (8-bit), hs_timing 2 (HS200), cmdq 0. GPT: 68 entries, 66 partitions, which match Android (boot@0x160000+0x20000, userdata@0xec0000+0xda37fdf, ...). "boot" first 8192 sectors fnv1a64 fe0a44849041b76c, identical to the recovery reference, in 216 ms (~19 MB/s with the hashing). The boot then continued to PID 1 as in boot 21.
