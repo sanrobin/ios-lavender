@@ -1,0 +1,29 @@
+/* Mailbox between XNU (Gold) and the Silver helpers (silver_helper.c). Keep
+ * in step with the copy in SweetFramebuffer.cpp (xnu patch 0165). */
+#ifndef SILVERBOX_H
+#define SILVERBOX_H
+#include <stdint.h>
+
+#define SILVERBOX_PA		0x9f000000ull	/* splash region, after the framebuffer */
+#define SILVERBOX_MAGIC		0x534c5652u	/* 'SLVR' */
+#define SILVERBOX_VERSION	1u
+#define SILVERBOX_MAX		4
+
+struct silverbox {
+	uint32_t magic, version;		/* 0x00 */
+	uint32_t helpers, pad;			/* 0x08 helpers started */
+	uint64_t req;				/* 0x10 job sequence (XNU) */
+	uint64_t parts;				/* 0x18 strips (XNU) */
+	uint64_t src_pa, dst_pa;		/* 0x20 */
+	uint32_t src_stride, dst_stride;	/* 0x30 */
+	uint32_t row_bytes, rows;		/* 0x38 */
+	uint64_t heartbeat[SILVERBOX_MAX];	/* 0x40 */
+	uint64_t done[SILVERBOX_MAX];		/* 0x60 */
+	uint64_t ticks[SILVERBOX_MAX];		/* 0x80 last strip, 19.2 MHz ticks */
+	uint64_t jobs[SILVERBOX_MAX];		/* 0xa0 */
+	uint64_t psci[SILVERBOX_MAX];		/* 0xc0 CPU_ON results */
+	uint64_t bad;				/* 0xe0 rejected jobs */
+	uint64_t pad2[3];
+};
+_Static_assert(sizeof(struct silverbox) == 0x100, "silverbox layout");
+#endif
