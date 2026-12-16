@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 27: rd=sdroot0 finds the root, HFS mount needs a journal write (Claude, 2026-12-16)
+
+- 0154 (CI 49785695891): /dev/sdroot0 + /dev/rsdroot0 for the `iosroot` GPT partition (sdroot= picks another), read-only, polled ADMA2 under one mutex; IOFindBSDRoot hook for rd=sdroot0 next to ufsroot0.
+- Boot 27 (boot27.img, rd=sdroot0, no RAM disk, sweet launchd args without ufsrw/rootrw): SD init as boot 26, `BSD root: sdroot0, major 1, minor 0`, then `hfs: Initializing the journal (joffset 0xc2000 sz 0x800000)` -> `do_jnl_io: strategy err 0x1e` (EROFS from our driver) -> mount error 22 -> `cannot mount root, errno = 19`, retried 8 times. Log shim/out/xnu/twentyseventh-boot.log.
+- Cause (observed): mkiosroot.sh makes the journal with mkfs.hfsplus -J, which flags it need-init; XNU HFS must write the journal header at the first mount, even read-only. Sweet's first boots were rootrw. Next: SD write support (CMD24/25, SD only, needs the user's OK before the first write boot), or a non-journaled root image.
+
 ### Boots 25-26: XNU reads the microSD; iOS root verified (Claude, 2026-12-16)
 
 - 0152 (commit 58368ca, CI 49779712101): sdhc_2 driver. SPMI rail check, GCC SDCC2 RCG from XO (400 kHz, then 19.2 MHz), reset, msm pwr-irq handshake, SD init, ADMA2. `sdhctest=` is now a mask: 1 eMMC, 2 SD.
