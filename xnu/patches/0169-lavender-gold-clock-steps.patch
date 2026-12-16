@@ -1,0 +1,70 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index db7c15d..aa65c3c 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -72,6 +72,15 @@
+  * 4 SAW gold-l2, 8 APM, 16 fuse, 32 SPMI SMPS scan. Each group logs first
+  * and waits 100 ms after, so a late SError names its group.
+  *
++ * 0169: Gold clock steps (boot-arg goldmhz=1113|1401|1747, default 0 =
++ * leave ABL's 600 MHz GPLL0). Boot 51: the Gold rail (PM660 S1-S3, not
++ * RPM-managed) sits at 868-872 mV; the stock perfcl corner ceilings are
++ * 644/708/788 mV for 1113.6/1401.6/1747.2 MHz, so these steps need no
++ * voltage change (none is made). The perf PLL (0x17816000, unused while
++ * the cluster runs from GPLL0) is reprogrammed like clk-cpu-osm-660.c
++ * clk_osm_setup_cluster_pll with the new L value, then the APCS RCG
++ * (0x17811050/54) moves from GPLL_SEL 0x401 to PLL_MAIN_SEL 0x301.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -1850,6 +1859,49 @@ cpuclk_probe(void)
+ 				    sid, b, v[0], v[1], v[2], v[3], v[4], v[5], v[6], e);
+ 			}
+ 		}
++#undef R32
++	}
++	uint32_t mhz = 0;
++	PE_parse_boot_argn("goldmhz", &mhz, sizeof(mhz));
++	uint32_t lval = mhz == 1113 ? 58 : mhz == 1401 ? 73 : mhz == 1747 ? 91 : 0;
++	if (mhz && !lval) {
++		printf("SWEET CPUCLK: goldmhz=%u not allowed (1113, 1401, 1747)\n", mhz);
++	}
++	if (lval && pll && rcg) {
++#define W32(b, o, v) (*(volatile uint32_t *)((b) + (o)) = (v))
++#define R32(b, o) (*(volatile uint32_t *)((b) + (o)))
++		if ((R32(rcg, 0x54) & 0x700) != 0x400) {
++			printf("SWEET CPUCLK: apcs rcg cfg 0x%08x not on GPLL0: gold clock left alone\n", R32(rcg, 0x54));
++		} else {
++			W32(pll, 0x0, 0x0);            /* PLL off (cluster is on GPLL0) */
++			W32(pll, 0x4, lval);
++			W32(pll, 0x10, 0x20004aa8);    /* CONFIG_CTL_LO, as clk-cpu-osm-660 */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			W32(pll, 0x0, 0x2);            /* BYPASSNL */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			IODelay(10);
++			W32(pll, 0x0, 0x6);            /* + RESET_N */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			IODelay(75);
++			W32(pll, 0x0, 0x7);            /* + OUTCTRL */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			uint64_t end = deadline_ms(5);
++			while (!(R32(pll, 0x2c) & (1u << 16)) && mach_absolute_time() < end) {
++			}
++			uint32_t st = R32(pll, 0x2c);
++			if (!(st & (1u << 16))) {
++				printf("SWEET CPUCLK: perf pll L %u did not lock (status 0x%08x): staying on GPLL0\n", lval, st);
++			} else {
++				W32(rcg, 0x54, 0x301);         /* PLL_MAIN_SEL, div 1 */
++				W32(rcg, 0x50, R32(rcg, 0x50) | 0x3);
++				end = deadline_ms(5);
++				while ((R32(rcg, 0x50) & 0x1) && mach_absolute_time() < end) {
++				}
++				printf("SWEET CPUCLK: gold -> perf pll L %u (%u MHz): pll status 0x%08x, rcg cmd 0x%08x cfg 0x%08x\n",
++				    lval, lval * 192 / 10, st, R32(rcg, 0x50), R32(rcg, 0x54));
++			}
++		}
++#undef W32
+ #undef R32
+ 	}
+ 	uint64_t pmcr = __builtin_arm_rsr64("PMCR_EL0");
