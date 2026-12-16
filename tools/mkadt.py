@@ -212,8 +212,14 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
             ('canvas-height', u32(2400 if native else 2436)),
         ])])
     if lavender:
+        # lavender: no wlan. disp0 stays with "no-mdp" (kernel 0157): AppleCLCD
+        # then maps no display registers and copies frames into the ABL
+        # splash framebuffer, which the SDM660 MDP keeps scanning out.
         arm_io.children = [c for c in arm_io.children
-                           if c.props[0][2] not in (cstr('wlan'), cstr('disp0'))]
+                           if c.props[0][2] != cstr('wlan')]
+        for c in arm_io.children:
+            if c.props[0][2] == cstr('disp0'):
+                c.props.append(('no-mdp', 0, u32(1)))
 
     fbcon = node('sweet-fbcon', [
         ph(),
