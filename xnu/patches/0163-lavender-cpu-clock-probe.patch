@@ -1,0 +1,69 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 1f71800..ce08068 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -58,6 +58,10 @@
+  * then 50 MHz from GPLL0 (600 MHz / 12, RCG source 1) and host HISPD; back
+  * to XO 19.2 MHz if the RCG does not latch. sdp_init times a 4 MiB read.
+  *
++ * 0163: read-only CPU clock probe: perf (Gold) cluster PLL 0x17816000 (L_VAL
++ * +4, x 19.2 MHz), its APCS RCG 0x17811050/54, the OSM block 0x179c0000,
++ * and the cycle counter over 50 ms on each Gold CPU that runs the probe.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -1116,6 +1120,7 @@ static void sdlog_start(void);
+ static void sdseed_start(void);
+ static void lavender_keys_start(void);
+ static void lavender_touch_start(void);
++static void cpuclk_probe(void);
+ 
+ static int
+ sdp_init(void)
+@@ -1187,6 +1192,7 @@ sdp_init(void)
+ 	sdseed_start();
+ 	lavender_keys_start();
+ 	lavender_touch_start();
++	cpuclk_probe();
+ 	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
+ 	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
+ 	return 0;
+@@ -1755,6 +1761,37 @@ lavender_touch_start(void)
+ 	}
+ }
+ 
++/* ---- 0163: CPU clock probe (read only) ---- */
++
++static void
++cpuclk_probe(void)
++{
++	vm_offset_t pll = ml_io_map(0x17816000, 0x1000), rcg = ml_io_map(0x17811000, 0x1000);
++	vm_offset_t osm = ml_io_map(0x179c0000, 0x4000), pwr = ml_io_map(0x17916000, 0x1000);
++	if (pll && rcg && osm && pwr) {
++#define R32(b, o) (*(volatile uint32_t *)((b) + (o)))
++		printf("SWEET CPUCLK: perf pll mode 0x%08x l_val 0x%x (%u MHz) user_ctl 0x%08x; apcs rcg cmd 0x%08x cfg 0x%08x; "
++		    "pwr pll l_val 0x%x (%u MHz)\n", R32(pll, 0), R32(pll, 4), (R32(pll, 4) & 0xff) * 192 / 10,
++		    R32(pll, 0xc), R32(rcg, 0x50), R32(rcg, 0x54), R32(pwr, 4), (R32(pwr, 4) & 0xff) * 192 / 10);
++		printf("SWEET CPUCLK: osm[0..0x40]:");
++		for (uint32_t o = 0; o < 0x40; o += 4) {
++			printf(" %08x", R32(osm, o));
++		}
++		printf("\n");
++#undef R32
++	}
++	uint64_t pmcr = __builtin_arm_rsr64("PMCR_EL0");
++	__builtin_arm_wsr64("PMCR_EL0", pmcr | 1);              /* E */
++	__builtin_arm_wsr64("PMCNTENSET_EL0", 1ull << 31);       /* cycle counter */
++	__asm__ volatile ("isb");
++	uint64_t c0 = __builtin_arm_rsr64("PMCCNTR_EL0"), t0 = mach_absolute_time(), ns;
++	spin_ms(50);
++	uint64_t c1 = __builtin_arm_rsr64("PMCCNTR_EL0"), t1 = mach_absolute_time();
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	printf("SWEET CPUCLK: cpu mpidr 0x%llx: %llu cycles in %llu us = %llu MHz (pmcr 0x%llx)\n",
++	    __builtin_arm_rsr64("MPIDR_EL1") & 0xffff, c1 - c0, ns / 1000, ns ? (c1 - c0) * 1000 / ns : 0, pmcr);
++}
++
+ /* Root device for rd=sdroot0 (IOFindBSDRoot). */
+ int sweet_sdhc_rootdev(dev_t *dev);
+ 
