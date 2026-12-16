@@ -1,0 +1,85 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 801874f..1f71800 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -54,6 +54,10 @@
+  * The touch IC itself is never reset or written except the 1-byte
+  * event-buffer pointer before each read.
+  *
++ * 0162: SD high speed (sdhs=0 off): CMD6 switch to function 1 of group 1,
++ * then 50 MHz from GPLL0 (600 MHz / 12, RCG source 1) and host HISPD; back
++ * to XO 19.2 MHz if the RCG does not latch. sdp_init times a 4 MiB read.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -643,12 +647,12 @@ sd_rails_on(void)
+ 	return ok;
+ }
+ 
+-/* GCC SDCC2 apps RCG: source 0 = XO; hid = 2 * divider - 1; M/N width 8 */
++/* GCC SDCC2 apps RCG: hid = 2 * divider - 1, | source << 8 (0 XO, 1 GPLL0); M/N width 8 */
+ static int
+ sd_clock(vm_offset_t gcc, uint32_t hid, uint32_t m, uint32_t n)
+ {
+ 	volatile uint32_t *g = (volatile uint32_t *)gcc;
+-	uint32_t cfg = hid & 0x1f;      /* source select 0: XO */
++	uint32_t cfg = hid & 0x71f;
+ 	if (m && m != n) {
+ 		g[G_RCG_M / 4] = m;
+ 		g[G_RCG_N / 4] = ~(n - m) & 0xff;
+@@ -788,9 +792,35 @@ sd_init(void)
+ 	wr(R_CLKCTL, rd(R_CLKCTL) & ~4u);
+ 	e = sd_clock(gcc, 1, 0, 0);
+ 	wr(R_CLKCTL, rd(R_CLKCTL) | 4u);
++	const char *speed = "19.2 MHz";
++	uint32_t hs = 1;
++	PE_parse_boot_argn("sdhs", &hs, sizeof(hs));
++	if (hs && !e) {
++		uint8_t sw[64];
++		bzero(sw, sizeof(sw));
++		cmd_blksz = 64;
++		int se = sdhc_cmd(6, 0x80fffff1u, R1, sw, 1, &resp, &err);   /* switch: group 1 = high speed */
++		cmd_blksz = BLK;
++		printf("SWEET SDHC: SD CMD6 %d (bits 0x%08x): max current %u mA, group 1 support 0x%02x%02x, result 0x%x\n",
++		    se, err, (uint32_t)sw[0] << 8 | sw[1], sw[12], sw[13], sw[16] & 0xf);
++		if (se == 0 && (sw[16] & 0xf) == 1) {
++			spin_ms(1);
++			wr(R_CLKCTL, rd(R_CLKCTL) & ~4u);
++			int ce = sd_clock(gcc, 23 | (1u << 8), 0, 0);    /* GPLL0 / 12 = 50 MHz */
++			if (ce) {
++				(void)sd_clock(gcc, 1, 0, 0);
++				printf("SWEET SDHC: SD GPLL0 clock did not latch (%d): staying at 19.2 MHz\n", ce);
++			} else {
++				wr(R_HOSTCTL, rd(R_HOSTCTL) | 4u);    /* high speed enable */
++				speed = "50 MHz high speed";
++			}
++			wr(R_CLKCTL, rd(R_CLKCTL) | 4u);
++			spin_ms(1);
++		}
++	}
+ 	printf("SWEET SDHC: SD card ocr 0x%08x (%s), rca 0x%x, %llu sectors (%llu MiB), 4-bit, "
+-	    "19.2 MHz (rcg %d cfg 0x%08x)\n", ocr, (ocr & 0x40000000u) ? "SDHC/SDXC" : "SDSC",
+-	    sh->rca, sh->sectors, sh->sectors >> 11, e, g[G_RCG_CFG / 4]);
++	    "%s (rcg %d cfg 0x%08x)\n", ocr, (ocr & 0x40000000u) ? "SDHC/SDXC" : "SDSC",
++	    sh->rca, sh->sectors, sh->sectors >> 11, speed, e, g[G_RCG_CFG / 4]);
+ 	if (!(ocr & 0x40000000u)) {
+ 		printf("SWEET SDHC: SDSC (byte-addressed) cards are not supported\n");
+ 		return ENOTSUP;
+@@ -1116,6 +1146,16 @@ sdp_init(void)
+ 		sd_host.ready = true;
+ 		error = sdhc_gpt_find(sdp.bounce, want, &first, &last);
+ 	}
++	if (!error) {
++		uint64_t t0 = mach_absolute_time(), ns;
++		int te = 0;
++		for (uint32_t done = 0; done < 8192 && !te; done += MAX_BLOCKS) {
++			te = sdhc_read(first + done, MAX_BLOCKS, sdp.bounce);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		printf("SWEET SDHC: SD read 4 MiB in %llu ms (%llu KB/s), %d\n", ns / NSEC_PER_MSEC,
++		    ns ? 4096ull * NSEC_PER_SEC / ns : 0, te);
++	}
+ 	if (!error && sdhc_read(first + 2, 1, sdp.bounce) == 0) {
+ 		printf("SWEET SDHC: SD \"%s\" volume header '%c%c' version %u\n", want,
+ 		    sdp.bounce[0], sdp.bounce[1], (uint32_t)sdp.bounce[2] << 8 | sdp.bounce[3]);
