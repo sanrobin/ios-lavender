@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 40-41: panic with the Silver helpers running (Claude, 2026-12-16)
+
+- Boot 40 (kernel 0165 + helper loader, boot40.img): `SWEET SILVER: magic 0x534c5652 version 1 helpers 4 psci 0/0/...` (mailbox and CPU_ON of Silver 1-3 work), then `panic(cpu 0 ...): Unhandled implementation specific error` = SError (sleh_serror -> arm64_platform_error) during Gold SMP bring-up. pstore40.txt; SD log not written.
+- Boot 41 (same, silverfb=0: XNU ignores the helpers): same panic later, during touch init (pstore41.txt). So running the Silver helpers alone causes it, not XNU's frame path. Cause unknown. Guess: a Silver core faults (no vectors) and runs wild.
+- 0166 (CI 49857011419) + loader: Silver exception vectors store ESR/ELR/FAR into the mailbox (0x9f000100 + 0x20*k, box v2); XNU maps the mailbox even with silverfb=0 and logs it every 5 s. Boot-test it with silverfb=0. Fallback: LOADER_DEFS=-DNO_SILVER_HELPER restores the boot 39 behaviour.
+
 ### In progress: voltage probe (0164) and Silver helpers (0165) (Claude, 2026-12-16)
 
 - User approved (2026-12-16): read the Gold voltage, then raise the Gold clock step by step (never above the device tree's voltages), and use the Silver cores as helpers outside XNU.
