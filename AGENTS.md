@@ -8,9 +8,12 @@
 - Commit completed changes. Use `gh` for GitHub Actions kernel builds and logs.
   Local single-file cross-compiles are useful before spending a CI run.
 - Device bring-up uses temporary `fastboot boot` images. Preserve the Android
-  installation and partition backups. The user approved (2026-10-15) using
-  internal UFS for iOS and said Android may be deleted: the iOS root goes
-  into the existing `userdata` partition (no GPT changes). Keep bootloaders,
-  recovery, modem, persist and the backups intact, and confirm each
-  destructive step with the user before running it.
+  installation and partition backups. Lavender (2026-12-16): the user wants
+  Android kept until iOS is fully functional (dual boot). Internal eMMC is
+  read-only for XNU: no writes, no GPT changes, `userdata` is not used for
+  iOS. The iOS root goes on the user's 64 GB microSD card (it held a Rufus
+  Windows installer; the user agreed to use it, but confirm before the first
+  wipe of it). This replaces the 2026-10-15 sweet/topaz approval to use
+  `userdata`. Keep bootloaders, recovery, modem, persist and the backups
+  intact, and confirm each destructive step with the user before running it.
 - Keep device dumps, serial numbers and downloaded Apple artifacts out of git.

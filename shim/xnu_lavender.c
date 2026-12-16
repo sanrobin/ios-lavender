@@ -39,6 +39,7 @@ extern char sev_pump[];
 int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 void gold_main(void);
 void xnu_main(uint64_t dtb);
+void sdhc_probe(void);
 
 static volatile uint64_t gold_dtb;
 static volatile uint32_t silver_done;	/* console has one owner at a time */
@@ -293,6 +294,14 @@ void xnu_main(uint64_t dtb)
 	uint64_t lo = 0, hi = 0;
 	if (fdt_chosen_initrd(dtb, &lo, &hi))
 		con_hex2("INITRD", "lo=", lo, "hi=", hi);
+#ifdef SDHC_PROBE
+	sdhc_probe();
+#ifdef SDHC_PROBE_ONLY
+	con_str("SDHC", "probe only: parked, reboot to recovery");
+	for (;;)
+		__asm__ volatile("wfi");
+#endif
+#endif
 	gold_dtb = dtb;
 	__asm__ volatile("dsb sy" ::: "memory");
 	int64_t r = psci_cpu_on(0x100, (uintptr_t)gold_entry, 0);

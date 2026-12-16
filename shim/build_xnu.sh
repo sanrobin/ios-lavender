@@ -14,7 +14,7 @@ flags=(-O2 -Wall -Wextra -Werror -march=armv8-a -mgeneral-regs-only -mstrict-ali
        -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector
        -fno-unwind-tables -fno-asynchronous-unwind-tables)
 objs=()
-for src in start_xnu.S xnu_lavender.c loader.c console.c fdt.c; do
+for src in start_xnu.S xnu_lavender.c sdhc_probe.c loader.c console.c fdt.c; do
     obj="$out/${src%.*}.o"
     "${prefix}gcc" "${flags[@]}" ${LOADER_DEFS:-} -c "$src" -o "$obj"
     objs+=("$obj")
