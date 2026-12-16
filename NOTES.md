@@ -2,6 +2,11 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### MILESTONE boot 35 (second run): touch works in iOS, Settings opened (Claude, 2026-12-16)
+
+- Same boot35.img, user waited for the lock screen first. User: touch works and Settings opened, but very laggy. (SD log of this run not pulled yet: adb saw no device at first; pull with tools/sd-log-pull.sh, it is overwritten by the next SD-root boot.)
+- Next: performance. cpus=1 (only Gold 0x100 runs; SMP on lavender not tried yet), sweetcpufreq=0 (CPU clock left at whatever ABL set), SD at 19.2 MHz, CPU-copy framebuffer at 10 Hz. Then USB, battery, Wi-Fi.
+
 ### Boot 35: lavender buttons and touch reach the kernel HID services (Claude, 2026-12-16)
 
 - 0160 (buttons): SPMI v3 observer reads, PM660 PON RT 0x0810 (bit0 power, bit1 RESIN = vol down), PM660L GPIO7 STATUS1 0xc608 bit0 (low = vol up); sweet_hid_key. 0161 (touch): BLSP1 AHB vote + QUP1 I2C RCG from XO + branch, gpio2/3 mux 3 (SOUTH tile 0x03100000), QUP v1 FIFO tags at 400 kHz, NT36672A FW address 0x01 (write 0x00, read 62 bytes, nvt point layout), polled 100 Hz when gpio67 is low; sweet_hid_touch(x, y+30). CI 49819031064 (contains 0160+0161).
