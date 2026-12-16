@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index beda97e..bed71b9 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -36,6 +36,8 @@
+  * the filesystem (journal-safe): com.apple.DataMigration.plist with
+  * LastSystemVersion so DataMigration does not run for an hour every boot
+  * (sweet image v10 fix).
++ * 0159: sdmgreset=1 also empties the MobileGestalt cache (built in boots
++ * without /product) so it is rebuilt from the current device tree.
+  *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+@@ -1263,6 +1265,8 @@ static const struct {
+ 	  "<plist version=\"1.0\">\n<dict>\n\t<key>LastSystemVersion</key>\n\t<string>20H392</string>\n</dict>\n</plist>\n" },
+ };
+ 
++#define MG_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
++
+ static void
+ sdseed_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -1271,6 +1275,23 @@ sdseed_thread(__unused void *arg, __unused wait_result_t wr)
+ 		(void)tsleep(&chan, PZERO, "sdseed", hz / 10);
+ 	}
+ 	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t mgreset = 0;
++	PE_parse_boot_argn("sdmgreset", &mgreset, sizeof(mgreset));
++	if (mgreset) {
++		vnode_t vp = NULLVP;
++		off_t size = -1;
++		int error = vnode_open(MG_CACHE, FWRITE, 0, 0, &vp, ctx);
++		if (error == 0) {
++			(void)vnode_size(vp, &size, ctx);
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_data_size, 0);
++			error = vnode_setattr(vp, &va, ctx);
++			(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++			vnode_close(vp, FWRITE, ctx);
++		}
++		printf("SWEET SDHC: MobileGestalt cache (was %lld bytes) emptied: %d\n", (long long)size, error);
++	}
+ 	for (unsigned i = 0; i < sizeof(sdseed_files) / sizeof(sdseed_files[0]); i++) {
+ 		vnode_t vp = NULLVP;
+ 		const char *path = sdseed_files[i].path;
