@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 28: iOS launchd runs from the microSD root (Claude, 2026-12-16)
+
+- User approved SD writes (2026-12-16). 0155 (CI 49787567680): with sdrw=1, /dev/sdroot0 is writable: CMD24/CMD25 by ADMA2 (SD host only, cmd 24/25 allowed only inside sdhc_write), I/O outside the partition panics, CMD13 after each write until tran + ready, R1 error bits checked, partial sectors read-merge-write, DKIOCSYNCHRONIZE = 0. eMMC allowlist unchanged (still no writes).
+- Boot 28 (boot28.img): cmdline = boot 27 + `sdrw=1 rootrw=1`. Observed: `hfs: Initializing the journal` OK, `hfs: mounted iOSRoot on device b(1, 0)`, unsealed root, `exec launchd` (/sbin/launchd), libignition complete (hardware target d22ap, dyld shared cache from /System/Library/Caches/com.apple.dyld, "not in trust cache" notices only), launchd "hello", boot tasks: mount-phase-1 (`/dev/sdroot0 on / (hfs, local, journaled, noatime)`; bindfs firmware lookup ENOENT, tolerated), data-protection, finish-obliteration, keybag, usermanagerd (session 501, persona 99 created and saved to disk). Then LaunchDaemons: 123 execs incl. 68 xpcproxy, logd, notifyd, lockdownd, mediaserverd, locationd, containermanagerd, watchdogd, fairplayd.H2, identityservicesd. No SD write error, no panic in the captured part; pstore (47 KB) filled before the end. Log shim/out/xnu/twentyeighth-boot.log.
+- The card is no longer equal to ios16-root.img (journal initialised, usermanagerd/keybagd files written). To restore, rewrite the image (phone method, ~1.5 h).
+- Next: display/SpringBoard on lavender (sweet display, touch, keys, USB, battery drivers are disabled by boot args: they hung Gold on sweet MMIO), longer logs (persistent log to the SD root like sweet 0047), faster SD clock.
+
 ### Boot 27: rd=sdroot0 finds the root, HFS mount needs a journal write (Claude, 2026-12-16)
 
 - 0154 (CI 49785695891): /dev/sdroot0 + /dev/rsdroot0 for the `iosroot` GPT partition (sdroot= picks another), read-only, polled ADMA2 under one mutex; IOFindBSDRoot hook for rd=sdroot0 next to ufsroot0.
