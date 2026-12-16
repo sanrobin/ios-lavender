@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 39: Gold cores run at 600 MHz (Claude, 2026-12-16)
+
+- 0163 (CI 49847315521): read-only CPU clock probe in sdp_init. Boot 39 (kernel 0163, boot33.adt, cpus=4 cmdline), sdlog39.txt:
+  `perf pll mode 0x7 l_val 0x20 (614 MHz) user_ctl 0xf; apcs rcg cmd 0x2 cfg 0x401; pwr pll l_val 0x48 (1382 MHz)`; OSM 0x179c0000..+0x40 all 0x00070000;
+  `cpu mpidr 0x100: 30000211 cycles in 50000 us = 599 MHz` (PMCR 0x51003000, D=0: no /64 divider).
+- Observation: Gold runs at 600 MHz (guess: APCS RCG source 4 = GPLL0 600 MHz safe source, not the perf PLL). Device tree max for perfcl is 2.2 GHz (msm-cpufreq table-4). Raising it needs the perf cluster voltage (OSM/CPRh, PMIC rail) raised first; not done, waiting for the user's approval.
+
 ### Boot 38: microSD high speed, 20 MB/s (Claude, 2026-12-16)
 
 - 0162 (CI 49836233220): CMD6 switch (0x80fffff1, 64-byte status), then SDCC2 RCG = GPLL0/12 (cfg 0x117) = 50 MHz + host HISPD; falls back to XO if the RCG does not latch (sdhs=0 off). sdp_init times a 4 MiB read.
