@@ -2,6 +2,11 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 30: AppleCLCD on lavender, backboardd presents frames (Claude, 2026-12-16)
+
+- 0157 (CI 49794431269): AppleCLCD maps no display registers when its disp0 node has `no-mdp` (the SM6225 MDP/DSI/INTF addresses are other blocks on SDM660); frames are copied into the ABL splash framebuffer 0x9d400000. tools/mkadt.py --lavender keeps disp0 (canvas 1125x2436) with no-mdp, still no wlan: shim/out/xnu/boot30.adt (differs from boot13.adt only in random-seed + disp0).
+- Boot 30 (boot30.img, boot 29 cmdline, boot30.adt, >5 min): `SWEET FB: no-mdp`, `AppleCLCD 1080x2340 stride 4320 at 0x9d400000, presented as 1125x2436`, backboardd opens IOMFB (display on), creates 1125x2436 BGRA surfaces and swaps 3 frames (swap 2-4); SpringBoard runs and did NOT crash this time (no CRASH line; boot 29 crashed with "failed to find the main CADisplay"). Log sdlog30.txt (117 KB, 264 flushes). What the panel showed: ask the user.
+
 ### Boot 29: persistent console log on the microSD; SpringBoard needs a display (Claude, 2026-12-16)
 
 - 0156 (CI 49790783400): with sdrw=1 a thread copies the console ring (sweet_ufs.c sweet_log_copy) every 2 s (sdlogsecs=, sdlog=0 off) to card sectors 0x3000800-0x3002807 (unpartitioned space right after iosroot; writes outside that area panic). Layout = sweet 0047 (4 KiB "SWEETLOG" header + 4 MiB ring). Read in recovery with `tools/sd-log-pull.sh OUT.txt` (commit 75250d4).
