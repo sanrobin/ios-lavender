@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 36-37: SMP on the four Gold cores (Claude, 2026-12-16)
+
+- No rebuild (kernel 0161, boot33.adt): boot 36 cpus=2, boot 37 cpus=4. Log: `SWEET CPU: cpu=N PSCI CPU_ON rc=0`, `mpidr=0x101/0x102/0x103 came alive; SGI1 OK`, `4/4 CPUs initialized`, no panic (sdlog36.txt, sdlog37.txt). User: "a bit faster" with 2, faster again with 4.
+- The four Silver cores cannot run this XNU: lavender Silver MIDR 0x51AF8014, ID_AA64MMFR0 0x00001122 = TGran16 0 (no 16 KB granule; docs/lavender/FULL_BREAKDOWN.md, Stage 0/0b). So cpus=4 is the maximum; Silver 0 also stays parked in the loader.
+- Standard cmdline from now on: as boot 35 with `cpus=4` (boot37.img).
+
 ### MILESTONE boot 35 (second run): touch works in iOS, Settings opened (Claude, 2026-12-16)
 
 - Same boot35.img, user waited for the lock screen first. User: touch works and Settings opened, but very laggy. (SD log of this run not pulled yet: adb saw no device at first; pull with tools/sd-log-pull.sh, it is overwritten by the next SD-root boot.)
