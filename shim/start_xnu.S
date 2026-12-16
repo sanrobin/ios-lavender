@@ -57,6 +57,58 @@ silver_entry:
 	b park
 
 /*
+ * Silver helper exception vectors (VBAR_EL1 set in silver_helper_main): any
+ * exception stores ESR/ELR/FAR and the vector offset into the mailbox
+ * (SILVERBOX_PA + 0x100 + 0x20 * (MPIDR Aff0 & 3)), once, then parks.
+ * Works with the MMU on (identity map) or off.
+ */
+.macro svec off
+	.balign 0x80
+	mov x9, #\off
+	b silver_fault
+.endm
+	.balign 0x800
+.global silver_vectors
+silver_vectors:
+	svec 0x000
+	svec 0x080
+	svec 0x100
+	svec 0x180
+	svec 0x200
+	svec 0x280
+	svec 0x300
+	svec 0x380
+	svec 0x400
+	svec 0x480
+	svec 0x500
+	svec 0x580
+	svec 0x600
+	svec 0x680
+	svec 0x700
+	svec 0x780
+silver_fault:
+	mrs x10, mpidr_el1
+	and x10, x10, #3
+	lsl x10, x10, #5
+	movz x11, #0x9f00, lsl #16
+	add x11, x11, #0x100
+	add x11, x11, x10
+	ldr x12, [x11, #24]
+	cbnz x12, 2f
+	mrs x12, esr_el1
+	str x12, [x11]
+	mrs x12, elr_el1
+	str x12, [x11, #8]
+	mrs x12, far_el1
+	str x12, [x11, #16]
+	orr x9, x9, #0x10000
+	str x9, [x11, #24]
+	dsb sy
+2:	msr daifset, #0xf
+3:	wfe
+	b 3b
+
+/*
  * Diagnostic SEV pump for gold 0x101 (xnu runs with cpus=1 and never touches
  * it): about every 1 ms (19200 ticks) send SEV, waking any core stuck in WFE.
  * No stack, no memory accesses; runs from loader memory below PHYS_BASE.
