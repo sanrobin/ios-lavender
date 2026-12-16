@@ -1,0 +1,82 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index df74b12..db7c15d 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -66,6 +66,12 @@
+  * (0x179c4000), gold-l2 SAW (0x17812000), APM, speed-bin fuse, and the
+  * PM660 / PM660L SMPS registers over SPMI.
+  *
++ * 0168: boots 40-46 panicked with an SError ("Unhandled implementation
++ * specific error") right after this probe: each 0164 register group now
++ * needs a bit in boot-arg cpuvolt= (default 0): 1 perf OSM, 2 CPRh apc1,
++ * 4 SAW gold-l2, 8 APM, 16 fuse, 32 SPMI SMPS scan. Each group logs first
++ * and waits 100 ms after, so a late SError names its group.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -1782,10 +1788,12 @@ cpuclk_probe(void)
+ 			printf(" %08x", R32(osm, o));
+ 		}
+ 		printf("\n");
+-		vm_offset_t posm = ml_io_map(0x179c2000, 0x2000), cpr = ml_io_map(0x179c4000, 0x4000);
+-		vm_offset_t saw = ml_io_map(0x17812000, 0x1000), apm = ml_io_map(0x179d0000, 0x1000);
+-		vm_offset_t fuse = ml_io_map(0x00784000, 0x1000);
+-		if (posm && cpr && saw && apm && fuse) {
++		uint32_t cv = 0;
++		PE_parse_boot_argn("cpuvolt", &cv, sizeof(cv));
++#define CV_GROUP(bit, name) ((cv & (bit)) && (printf("SWEET CPUCLK: group " name "\n"), 1))
++#define CV_DONE() do { __asm__ volatile ("dsb sy; isb" ::: "memory"); spin_ms(100); } while (0)
++		if (CV_GROUP(1, "1 perf osm")) {
++			vm_offset_t posm = ml_io_map(0x179c2000, 0x2000);
+ 			printf("SWEET CPUCLK: perf osm ver 0x%08x enable 0x%08x dcvs_dis 0x%08x desired 0x%08x pstate 0x%08x\n",
+ 			    R32(posm, 0), R32(posm, 0x1004), R32(posm, 0x1020), R32(posm, 0x1f10), R32(posm, 0x1c00));
+ 			for (uint32_t i = 0; i < 12; i++) {
+@@ -1793,13 +1801,22 @@ cpuclk_probe(void)
+ 				    i, R32(posm, 0x1150 + 32 * i), R32(posm, 0x1154 + 32 * i), R32(posm, 0x1158 + 32 * i),
+ 				    R32(posm, 0x115c + 32 * i), R32(posm, 0x1164 + 32 * i));
+ 			}
++			CV_DONE();
++		}
++		if (CV_GROUP(2, "2 cprh apc1")) {
++			vm_offset_t cpr = ml_io_map(0x179c4000, 0x4000);
+ 			printf("SWEET CPUCLK: cprh apc1 ctl 0x%08x status 0x%08x hw_closed 0x%08x cprh_ctl 0x%08x cprh_status 0x%08x band 0x%08x\n",
+ 			    R32(cpr, 4), R32(cpr, 8), R32(cpr, 0x3000), R32(cpr, 0x3aa0), R32(cpr, 0x3aa4), R32(cpr, 0x3aa8));
+ 			printf("SWEET CPUCLK: cprh apc1 corners:");
+ 			for (uint32_t i = 0; i < 8; i++) {
+ 				printf(" %08x", R32(cpr, 0x3a00 + 4 * i));
+ 			}
+-			printf("\nSWEET CPUCLK: saw gold-l2 ver 0x%08x [0..0x3c]:", R32(saw, 0xfd0));
++			printf("\n");
++			CV_DONE();
++		}
++		if (CV_GROUP(4, "4 saw gold-l2")) {
++			vm_offset_t saw = ml_io_map(0x17812000, 0x1000);
++			printf("SWEET CPUCLK: saw gold-l2 ver 0x%08x [0..0x3c]:", R32(saw, 0xfd0));
+ 			for (uint32_t o = 0; o < 0x40; o += 4) {
+ 				printf(" %08x", R32(saw, o));
+ 			}
+@@ -1807,10 +1824,20 @@ cpuclk_probe(void)
+ 			for (uint32_t o = 0xc00; o < 0xc40; o += 4) {
+ 				printf(" %08x", R32(saw, o));
+ 			}
+-			printf("\nSWEET CPUCLK: apm 0x%08x 0x%08x 0x%08x 0x%08x; fuse 0x784130 0x%08x 0x%08x\n",
+-			    R32(apm, 4), R32(apm, 0xc), R32(apm, 0x10), R32(apm, 0x18), R32(fuse, 0x130), R32(fuse, 0x134));
++			printf("\n");
++			CV_DONE();
++		}
++		if (CV_GROUP(8, "8 apm")) {
++			vm_offset_t apm = ml_io_map(0x179d0000, 0x1000);
++			printf("SWEET CPUCLK: apm 0x%08x 0x%08x 0x%08x 0x%08x\n", R32(apm, 4), R32(apm, 0xc), R32(apm, 0x10), R32(apm, 0x18));
++			CV_DONE();
++		}
++		if (CV_GROUP(16, "16 fuse")) {
++			vm_offset_t fuse = ml_io_map(0x00784000, 0x1000);
++			printf("SWEET CPUCLK: fuse 0x784130 0x%08x 0x%08x\n", R32(fuse, 0x130), R32(fuse, 0x134));
++			CV_DONE();
+ 		}
+-		vm_offset_t core = ml_io_map(SPMI_CORE_PA, 0x1000);
++		vm_offset_t core = CV_GROUP(32, "32 spmi") ? ml_io_map(SPMI_CORE_PA, 0x1000) : 0;
+ 		for (uint32_t sid = 1; core && sid <= 3; sid += 2) {
+ 			for (uint32_t b = 0x1400; b <= 0x2900; b += 0x300) {
+ 				static const uint8_t regs[] = { 0x04, 0x05, 0x08, 0x40, 0x41, 0x45, 0x46 };
