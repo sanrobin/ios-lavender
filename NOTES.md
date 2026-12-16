@@ -2,6 +2,15 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 48-51: voltage reads; Gold clock plan (Claude, 2026-12-16)
+
+- Boot 48 cpuvolt=1: perf OSM (0x179c2000) disabled (enable 0), LUT empty; Gold 600 MHz. No panic.
+- Boot 49 cpuvolt=2: SError panic. CPRh apc1 0x179c4000 is not readable at handoff; guess: its core clock GCC_HMSS_RBCPR_CLK (CBCR 0x48008, RCG 0x48044, XO) is off. Do not read it without enabling that clock.
+- Boot 50 cpuvolt=4: gold-l2 SAW v4.1 (ver 0x40010001), ID 0x2020016f, SPM_STS 0xd97b3000, PMIC_STS (0xc18) 0: no SAW voltage command since reset.
+- Boot 51 cpuvolt=48: fuse 0x784130 = 0x3040008c (perfcl speed bin (>>29)&7 = 1); SPMI SMPS (VSET 0x40/0x41 = mV, LE): PM660 (SID 1) S1 872, S2 868, S3 868 mV (FTS, not RPM-managed: APC rails), S4 1840, S5 1296, S6 off; PM660L (SID 3) S1 1128, S2 1016, S3 772, S4 772, S5 864.
+- Inference: the Gold rail is ~870 mV. Stock perfcl ceilings: 644 (300/1113.6), 708 (1401.6), 788 (1747.2), 908 (1958.4, 2150.4), 1027 mV. So up to 1747.2 MHz needs no voltage change.
+- 0169 (CI 49869387939): `goldmhz=1113|1401|1747` reprograms the idle perf PLL (L 58/73/91, osm-660 sequence, waits for lock bit 16 of +0x2c) and moves the APCS RCG from 0x401 (GPLL0) to 0x301 (PLL main). No voltage writes. Test 1113, then 1401, then 1747.
+
 ### Boots 42-47: the SError was the 0164 voltage probe; Silver helpers work (Claude, 2026-12-16)
 
 - Loader: `silvermode=N` (payload cmdline, read by Silver 0 before Gold starts): bit 0 start Silver 1-3, bit 1 MMU + caches, bit 2 run helpers (0 = park). Default 7. Mailbox moved to 0x80200000 (loader memory, 0167); helpers map only the framebuffer 0x9d400000-0x9ddfffff NC.
