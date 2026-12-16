@@ -1,0 +1,50 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 0766f9f..69dbbaf 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -123,6 +123,15 @@ struct __attribute__((packed)) adma_desc {
+ #define G_RCG_D         0x020
+ #define CBCR_OFF        (1u << 31)
+ 
++/*
++ * 0153: SDC pad control (Linux pinctrl-sdm660.c: SDC_QDSD_PINGROUP, NORTH
++ * tile at 0x03900000 in sdm630.dtsi): sdc1 at +0x9a000, sdc2 at +0x9b000.
++ * sdc2: clk pull bit 14, drive bit 6; cmd pull 11, drive 3; data pull 9,
++ * drive 0. Pull 2 bits (0 none, 3 up), drive 3 bits (mA / 2 - 1).
++ */
++#define TLMM_SDC_PA     0x0399a000u
++#define R_VENDOR_SPEC   0x10c
++
+ /* SPMI arbiter v3 (probe 2-4): apid table at core+0x800, observer channels */
+ #define SPMI_CORE_PA    0x0800f000u
+ #define SPMI_OBS_PA     0x09400000u
+@@ -587,6 +596,18 @@ sd_init(void)
+ 		return EIO;
+ 	}
+ 
++	/* pads as Linux's "sdc2_*_on": clk no pull 16 mA, cmd/data pull-up 10 mA */
++	vm_offset_t tlmm = ml_io_map(TLMM_SDC_PA, 0x2000);
++	if (tlmm) {
++		volatile uint32_t *sdc1 = (volatile uint32_t *)tlmm;
++		volatile uint32_t *sdc2 = (volatile uint32_t *)(tlmm + 0x1000);
++		uint32_t before = *sdc2;
++		uint32_t v = before;
++		v &= ~((3u << 14) | (7u << 6) | (3u << 11) | (7u << 3) | (3u << 9) | (7u << 0));
++		v |= (0u << 14) | (7u << 6) | (3u << 11) | (4u << 3) | (3u << 9) | (4u << 0);
++		*sdc2 = v;
++		printf("SWEET SDHC: pads sdc1 0x%08x, sdc2 0x%08x -> 0x%08x\n", *sdc1, before, *sdc2);
++	}
+ 	sh->regs = ml_io_map(SDHC2_PA, 0x1000);
+ 	if (!sh->regs) {
+ 		return ENOMEM;
+@@ -618,8 +639,8 @@ sd_init(void)
+ 	}
+ 	wr(R_CLKCTL, rd(R_CLKCTL) | 4u);                /* SD clock on */
+ 	spin_ms(2);                                     /* >= 74 clocks at 400 kHz */
+-	printf("SWEET SDHC: SD host ready: pwr irq 0x%x/0x%x host 0x%08x clk 0x%08x present 0x%08x\n",
+-	    pw0, pw1, rd(R_HOSTCTL), rd(R_CLKCTL), rd(R_PRESENT));
++	printf("SWEET SDHC: SD host ready: pwr irq 0x%x/0x%x host 0x%08x clk 0x%08x present 0x%08x "
++	    "vendor_spec 0x%08x\n", pw0, pw1, rd(R_HOSTCTL), rd(R_CLKCTL), rd(R_PRESENT), rd(R_VENDOR_SPEC));
+ 
+ 	sdhc_cmd(0, 0, RSP_NONE, NULL, 0, &resp, &err);
+ 	if (sdhc_cmd(8, 0x1aa, R1, NULL, 0, &resp, &err) || (resp & 0xfff) != 0x1aa) {
