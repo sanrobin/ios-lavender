@@ -1,0 +1,154 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index dab1dca..90da018 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -25,6 +25,12 @@
+  * host only, only inside the partition; each write is followed by CMD13
+  * until the card is back in tran). The eMMC allowlist is unchanged.
+  *
++ * 0156: with sdrw=1, a thread copies the console ring (sweet_ufs.c 0047,
++ * sweet_log_copy) every sdlogsecs= seconds (default 2) to the 4 MiB + 4 KiB
++ * of unpartitioned card space right after the partition (1 MiB aligned):
++ * header block "SWEETLOG" + ring, the sweet layout (tools/sweet-log.py).
++ * Disabled with sdlog=0.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -1048,6 +1054,8 @@ static const struct cdevsw sdp_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++static void sdlog_start(void);
++
+ static int
+ sdp_init(void)
+ {
+@@ -1104,11 +1112,127 @@ sdp_init(void)
+ 	devfs_make_node(sdp.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "sdroot0");
+ 	devfs_make_node(makedev(sdp.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rsdroot0");
+ 	sdp.ready = true;
++	sdlog_start();
+ 	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
+ 	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
+ 	return 0;
+ }
+ 
++/* ---- 0156: persistent console log in the card space after the partition ---- */
++
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int hz;
++
++#define SDLOG_RING      (4u << 20)
++#define SDLOG_HDR_SECT  8u                              /* 4 KiB header */
++#define SDLOG_SECT      (SDLOG_HDR_SECT + SDLOG_RING / BLK)
++
++static struct {
++	uint64_t lba;           /* header sector */
++	uint32_t secs;
++	char *shadow;           /* copy of the ring as it is on the card */
++	int chan;
++} sdlog;
++
++struct sdlog_header {
++	char magic[8];
++	uint32_t version, size;
++	uint64_t total, seq;
++};
++
++static int
++sdlog_write(uint64_t lba, uint32_t n, const uint8_t *buf)
++{
++	if (lba < sdlog.lba || lba + n > sdlog.lba + SDLOG_SECT) {
++		panic("SWEET SDHC: log write outside the log area (lba 0x%llx n %u)", lba, n);
++	}
++	return sdhc_write(lba, n, buf);
++}
++
++static void
++sdlog_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t pos = 0, seq = 0;
++	uint8_t *hdr = kalloc_data(SDLOG_HDR_SECT * BLK, Z_WAITOK | Z_ZERO);
++	if (!hdr) {
++		return;
++	}
++	printf("SWEET SDHC: console log to card sectors 0x%llx-0x%llx every %u s\n",
++	    sdlog.lba, sdlog.lba + SDLOG_SECT - 1, sdlog.secs);
++	for (;;) {
++		(void)tsleep(&sdlog.chan, PZERO, "sdlog", hz * (int)sdlog.secs);
++		uint64_t from = pos;
++		for (;;) {
++			uint32_t off = (uint32_t)(pos % SDLOG_RING);
++			uint32_t n = sweet_log_copy(&pos, sdlog.shadow + off, SDLOG_RING - off);
++			if (n == 0) {
++				break;
++			}
++		}
++		if (pos == from) {
++			continue;
++		}
++		if (pos - from > SDLOG_RING) {
++			from = pos - SDLOG_RING;
++		}
++		int error = 0;
++		lck_mtx_lock(&sweet_sdhc_lock);
++		sh = &sd_host;
++		cmd_blksz = BLK;
++		/* dirty ring sectors [from, pos), in at most two runs (wrap) */
++		uint64_t b = from / BLK, e = (pos + BLK - 1) / BLK;
++		while (b < e && !error) {
++			uint32_t rs = (uint32_t)(b % (SDLOG_RING / BLK));
++			uint32_t n = (uint32_t)MIN(e - b, (uint64_t)(SDLOG_RING / BLK - rs));
++			for (uint32_t done = 0; done < n && !error; done += MAX_BLOCKS) {
++				uint32_t m = MIN(MAX_BLOCKS, n - done);
++				error = sdlog_write(sdlog.lba + SDLOG_HDR_SECT + rs + done, m,
++				    (const uint8_t *)sdlog.shadow + (uint64_t)(rs + done) * BLK);
++			}
++			b += n;
++		}
++		if (!error) {
++			struct sdlog_header h = {
++				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++				.version = 1, .size = SDLOG_RING, .total = pos, .seq = ++seq,
++			};
++			bzero(hdr, SDLOG_HDR_SECT * BLK);
++			memcpy(hdr, &h, sizeof(h));
++			error = sdlog_write(sdlog.lba, 1, hdr);
++		}
++		sh = &emmc_host;
++		lck_mtx_unlock(&sweet_sdhc_lock);
++		if (error) {
++			printf("SWEET SDHC: console log write failed (%d), stopping\n", error);
++			return;
++		}
++	}
++}
++
++static void
++sdlog_start(void)
++{
++	uint32_t on = 1;
++	thread_t thread;
++
++	PE_parse_boot_argn("sdlog", &on, sizeof(on));
++	sdlog.secs = 2;
++	PE_parse_boot_argn("sdlogsecs", &sdlog.secs, sizeof(sdlog.secs));
++	if (sdlog.secs == 0 || sdlog.secs > 60) {
++		sdlog.secs = 2;
++	}
++	sdlog.lba = (sdp.first + sdp.nsect + 2047) & ~2047ull;
++	if (!on || !sdp.rw || sdlog.lba + SDLOG_SECT + 34 > sd_host.sectors) {
++		return;
++	}
++	sdlog.shadow = kalloc_data(SDLOG_RING, Z_WAITOK | Z_ZERO);
++	if (sdlog.shadow && kernel_thread_start(sdlog_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /* Root device for rd=sdroot0 (IOFindBSDRoot). */
+ int sweet_sdhc_rootdev(dev_t *dev);
+ 
