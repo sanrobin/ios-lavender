@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 21 result: XNU reaches userspace on lavender (Claude, 2026-12-16)
+- Boot 21 (`boot21.img`, 0148 kernel, cmdline `debug=0xc serial=3 cpus=1 keepsyms=1 sweetcpufreq=0 wfi=0 -enable_kprintf_spam rd=md0 pstoreirqpc=1 sweetkeys=0 sweettouch=0 sweetusb=0 sweetbattery=0 sweetfb_direct=0`). Left 3 min. Log `shim/out/xnu/twentyfirst-boot.log`.
+- Observed: `<R3>` reached. "SWEET BATTERY: static fallback", `BSD root: md0`, vfs_mountroot, devfs, `bsd_init: done`, "Serial keyboard started", launchd.development and /sbin/launchd absent from the RAM disk, then `*** SWEET userspace: init running as PID 1 ***` and "SWEET init: still alive" heartbeats (40+) until the manual reset (mask slot last time 224.6 s, in `processor_idle`). Idle works: `<W>` every second, d=0x3c0 i=0 rpr=0xff hppir1=0x3ff pmr=0xf0 igrpen1=1 cntv_ctl=1. The `<N>` counter shows only INTID 19 (vtimer).
+- Conclusion (observed): the boots 1-20 stall came from one or more of the sweet/topaz MMIO drivers that are on by default (keys, touch, USB, battery, direct MDP scanout). Not yet bisected which. Likely keys (SPMI 0x01c40000) or touch (GCC 0x01400000), both SM6115 addresses.
+- Until those drivers are ported to SDM660 addresses, every lavender cmdline needs `sweetkeys=0 sweettouch=0 sweetusb=0 sweetbattery=0 sweetfb_direct=0` (plus `sweetcpufreq=0`).
+- Next: a real root filesystem on eMMC (an SDHCI driver; lavender has no UFS), and launchd from the iOS 16 userland. Optionally bisect the five drivers (one boot each), and a 0081 LSE test from userspace. The 0142-0148 diagnostics can stay for now; drop the 3 s SWEET TIME busy-wait (0142) once the IORTC exists.
+
 ### Boot 20 result: no IRQ-masking caller; suspect sweet MMIO drivers; boot 21 (Claude, 2026-12-16)
 - Boot 20: `shim/out/xnu/boot20.img` (SHA-256 287b2074...), payload20 = 0148 kernel (CI 49701435953, e7383bb) + boot 19 inputs and cmdline. Left 2 h. Log `twentieth-boot.log` (pulled with `adb exec-out`), symbols `boot20.symbols`, decoder `shim/out/xnu/read_mask_slot.py LOG SYMBOLS`.
 - Observed slot: unmasked (0), 1113 masking calls. Last mask at CNTVCT 17.36 s in `semaphore_signal_internal` <- `semaphore_signal` <- `IOService::registerService` (SweetHIDTouch::start); unmasked 2 us later. No `ml_set_interrupts_enabled` call at all afterwards, for 2 h. No `<W>`, 332 `<C>`.
