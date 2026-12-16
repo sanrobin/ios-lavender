@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### In progress: voltage probe (0164) and Silver helpers (0165) (Claude, 2026-12-16)
+
+- User approved (2026-12-16): read the Gold voltage, then raise the Gold clock step by step (never above the device tree's voltages), and use the Silver cores as helpers outside XNU.
+- 0164 (CI 49851266436, success, not booted yet): read-only dump of perf OSM 0x179c2000 (= osm + 1 * 8192, clk-cpu-osm-660.c), CPRh apc1 0x179c4000, gold-l2 SAW 0x17812000, APM, fuse 0x784130, PM660/PM660L SMPS over SPMI. Linux source confirms APCS RCG cfg 0x401 = GPLL_SEL (GPLL0), 0x300 = PLL_MAIN_SEL.
+- Silver helpers: shim/silver_helper.c + silverbox.h (loader, built by build_xnu.sh; LOADER_DEFS=-DNO_SILVER_HELPER turns it off). After Gold starts, Silver 0 starts Silver 1-3 (PSCI CPU_ON, silver_entry), all four enable a 4 KB identity map (loader WB, splash 0x9d400000-0x9f7fffff NC, XNU DRAM 0xa4000000+ WB OSH) and serve a mailbox at 0x9f000000 (unused splash region). 0165 (CI 49852674788): SweetFramebuffer composes into a cached contiguous shadow and posts the panel copy in strips; boot-arg silverfb=N (0 = off), default 20 Hz with helpers; falls back to Gold copies if a helper does not answer in 2 s.
+
 ### Boot 39: Gold cores run at 600 MHz (Claude, 2026-12-16)
 
 - 0163 (CI 49847315521): read-only CPU clock probe in sdp_init. Boot 39 (kernel 0163, boot33.adt, cpus=4 cmdline), sdlog39.txt:
