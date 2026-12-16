@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 31-33: Apple logo, DataMigration, SpringBoard artwork (Claude, 2026-12-16)
+
+- Boot 30 panel (user): Apple logo briefly, then the kernel console text drew over it. Boot 31 = boot 30 + `sweetfb_noconsole=1` (no rebuild): Apple logo stays, with the DataMigration progress bar crawling (user). Log sdlog31.txt (145 KB): com.apple.datamigrator runs; later SpringBoard SIGABRT: `NSInternalInconsistencyException: Failed to load bounding path bitmap data from the asset manager for asset name: BoundingPathB...`; IOK: `IODeviceTree:/product -> none`.
+- Cause 1 (observed in the image): /private/var/mobile/Library/Preferences has com.apple.migration.plist but no com.apple.DataMigration.plist (sweet v10 fix). 0158 (CI 49802964370): with sdrw=1 a kernel thread creates missing seed files through VFS once rootvnode is set (sdseed=0 off): com.apple.DataMigration.plist {LastSystemVersion 20H392} 501:501 0600. tools/sweet-root-tweaks.py now writes it too (57c515c). Boot 32 (boot32.img, kernel 0158, boot30.adt) is running.
+- Cause 2 (guess, likely): no /product node, so no artwork device subtype. mkadt.py takes /product from research/ipsw-x/d22ap.adt, which was missing on this PC. Fetched DeviceTree.d22ap.im4p (33719 B, CRC ok) from the 20H392 IPSW by HTTP range (research/, git-ignored), decoded with lzfse (apt package installed in WSL). shim/out/xnu/boot33.adt now has /product; boot33.img = kernel 0158 + boot33.adt + boot 32 cmdline.
+
 ### Boot 30: AppleCLCD on lavender, backboardd presents frames (Claude, 2026-12-16)
 
 - 0157 (CI 49794431269): AppleCLCD maps no display registers when its disp0 node has `no-mdp` (the SM6225 MDP/DSI/INTF addresses are other blocks on SDM660); frames are copied into the ABL splash framebuffer 0x9d400000. tools/mkadt.py --lavender keeps disp0 (canvas 1125x2436) with no-mdp, still no wlan: shim/out/xnu/boot30.adt (differs from boot13.adt only in random-seed + disp0).
