@@ -1,0 +1,63 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index ce08068..df74b12 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -62,6 +62,10 @@
+  * +4, x 19.2 MHz), its APCS RCG 0x17811050/54, the OSM block 0x179c0000,
+  * and the cycle counter over 50 ms on each Gold CPU that runs the probe.
+  *
++ * 0164: read-only voltage probe: perf OSM (0x179c2000), CPRh apc1
++ * (0x179c4000), gold-l2 SAW (0x17812000), APM, speed-bin fuse, and the
++ * PM660 / PM660L SMPS registers over SPMI.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -1778,6 +1782,47 @@ cpuclk_probe(void)
+ 			printf(" %08x", R32(osm, o));
+ 		}
+ 		printf("\n");
++		vm_offset_t posm = ml_io_map(0x179c2000, 0x2000), cpr = ml_io_map(0x179c4000, 0x4000);
++		vm_offset_t saw = ml_io_map(0x17812000, 0x1000), apm = ml_io_map(0x179d0000, 0x1000);
++		vm_offset_t fuse = ml_io_map(0x00784000, 0x1000);
++		if (posm && cpr && saw && apm && fuse) {
++			printf("SWEET CPUCLK: perf osm ver 0x%08x enable 0x%08x dcvs_dis 0x%08x desired 0x%08x pstate 0x%08x\n",
++			    R32(posm, 0), R32(posm, 0x1004), R32(posm, 0x1020), R32(posm, 0x1f10), R32(posm, 0x1c00));
++			for (uint32_t i = 0; i < 12; i++) {
++				printf("SWEET CPUCLK: perf osm lut %u: index 0x%x freq 0x%08x volt 0x%08x override 0x%08x spare 0x%08x\n",
++				    i, R32(posm, 0x1150 + 32 * i), R32(posm, 0x1154 + 32 * i), R32(posm, 0x1158 + 32 * i),
++				    R32(posm, 0x115c + 32 * i), R32(posm, 0x1164 + 32 * i));
++			}
++			printf("SWEET CPUCLK: cprh apc1 ctl 0x%08x status 0x%08x hw_closed 0x%08x cprh_ctl 0x%08x cprh_status 0x%08x band 0x%08x\n",
++			    R32(cpr, 4), R32(cpr, 8), R32(cpr, 0x3000), R32(cpr, 0x3aa0), R32(cpr, 0x3aa4), R32(cpr, 0x3aa8));
++			printf("SWEET CPUCLK: cprh apc1 corners:");
++			for (uint32_t i = 0; i < 8; i++) {
++				printf(" %08x", R32(cpr, 0x3a00 + 4 * i));
++			}
++			printf("\nSWEET CPUCLK: saw gold-l2 ver 0x%08x [0..0x3c]:", R32(saw, 0xfd0));
++			for (uint32_t o = 0; o < 0x40; o += 4) {
++				printf(" %08x", R32(saw, o));
++			}
++			printf("\nSWEET CPUCLK: saw gold-l2 [0xc00..0xc3c]:");
++			for (uint32_t o = 0xc00; o < 0xc40; o += 4) {
++				printf(" %08x", R32(saw, o));
++			}
++			printf("\nSWEET CPUCLK: apm 0x%08x 0x%08x 0x%08x 0x%08x; fuse 0x784130 0x%08x 0x%08x\n",
++			    R32(apm, 4), R32(apm, 0xc), R32(apm, 0x10), R32(apm, 0x18), R32(fuse, 0x130), R32(fuse, 0x134));
++		}
++		vm_offset_t core = ml_io_map(SPMI_CORE_PA, 0x1000);
++		for (uint32_t sid = 1; core && sid <= 3; sid += 2) {
++			for (uint32_t b = 0x1400; b <= 0x2900; b += 0x300) {
++				static const uint8_t regs[] = { 0x04, 0x05, 0x08, 0x40, 0x41, 0x45, 0x46 };
++				uint32_t v[7] = { 0 };
++				int e = 0;
++				for (int k = 0; k < 7; k++) {
++					e |= spmi_read(core, sid, b + regs[k], &v[k]);
++				}
++				printf("SWEET CPUCLK: spmi sid %u 0x%04x: type 0x%02x sub 0x%02x status 0x%02x vset 0x%02x 0x%02x mode 0x%02x en 0x%02x (%d)\n",
++				    sid, b, v[0], v[1], v[2], v[3], v[4], v[5], v[6], e);
++			}
++		}
+ #undef R32
+ 	}
+ 	uint64_t pmcr = __builtin_arm_rsr64("PMCR_EL0");
