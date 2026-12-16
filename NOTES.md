@@ -2,6 +2,11 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 38: microSD high speed, 20 MB/s (Claude, 2026-12-16)
+
+- 0162 (CI 49836233220): CMD6 switch (0x80fffff1, 64-byte status), then SDCC2 RCG = GPLL0/12 (cfg 0x117) = 50 MHz + host HISPD; falls back to XO if the RCG does not latch (sdhs=0 off). sdp_init times a 4 MiB read.
+- Boot 38 (boot38.img = kernel 0162 + boot33.adt + cpus=4 cmdline): `CMD6 0: max current 200 mA, group 1 support 0x8003, result 0x1`, `50 MHz high speed (cfg 0x117)`, `SD read 4 MiB in 203 ms (20118 KB/s)` (was 661 ms / ~6 MB/s at 19.2 MHz). No SD errors. User: faster, but only a bit. SD is now near the high-speed bus limit (25 MB/s); UHS needs a 1.8 V I/O switch (not tried).
+
 ### Boots 36-37: SMP on the four Gold cores (Claude, 2026-12-16)
 
 - No rebuild (kernel 0161, boot33.adt): boot 36 cpus=2, boot 37 cpus=4. Log: `SWEET CPU: cpu=N PSCI CPU_ON rc=0`, `mpidr=0x101/0x102/0x103 came alive; SGI1 OK`, `4/4 CPUs initialized`, no panic (sdlog36.txt, sdlog37.txt). User: "a bit faster" with 2, faster again with 4.
