@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 29: persistent console log on the microSD; SpringBoard needs a display (Claude, 2026-12-16)
+
+- 0156 (CI 49790783400): with sdrw=1 a thread copies the console ring (sweet_ufs.c sweet_log_copy) every 2 s (sdlogsecs=, sdlog=0 off) to card sectors 0x3000800-0x3002807 (unpartitioned space right after iosroot; writes outside that area panic). Layout = sweet 0047 (4 KiB "SWEETLOG" header + 4 MiB ring). Read in recovery with `tools/sd-log-pull.sh OUT.txt` (commit 75250d4).
+- Boot 29 (boot29.img = boot 28 cmdline, ran >5 min): log OK, 188 flushes, 66641 bytes (shim/out/xnu/sdlog29.txt, pstore copy twentyninth-boot.log). launchd "Early boot complete", hundreds of daemons; bluetoothd and fairplayd.H2 respawn ~27 times each; driverkitd sig 9. SpringBoard starts twice and dies with SIGTRAP (pc 0x1a0cecca8, slide 0x5384000); heap scan: `!failed to find the main CADisplay`. backboardd runs (IOK trace: no /product node, no pearl-sep). After the second SpringBoard crash and a watchdogd restart the console goes quiet (no panic, no further output for minutes).
+- Cause of the SpringBoard crash (observed message, expected): no display. The sweet IOMobileFramebuffer (AppleCLCD on /arm-io/disp0) is disabled/absent on lavender (sweetfb_direct=0, lavender ADT boot13.adt). Next: a lavender framebuffer driver (ABL leaves the panel on with a framebuffer: find its address/format in the lavender DT/ABL handoff), then retry SpringBoard.
+
 ### Boot 28: iOS launchd runs from the microSD root (Claude, 2026-12-16)
 
 - User approved SD writes (2026-12-16). 0155 (CI 49787567680): with sdrw=1, /dev/sdroot0 is writable: CMD24/CMD25 by ADMA2 (SD host only, cmd 24/25 allowed only inside sdhc_write), I/O outside the partition panics, CMD13 after each write until tran + ready, R1 error bits checked, partial sectors read-merge-write, DKIOCSYNCHRONIZE = 0. eMMC allowlist unchanged (still no writes).
