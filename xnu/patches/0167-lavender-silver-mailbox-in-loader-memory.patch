@@ -1,0 +1,16 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2fa7816..f68aefd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -50,9 +50,9 @@ extern "C" int sweet_console_copy_dirty(void *dst);
+  * contiguous shadow on Gold; the helpers copy it into the uncached splash
+  * framebuffer in strips. Boot-arg silverfb=N (default 4, 0 = off).
+  */
+-#define SILVERBOX_PA            0x9f000000ull
++#define SILVERBOX_PA            0x80200000ull   /* loader memory (0167) */
+ #define SILVERBOX_MAGIC         0x534c5652u
+-#define SILVERBOX_VERSION       2u
++#define SILVERBOX_VERSION       3u
+ #define SILVERBOX_MAX           4
+ #define SB_MAGIC                0x00
+ #define SB_VERSION              0x04
