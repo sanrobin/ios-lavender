@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 42-47: the SError was the 0164 voltage probe; Silver helpers work (Claude, 2026-12-16)
+
+- Loader: `silvermode=N` (payload cmdline, read by Silver 0 before Gold starts): bit 0 start Silver 1-3, bit 1 MMU + caches, bit 2 run helpers (0 = park). Default 7. Mailbox moved to 0x80200000 (loader memory, 0167); helpers map only the framebuffer 0x9d400000-0x9ddfffff NC.
+- Boots 42-46 all panicked with the same SError, including silvermode=5, 4 and 0 (boot 46: helpers off, kernel 0164). The common factor was the 0164 register reads (they run right after touch init; the pstore stops there in boots 41/44). Which register is unknown.
+- 0168 (CI 49863948342): each 0164 group needs a bit in `cpuvolt=` (1 perf OSM, 2 CPRh apc1, 4 SAW gold-l2, 8 APM, 16 fuse, 32 SPMI scan), default off; each logs `SWEET CPUCLK: group N` and waits 100 ms.
+- Boot 47 (kernel 0168, silvermode default 7, silverfb default 4, no cpuvolt): no panic. `SWEET SILVER: 4 helpers copy frames, shadow 0xa727c000 (10108800 bytes) -> 0x9d400000`; 641 jobs, 0 bad, strips ~2.8-3.0 ms each (whole frame ~3 ms in parallel). sdlog47.txt. User: little animations a bit smoother, nothing major (rendering on 600 MHz Gold is the limit).
+
 ### Boots 40-41: panic with the Silver helpers running (Claude, 2026-12-16)
 
 - Boot 40 (kernel 0165 + helper loader, boot40.img): `SWEET SILVER: magic 0x534c5652 version 1 helpers 4 psci 0/0/...` (mailbox and CPU_ON of Silver 1-3 work), then `panic(cpu 0 ...): Unhandled implementation specific error` = SError (sleh_serror -> arm64_platform_error) during Gold SMP bring-up. pstore40.txt; SD log not written.
