@@ -2,6 +2,14 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 25-26: XNU reads the microSD; iOS root verified (Claude, 2026-12-16)
+
+- 0152 (commit 58368ca, CI 49779712101): sdhc_2 driver. SPMI rail check, GCC SDCC2 RCG from XO (400 kHz, then 19.2 MHz), reset, msm pwr-irq handshake, SD init, ADMA2. `sdhctest=` is now a mask: 1 eMMC, 2 SD.
+- Boot 25 (sdhctest=3): eMMC pass again; SD rails on, clocks on, CMD0 ok, CMD8 failed with intstat 0x000c8000 (end-bit + index error). Present 0x008800f0: DAT lines low.
+- 0153 (commit 6325007, CI 49782066420): sets the SDC2 pad register like Linux sdc2_*_on (TLMM NORTH 0x03900000 + 0x9b000; base from upstream sdm630.dtsi, offsets from pinctrl-sdm660.c). Observed sdc2 pads 0x00000bdb before (pull-downs), 0x00001fe4 after; sdc1 (eMMC, ABL-set) reads 0x00009fe4.
+- Boot 26 (boot26.img, sdhctest=3): SD works. OCR 0xc0ff8000 (SDHC/SDXC), RCA 0x544c, 123596800 sectors, 4-bit, 19.2 MHz. GPT: 1 partition, iosroot@800+3000000. HFS+ header 'HX' v5, block 4096, 6291456 blocks. FNV-1a 64 of the first 4 MiB = aaac6ee8304bb784, matching the image. 4 MiB in 661 ms (~6 MB/s). eMMC boot hash still fe0a44849041b76c. PID 1 reached. Log: shim/out/xnu/twentysixth-boot.log.
+- Still to do: block device for iosroot and rd= root on SD (like sweet_ufs), launchd from the iOS userland, faster SD clock (GPLL0 50 MHz / high speed), cold-boot rail check, writes (later, SD only).
+
 ### SD power rails are on at handoff (Claude, 2026-12-16)
 - SPMI arbiter v3 at 0x0800f000 works. apid table at core+0x800+4*apid, entry bits [19:8] = ppid (sid<<8|periph); 189 entries. Observer read EXT_READL, channel at 0x09400000 + 0x8000*apid, STATUS 1 = done, RDATA0 at +0x18. Checked: PM660 REVID (SID 0, 0x104) type 0x51.
 - The PMIC regulators are on the odd SIDs. PM660 LDOs: SID 1, 0x4000 + (n-1)*0x100. PM660L LDOs: SID 3 (0x4000-0x4900), BOB at SID 3 0xa000/0xa100 (probe 3, `sdprobe3.log`).
