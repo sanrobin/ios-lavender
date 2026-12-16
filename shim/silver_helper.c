@@ -149,18 +149,22 @@ __attribute__((noreturn)) static void serve(uint32_t k)
 }
 
 /* Silver 1-3 from PSCI CPU_ON (silver_entry in start_xnu.S set the stack). */
+static uint32_t helper_mode;
+
 __attribute__((noreturn)) void silver_helper_main(uint64_t k)
 {
 	wsr("vbar_el1", (uint64_t)(uintptr_t)silver_vectors);	/* faults -> box->fault[k], park */
 	__asm__ volatile("isb" ::: "memory");
-	mmu_on();
+	if (helper_mode & 2)
+		mmu_on();
 	wsr("cntkctl_el1", (rsr("cntkctl_el1") & ~0xf4ull) | (1ull << 2) | (13ull << 4));	/* event stream ~0.85 ms */
 	serve((uint32_t)k);
 }
 
 /* Silver 0, after Gold 0x100 is running. Never returns. */
-__attribute__((noreturn)) void silver_helpers_start(void)
+__attribute__((noreturn)) void silver_helpers_start(uint32_t mode)
 {
+	helper_mode = mode;
 	volatile uint64_t *w = (volatile uint64_t *)box;
 	for (unsigned i = 0; i < sizeof(struct silverbox) / 8; i++)
 		w[i] = 0;
@@ -168,13 +172,14 @@ __attribute__((noreturn)) void silver_helpers_start(void)
 	inval_loader();		/* before any helper turns its cache on */
 	box->psci[0] = 0;
 	uint32_t n = 1;
-	for (uint64_t k = 1; k < SILVERBOX_MAX; k++) {
+	for (uint64_t k = 1; k < SILVERBOX_MAX && (mode & 1); k++) {
 		int64_t r = psci_cpu_on(k, (uintptr_t)silver_entry, k);
 		box->psci[k] = (uint64_t)r;
 		if (r == 0)
 			n++;
 	}
 	box->helpers = n;
+	box->pad = mode;
 	box->version = SILVERBOX_VERSION;
 	__asm__ volatile("dsb sy" ::: "memory");
 	box->magic = SILVERBOX_MAGIC;

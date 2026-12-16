@@ -40,7 +40,34 @@ int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 void gold_main(void);
 void xnu_main(uint64_t dtb);
 void sdhc_probe(void);
-void silver_helpers_start(void) __attribute__((noreturn));
+void silver_helpers_start(uint32_t mode) __attribute__((noreturn));
+
+/*
+ * silvermode=N in the payload cmdline (read here, before Gold may move the
+ * payload): bit 0 start Silver 1-3, bit 1 MMU + caches on the helpers,
+ * bit 2 run the helpers at all (0 = park Silver 0 as before). Default 7.
+ */
+static uint32_t silver_mode(uint64_t lo)
+{
+	const char *m = (const char *)(uintptr_t)lo;
+	static const char magic[] = "SWEETXNU", key[] = "silvermode=";
+	for (int i = 0; i < 8; i++)
+		if (m[i] != magic[i])
+			return 7;
+	const char *c = m + 72;		/* struct payload cmdline (loader.c) */
+	for (int i = 0; i < 1024 && c[i]; i++) {
+		int j = 0;
+		while (key[j] && c[i + j] == key[j])
+			j++;
+		if (!key[j] && (i == 0 || c[i - 1] == ' ')) {
+			uint32_t v = 0;
+			for (c += i + j; *c >= '0' && *c <= '9'; c++)
+				v = v * 10 + (uint32_t)(*c - '0');
+			return v;
+		}
+	}
+	return 7;
+}
 
 static volatile uint64_t gold_dtb;
 static volatile uint32_t silver_done;	/* console has one owner at a time */
@@ -303,6 +330,8 @@ void xnu_main(uint64_t dtb)
 		__asm__ volatile("wfi");
 #endif
 #endif
+	uint32_t smode = lo ? silver_mode(lo) : 7;
+	con_hex("SILVERMODE", smode);
 	gold_dtb = dtb;
 	__asm__ volatile("dsb sy" ::: "memory");
 	int64_t r = psci_cpu_on(0x100, (uintptr_t)gold_entry, 0);
@@ -321,8 +350,8 @@ void xnu_main(uint64_t dtb)
 		pc_trace(pc_offset);
 #endif
 #ifndef NO_SILVER_HELPER
-	if (!r)
-		silver_helpers_start();	/* Silver 0-3 serve XNU (silver_helper.c) */
+	if (!r && (smode & 4))
+		silver_helpers_start(smode);	/* Silver 0-3 serve XNU (silver_helper.c) */
 #endif
 	for (;;)	/* parked; gold owns the console from here */
 		__asm__ volatile("wfi");
