@@ -41,6 +41,22 @@ gold_entry:
 	b park
 
 /*
+ * Silver 1-3 from PSCI CPU_ON (x0 = helper index 1-3): mask, own 8K stack
+ * in silver_stacks, then silver_helper_main(x0) (silver_helper.c).
+ */
+.global silver_entry
+silver_entry:
+	msr daifset, #0xf
+	msr spsel, #1
+	adr x1, silver_stacks
+	add x2, x0, #1
+	lsl x2, x2, #13
+	add x1, x1, x2
+	mov sp, x1
+	bl silver_helper_main
+	b park
+
+/*
  * Diagnostic SEV pump for gold 0x101 (xnu runs with cpus=1 and never touches
  * it): about every 1 ms (19200 ticks) send SEV, waking any core stuck in WFE.
  * No stack, no memory accesses; runs from loader memory below PHYS_BASE.

@@ -1,0 +1,213 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9c629a5..1c53572 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -43,6 +43,35 @@ extern "C" void topaz_modem_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
+ 
++/*
++ * lavender (0165): Silver helpers. The loader keeps the four Silver cores
++ * (no 16 KB granule, so never XNU CPUs) serving a mailbox at SILVERBOX_PA
++ * (shim/silverbox.h, keep in step). Frames are composed into a cached
++ * contiguous shadow on Gold; the helpers copy it into the uncached splash
++ * framebuffer in strips. Boot-arg silverfb=N (default 4, 0 = off).
++ */
++#define SILVERBOX_PA            0x9f000000ull
++#define SILVERBOX_MAGIC         0x534c5652u
++#define SILVERBOX_VERSION       1u
++#define SILVERBOX_MAX           4
++#define SB_MAGIC                0x00
++#define SB_VERSION              0x04
++#define SB_HELPERS              0x08
++#define SB_REQ                  0x10
++#define SB_PARTS                0x18
++#define SB_SRC                  0x20
++#define SB_DST                  0x28
++#define SB_SSTRIDE              0x30
++#define SB_DSTRIDE              0x34
++#define SB_BYTES                0x38
++#define SB_ROWS                 0x3c
++#define SB_HEARTBEAT(k)         (0x40 + 8 * (k))
++#define SB_DONE(k)              (0x60 + 8 * (k))
++#define SB_TICKS(k)             (0x80 + 8 * (k))
++#define SB_JOBS(k)              (0xa0 + 8 * (k))
++#define SB_PSCI(k)              (0xc0 + 8 * (k))
++#define SB_BAD                  0xe0
++
+ /*
+  * topaz: a surface the MDP may still be fetching counts as in use, so
+  * CoreAnimation does not render into it. IOSurfaceClientIsInUse (iOS 16.7)
+@@ -204,6 +233,21 @@ public:
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	/* lavender Silver helpers (0165) */
++	volatile uint8_t *fSilver;
++	uint32_t      fSilverParts;
++	IOBufferMemoryDescriptor *fShadow;
++	uint64_t      fShadowPhys;
++	uint64_t      fSilverReq;
++	uint64_t      fSilverPosted;  /* mach time of the last job */
++	uint64_t      fNextFlush;
++	void          silverStart(void);
++	bool          silverIdle(void);
++	void          silverPost(void);
++	uint32_t      sb32(uint32_t o) { return *(volatile uint32_t *)(fSilver + o); }
++	uint64_t      sb64(uint32_t o) { return *(volatile uint64_t *)(fSilver + o); }
++	void          sbw32(uint32_t o, uint32_t v) { *(volatile uint32_t *)(fSilver + o) = v; }
++	void          sbw64(uint32_t o, uint64_t v) { *(volatile uint64_t *)(fSilver + o) = v; }
+ };
+ 
+ /*
+@@ -408,7 +452,10 @@ AppleCLCD::start(IOService *provider)
+ 			OSSafeReleaseNULL(fCons);
+ 		}
+ 	}
+-	uint32_t hz = 10;
++	if (noMdp) {
++		silverStart();
++	}
++	uint32_t hz = fShadow != NULL ? 20 : 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+@@ -495,7 +542,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = fb->fDirty && count >= fb->fNextFlush && fb->silverIdle();
++	if (flush) {
++		fb->fNextFlush = count + fb->fFlushTicks;
++	}
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
+ 	if (flush) {
+@@ -947,7 +997,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 	 * flip, like the direct path. Composing into the scanned, uncached boot
+ 	 * framebuffer showed every multi-layer frame (dims, apps) drawn top-down.
+ 	 */
+-	uint8_t *dst = fFlip[0] != NULL ? backBuffer() : (uint8_t *)fPixels;
++	uint8_t *dst = fFlip[0] != NULL ? backBuffer() :
++	    fShadow != NULL ? (uint8_t *)fShadow->getBytesNoCopy() : (uint8_t *)fPixels;
+ 	if (fFlip[0] == NULL && fVig0 != NULL && fScanPhys != fBootSrc) {
+ 		scanFrom(fBootSrc, fBootStride);
+ 	}
+@@ -1040,6 +1091,116 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	if (fFlip[0] != NULL) {
+ 		flipBack();
++	} else if (fShadow != NULL) {
++		silverPost();
++	}
++}
++
++void
++AppleCLCD::silverStart(void)
++{
++	uint32_t want = SILVERBOX_MAX;
++	PE_parse_boot_argn("silverfb", &want, sizeof(want));
++	if (want == 0) {
++		IOLog("SWEET SILVER: off (silverfb=0)\n");
++		return;
++	}
++	if (want > SILVERBOX_MAX) {
++		want = SILVERBOX_MAX;
++	}
++	fSilver = (volatile uint8_t *)ml_io_map(SILVERBOX_PA, 0x1000);
++	if (fSilver == NULL) {
++		return;
++	}
++	uint64_t hb[SILVERBOX_MAX];
++	for (int k = 0; k < SILVERBOX_MAX; k++) {
++		hb[k] = sb64(SB_HEARTBEAT(k));
++	}
++	IODelay(20000);
++	uint32_t alive = 0;
++	for (uint32_t k = 0; k < SILVERBOX_MAX; k++) {
++		if (sb64(SB_HEARTBEAT(k)) != hb[k]) {
++			alive |= 1u << k;
++		}
++	}
++	IOLog("SWEET SILVER: magic 0x%08x version %u helpers %u psci %lld/%lld/%lld alive 0x%x req %llu\n",
++	    sb32(SB_MAGIC), sb32(SB_VERSION), sb32(SB_HELPERS), (long long)sb64(SB_PSCI(1)),
++	    (long long)sb64(SB_PSCI(2)), (long long)sb64(SB_PSCI(3)), alive, sb64(SB_REQ));
++	uint32_t parts = 0;
++	while (parts < want && (alive & (1u << parts))) {
++		parts++;
++	}
++	if (sb32(SB_MAGIC) != SILVERBOX_MAGIC || sb32(SB_VERSION) != SILVERBOX_VERSION || parts == 0) {
++		IOLog("SWEET SILVER: no helpers, Gold copies frames\n");
++		fSilver = NULL;
++		return;
++	}
++	vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
++	fShadow = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
++	fShadowPhys = fShadow ? fShadow->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
++	if (fShadow == NULL || fShadowPhys < 0xa4000000ull || fShadowPhys + fsz > 0x100000000ull) {
++		IOLog("SWEET SILVER: no shadow frame (pa 0x%llx), Gold copies frames\n", fShadowPhys);
++		OSSafeReleaseNULL(fShadow);
++		fSilver = NULL;
++		return;
++	}
++	memcpy(fShadow->getBytesNoCopy(), (const void *)fPixels, fsz);
++	fSilverParts = parts;
++	fSilverReq = sb64(SB_REQ);
++	for (uint32_t k = 0; k < parts; k++) {
++		if (sb64(SB_DONE(k)) != fSilverReq) {
++			IOLog("SWEET SILVER: helper %u done %llu != req %llu\n", k, sb64(SB_DONE(k)), fSilverReq);
++		}
++	}
++	IOLog("SWEET SILVER: %u helpers copy frames, shadow 0x%llx (%lu bytes) -> 0x%llx\n",
++	    parts, fShadowPhys, (unsigned long)fsz, fPhys);
++}
++
++bool
++AppleCLCD::silverIdle(void)
++{
++	if (fShadow == NULL) {
++		return true;
++	}
++	for (uint32_t k = 0; k < fSilverParts; k++) {
++		if (sb64(SB_DONE(k)) != fSilverReq) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - fSilverPosted, &ns);
++			if (ns > 2 * NSEC_PER_SEC) {
++				/* helpers stopped: back to Gold copies into the panel */
++				IOLog("SWEET SILVER: helper %u stuck (done %llu req %llu hb %llu), Gold copies frames\n",
++				    k, sb64(SB_DONE(k)), fSilverReq, sb64(SB_HEARTBEAT(k)));
++				memcpy((void *)fPixels, fShadow->getBytesNoCopy(), (size_t)fRowBytes * fHeight);
++				OSSafeReleaseNULL(fShadow);
++				fSilver = NULL;
++				return true;
++			}
++			return false;
++		}
++	}
++	return true;
++}
++
++void
++AppleCLCD::silverPost(void)
++{
++	static uint32_t posts;
++	sbw64(SB_SRC, fShadowPhys);
++	sbw64(SB_DST, fPhys);
++	sbw32(SB_SSTRIDE, fRowBytes);
++	sbw32(SB_DSTRIDE, fRowBytes);
++	sbw32(SB_BYTES, fWidth * 4);
++	sbw32(SB_ROWS, fHeight);
++	sbw64(SB_PARTS, fSilverParts);
++	__asm__ volatile ("dsb sy" ::: "memory");      /* shadow writes before req */
++	sbw64(SB_REQ, ++fSilverReq);
++	__asm__ volatile ("dsb sy; sev" ::: "memory");
++	fSilverPosted = mach_absolute_time();
++	if ((++posts % 200) == 1) {
++		IOLog("SWEET SILVER: job %llu: last strips %llu/%llu/%llu/%llu us, jobs %llu, bad %llu\n",
++		    fSilverReq, sb64(SB_TICKS(0)) * 10 / 192, sb64(SB_TICKS(1)) * 10 / 192,
++		    sb64(SB_TICKS(2)) * 10 / 192, sb64(SB_TICKS(3)) * 10 / 192, sb64(SB_JOBS(0)), sb64(SB_BAD));
+ 	}
+ }
+ 

@@ -40,6 +40,7 @@ int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 void gold_main(void);
 void xnu_main(uint64_t dtb);
 void sdhc_probe(void);
+void silver_helpers_start(void) __attribute__((noreturn));
 
 static volatile uint64_t gold_dtb;
 static volatile uint32_t silver_done;	/* console has one owner at a time */
@@ -318,6 +319,10 @@ void xnu_main(uint64_t dtb)
 #ifdef PC_TRACE
 	if (!r)
 		pc_trace(pc_offset);
+#endif
+#ifndef NO_SILVER_HELPER
+	if (!r)
+		silver_helpers_start();	/* Silver 0-3 serve XNU (silver_helper.c) */
 #endif
 	for (;;)	/* parked; gold owns the console from here */
 		__asm__ volatile("wfi");
