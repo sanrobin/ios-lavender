@@ -1,0 +1,108 @@
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index a6af1b9..6262bd2 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -55,6 +55,30 @@
+ #include <mach/machine.h>
+ #include <mach/machine/sdt.h>
+ 
++#if defined(SWEET)
++/*
++ * lavender: pexpert/arm/pe_serial.c reserves this slot in the pstore console.
++ * [0] 1 = masked by the last call, [1] mask count, [2][3][7] return addresses
++ * of the last masking call (3 frames), [4] its CNTVCT, [5] return address of
++ * the last unmasking call, [6] its CNTVCT.
++ */
++extern volatile uint64_t *sweet_mask_slot;
++static inline uint64_t
++sweet_frame_ra(uint64_t *fp, int up)
++{
++	while (up-- > 0) {
++		if (((uint64_t)fp >> 40) != 0xfffffe || ((uint64_t)fp & 7)) {
++			return 0;
++		}
++		fp = (uint64_t *)fp[0];
++	}
++	if (((uint64_t)fp >> 40) != 0xfffffe || ((uint64_t)fp & 7)) {
++		return 0;
++	}
++	return fp[1];
++}
++#endif
++
+ #if !HAS_CONTINUOUS_HWCLOCK
+ extern uint64_t mach_absolutetime_asleep;
+ #else
+@@ -1071,9 +1095,33 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
+ #endif
+ 			}
+ 		}
++#if defined(SWEET)
++		{
++			volatile uint64_t *s = sweet_mask_slot;
++			if (s) {
++				s[5] = (uint64_t)__builtin_return_address(0);
++				s[6] = __builtin_arm_rsr64("CNTVCT_EL0");
++				s[0] = 0;
++			}
++		}
++#endif
+ 		__builtin_arm_wsr("DAIFClr", DAIFSC_STANDARD_DISABLE);
+ 	} else if (!enable && ((state & DAIF_IRQF) == 0)) {
+ 		__builtin_arm_wsr("DAIFSet", DAIFSC_STANDARD_DISABLE);
++#if defined(SWEET)
++		{
++			volatile uint64_t *s = sweet_mask_slot;
++			if (s) {
++				uint64_t *fp = (uint64_t *)__builtin_frame_address(0);
++				s[2] = (uint64_t)__builtin_return_address(0);
++				s[3] = sweet_frame_ra(fp, 1);
++				s[7] = sweet_frame_ra(fp, 2);
++				s[4] = __builtin_arm_rsr64("CNTVCT_EL0");
++				s[1] = s[1] + 1;
++				s[0] = 1;
++			}
++		}
++#endif
+ 
+ #if SCHED_HYGIENE_DEBUG
+ 		if (__probable(debug && (interrupt_masked_debug_mode || sched_preemption_disable_debug_mode))) {
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 30ffcc1..e1ca9b4 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -847,6 +847,8 @@ sweet_pstore_irq(uint32_t intid, uint32_t pc)
+ 	}
+ }
+ 
++volatile uint64_t *sweet_mask_slot;
++
+ static void
+ pstore_probe(void)
+ {
+@@ -874,6 +876,25 @@ pstore_probe(void)
+ 	while (*hello) {
+ 		pstore_putc((uint8_t)*hello++);
+ 	}
++	/*
++	 * lavender: a binary slot "<M" pad u64[8] ">" that ml_set_interrupts_enabled
++	 * rewrites in place (osfmk/arm/machine_routines_common.c): after a hang
++	 * with IRQs masked it holds the callers that masked them last.
++	 */
++	if (b->start + 80 < pstore_cap) {
++		pstore_putc('<');
++		pstore_putc('M');
++		while (((uintptr_t)&b->data[b->start]) & 7) {
++			pstore_putc('.');
++		}
++		volatile uint64_t *slot = (volatile uint64_t *)(uintptr_t)&b->data[b->start];
++		for (int i = 0; i < 64; i++) {
++			pstore_putc(0);
++		}
++		pstore_putc('>');
++		pstore_putc('\n');
++		sweet_mask_slot = slot;
++	}
+ }
+ 
+ static void

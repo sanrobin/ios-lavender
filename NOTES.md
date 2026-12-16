@@ -2,6 +2,14 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 19 result: Gold never enters cpu_idle; 0148 mask-slot patch (Claude, 2026-12-16)
+- Boot 19: `shim/out/xnu/boot19.img` (SHA-256 1013f982...), payload19 = 0147 kernel (run 49592899865, c12fcf6) + boot13.adt + init-ramdisk17 + boot 17 cmdline, loader `LOADER_DEFS=-DSILVER_TRACE`. Phone left 3 min. Log `shim/out/xnu/nineteenth-boot.log`, symbols `boot19.symbols` (llvm-nm; types are s/S, so read_irq_trace.py does not resolve them).
+- Observed: zero `<W>`/`<L>` records. `_cpu_idle` calls `_sweet_idle_report` at entry (checked in the disassembly), and `sweet_pstore_note` works (`<P>`, `<R1><R2>` present). So Gold never ran cpu_idle after the pstore probe. 327 `<C>` (every IRQ is logged up to 2048), no `<G>`. The last `<C>` is `_fbcon_transmit_data+0x24c`, the row-clear fill loop (not a hang loop by itself).
+- Observed: the printf text (SWEET CPU, Copyright, MAC Framework, "using 1835 buffer headers") appears in pstore only after `<R2>`. `console_ring_try_empty` drains only with IRQs on and preemption 0, so that text sat in the ring for the whole boot and was drained at the root wait. This explains why boot 1's screen also ended at "using 1835 buffer headers".
+- Inference: after the drain, Gold runs with DAIF.I masked forever (Silver saw vtimer pending and not active in boots 15-17; no IRQ, and no idle). Not yet known where.
+- 0148 (`xnu/patches/0148-lavender-irq-mask-slot.patch`): pe_serial.c reserves a binary slot after "console mirror on", as `<M` pad u64[8] `>`. `ml_set_interrupts_enabled_with_debug` writes [0] masked flag, [1] mask count, [2][3][7] return addresses of the last masking call (3 frames), [4] its CNTVCT, [5] the last unmask return address, [6] its CNTVCT. Read it binary-safe with `adb exec-out cat /sys/fs/pstore/console-ramoops-0`. If [0]=0 at the hang, the masking came from an exception or direct `msr daifset`, not from ml_set_interrupts_enabled.
+- Plan for boot 20: boot 19 args with the 0148 kernel.
+
 ### Boot 18 result: Gold debug block unreachable; 0147 build (Claude, 2026-12-15)
 
 - Boot 18 capture `shim/out/xnu/eighteenth-boot.log`, 11,941 bytes. **All six GOLD PC rows stayed unfilled ("........")**: Silver's first read of 0x7c10000 (EDPRSR) never returned, so the external debug APB is not usable from the non-secure world on this phone. XNU stalled exactly as in boot 17 (`<R1> <R2>`, no R3, last line `bsd_init: calling setconf`). Drop PC_TRACE.
