@@ -133,6 +133,8 @@ def main():
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
+    # DataMigration itself reads this file (sweet image v10 fix; lavender boot 31)
+    merge_pref(root, 'com.apple.DataMigration', {'LastSystemVersion': BUILD})
     merge_pref(root, 'com.apple.springboard', {
         'BKNoWatchdogs': True,
         'FBLaunchWatchdogExceptions': {'com.apple.purplebuddy': 100.0},
