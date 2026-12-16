@@ -1,0 +1,145 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 8f4daec..2d6db93 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -26,8 +26,32 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++
++/*
++ * 0151: ADMA2 (64-bit, SDHCI 3.0 12-byte descriptors), the mode ABL leaves
++ * selected (host 0x38: DMA select 3). Boot 23 showed PIO leaves "buffer read
++ * enable" set after 512 bytes, so PIO is kept only as a diagnostic.
++ */
++struct __attribute__((packed)) adma_desc {
++	uint16_t attr, len;
++	uint32_t lo, hi;
++};
++#define ADMA_VALID      0x01
++#define ADMA_END        0x02
++#define ADMA_TRAN       0x20
++#define ADMA_CHUNK      0x8000u
++#define DMA_DESC_OFF    0
++#define DMA_DATA_OFF    PAGE_SIZE
++#define DMA_SIZE        (PAGE_SIZE + MAX_BLOCKS * BLK)
++#define XM_DMA          (1u << 0)
++#define R_ADMA_LO       0x58
++#define R_ADMA_HI       0x5c
+ 
+ #define SDHC1_PA        0x0c0c4000u
+ #define CQE_PA          0x0c0c5000u
+@@ -82,8 +106,13 @@ static struct {
+ 	uint32_t rca;
+ 	uint64_t sectors;
+ 	bool ready;
++	bool use_dma;
++	vm_offset_t dma;
++	uint64_t dma_pa;
+ } sh;
+ 
++static uint32_t sdhc_pio_extra, sdhc_pio_after;  /* 0151 PIO diagnostics */
++
+ static inline uint32_t
+ rd(uint32_t off)
+ {
+@@ -163,6 +192,22 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 		wr(R_BLKSZ, (blocks << 16) | BLK);
+ 		xm = XM_READ | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
+ 		flags |= CMD_DATA;
++		if (sh.use_dma) {
++			struct adma_desc *d = (struct adma_desc *)(sh.dma + DMA_DESC_OFF);
++			uint32_t len = blocks * BLK, n = 0;
++			for (uint32_t off = 0; off < len; off += ADMA_CHUNK, n++) {
++				uint64_t pa = sh.dma_pa + DMA_DATA_OFF + off;
++				d[n].attr = (uint16_t)(ADMA_VALID | ADMA_TRAN | (off + ADMA_CHUNK >= len ? ADMA_END : 0));
++				d[n].len = (uint16_t)MIN(ADMA_CHUNK, len - off);
++				d[n].lo = (uint32_t)pa;
++				d[n].hi = (uint32_t)(pa >> 32);
++			}
++			flush_dcache64((addr64_t)(sh.dma_pa + DMA_DESC_OFF), (unsigned)(n * sizeof(*d)), TRUE);
++			flush_dcache64((addr64_t)(sh.dma_pa + DMA_DATA_OFF), len, TRUE);
++			wr(R_ADMA_LO, (uint32_t)(sh.dma_pa + DMA_DESC_OFF));
++			wr(R_ADMA_HI, (uint32_t)((sh.dma_pa + DMA_DESC_OFF) >> 32));
++			xm |= XM_DMA;
++		}
+ 	}
+ 	wr(R_ARG, arg);
+ 	wr(R_XFER, ((idx << 8 | flags) << 16) | xm);
+@@ -183,7 +228,7 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 	wr(R_INTSTAT, IS_CMD_DONE);
+ 	*resp = rd(R_RESP0);
+ 
+-	for (uint32_t b = 0; b < blocks; b++) {
++	for (uint32_t b = 0; !sh.use_dma && b < blocks; b++) {
+ 		end = deadline_ms(DATA_TIMEOUT_MS);
+ 		while (!((is = rd(R_INTSTAT)) & (IS_BUF_RD | IS_ERROR))) {
+ 			if (mach_absolute_time() > end) {
+@@ -203,6 +248,14 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 		for (uint32_t i = 0; i < BLK / 4; i++) {
+ 			w[i] = rd(R_DATA);
+ 		}
++		/* 0151 diagnostic: does the buffer still hold data after 512 bytes? */
++		sdhc_pio_after = rd(R_PRESENT);
++		uint32_t extra = 0;
++		while ((rd(R_PRESENT) & (1u << 11)) && extra < 4096) {
++			(void)rd(R_DATA);
++			extra++;
++		}
++		sdhc_pio_extra += extra;
+ 	}
+ 	if (blocks || (flags & 3) == RSP_48_BUSY) {
+ 		end = deadline_ms(DATA_TIMEOUT_MS);
+@@ -219,6 +272,10 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 			return EIO;
+ 		}
+ 		wr(R_INTSTAT, IS_XFER_DONE);
++		if (blocks && sh.use_dma) {
++			flush_dcache64((addr64_t)(sh.dma_pa + DMA_DATA_OFF), blocks * BLK, TRUE);
++			memcpy(buf, (const void *)(sh.dma + DMA_DATA_OFF), blocks * BLK);
++		}
+ 	}
+ 	*errbits = 0;
+ 	return 0;
+@@ -306,6 +363,17 @@ sdhc_test(void)
+ 	}
+ 	PE_parse_boot_argn("sdhctest_part", want, sizeof(want));
+ 
++	/* 0151: EXT_CSD once by PIO (diagnostic), then by ADMA2 */
++	sh.use_dma = false;
++	sdhc_pio_extra = 0;
++	int pe = sdhc_cmd(8, 0, R1, buf, 1, &resp, &err);
++	printf("SWEET SDHC: PIO CMD8 %d bits 0x%08x, present after 512 B 0x%08x, %u extra words, "
++	    "first %02x %02x %02x %02x, rev byte %u, sec %02x%02x%02x%02x\n", pe, err, sdhc_pio_after,
++	    sdhc_pio_extra, buf[0], buf[1], buf[2], buf[3], buf[192], buf[215], buf[214], buf[213], buf[212]);
++	uint32_t force_pio = 0;
++	PE_parse_boot_argn("sdhcpio", &force_pio, sizeof(force_pio));
++	sh.use_dma = sh.dma != 0 && !force_pio;
++	bzero(buf, BLK);
+ 	if (sdhc_cmd(8, 0, R1, buf, 1, &resp, &err) == 0) {
+ 		uint32_t sec = (uint32_t)buf[212] | (uint32_t)buf[213] << 8 | (uint32_t)buf[214] << 16 | (uint32_t)buf[215] << 24;
+ 		sh.sectors = sec;
+@@ -390,6 +458,17 @@ sweet_sdhc_test(void)
+ 		printf("SWEET SDHC: command queueing engine enabled, not touching the host\n");
+ 		return;
+ 	}
++	if (kmem_alloc_contig(kernel_map, &sh.dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)sh.dma);
++		sh.dma_pa = pn ? ptoa_64(pn) : 0;
++		if (!pn) {
++			sh.dma = 0;
++		}
++	} else {
++		sh.dma = 0;
++	}
++	printf("SWEET SDHC: DMA buffer va 0x%lx pa 0x%llx\n", (unsigned long)sh.dma, sh.dma_pa);
+ 	if (sdhc_find_card() == 0) {
+ 		sh.ready = true;
+ 		sdhc_test();
