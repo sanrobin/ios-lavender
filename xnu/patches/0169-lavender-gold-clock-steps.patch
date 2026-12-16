@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
-index db7c15d..aa65c3c 100644
+index db7c15d..a51f1a3 100644
 --- a/bsd/dev/sweet_sdhc.c
 +++ b/bsd/dev/sweet_sdhc.c
 @@ -72,6 +72,15 @@
@@ -18,7 +18,24 @@ index db7c15d..aa65c3c 100644
   * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
   * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
   * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
-@@ -1850,6 +1859,49 @@ cpuclk_probe(void)
+@@ -241,6 +250,16 @@ deadline_ms(uint32_t ms)
+ 	return mach_absolute_time() + abs;
+ }
+ 
++static void
++spin_us(uint32_t us)
++{
++	uint64_t abs;
++	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &abs);
++	abs += mach_absolute_time();
++	while (mach_absolute_time() < abs) {
++	}
++}
++
+ static void
+ spin_ms(uint32_t ms)
+ {
+@@ -1850,6 +1869,49 @@ cpuclk_probe(void)
  				    sid, b, v[0], v[1], v[2], v[3], v[4], v[5], v[6], e);
  			}
  		}
@@ -42,10 +59,10 @@ index db7c15d..aa65c3c 100644
 +			__asm__ volatile ("dsb sy" ::: "memory");
 +			W32(pll, 0x0, 0x2);            /* BYPASSNL */
 +			__asm__ volatile ("dsb sy" ::: "memory");
-+			IODelay(10);
++			spin_us(10);
 +			W32(pll, 0x0, 0x6);            /* + RESET_N */
 +			__asm__ volatile ("dsb sy" ::: "memory");
-+			IODelay(75);
++			spin_us(75);
 +			W32(pll, 0x0, 0x7);            /* + OUTCTRL */
 +			__asm__ volatile ("dsb sy" ::: "memory");
 +			uint64_t end = deadline_ms(5);
