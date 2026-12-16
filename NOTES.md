@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 24: XNU reads the eMMC by ADMA2 (Claude, 2026-12-16)
+- 0151 (`xnu/patches/0151-lavender-sdhci-adma2.patch`, CI 49761963993, a3537d7, kernel `shim/out/xnu/kernel-0151`). Boot 24 = `boot24.img` (SHA-256 cbe248fa...), payload24 = boot 22 cmdline. Log `twentyfourth-boot.log`.
+- Observed (pass): DMA buffer pa 0xa6c1c000. RCA 2, tran. EXT_CSD by ADMA2: rev 8, 244285440 sectors (119280 MiB), part_config 0, bus_width 2 (8-bit), hs_timing 2 (HS200), cmdq 0. GPT: 68 entries, 66 partitions, which match Android (boot@0x160000+0x20000, userdata@0xec0000+0xda37fdf, ...). "boot" first 8192 sectors fnv1a64 fe0a44849041b76c, identical to the recovery reference, in 216 ms (~19 MB/s with the hashing). The boot then continued to PID 1 as in boot 21.
+- Observed: PIO is broken on this host in ABL's state. After the BUF_RD interrupt the data port reads zeros and "buffer read enable" stays set; 4096 extra words were drained without it clearing. PIO is not used.
+- Next: SD (sdhc_2, 0x0c084000). It needs GCC sdcc2 AHB/APPS clocks + RCG (400 kHz to init, then 25/50 MHz), SD power (pm660l_l5 vdd, pm660l_l2 vdd-io: state unknown, fix the SPMI v3 apid lookup first), and full SD init (CMD0, CMD8, ACMD41, CMD2, CMD3, CMD9, CMD7, ACMD6 4-bit, CMD6 high speed). Then a block device for the `iosroot` GPT partition and rd= root on it (HFS+), like sweet_ufs.
+
 ### microSD written and verified; boot 22 result; boot 23 (Claude, 2026-12-16)
 - Boot 22 (0149, `sdhctest=1`, log `twentysecond-boot.log`). Observed: eMMC host state as in the probe, sigena 0, cqcfg 0. `RCA 2 answers, status 0x900 (state 4 = tran)`. CMD8 and the LBA 1 read both failed with bits 0x10000000 (the "transfer complete" wait timed out with INTSTAT 0 after the PIO block read). 0150 (`xnu/patches/0150-lavender-sdhci-failure-dump.patch`, CI 49730419828, b3efc39, kernel `shim/out/xnu/kernel-0150`) dumps blk/xfer/present/intstat/ready_is/ctrl2/adma_err/host/clk on every failure. Boot 23 = `boot23.img` (SHA-256 0fa4889b..., payload23, same cmdline as boot 22).
 - microSD: GPT (`iosroot`, sectors 2048-50333695) + `ios16-root.img`, written from recovery to /dev/block/mmcblk1. Verified 2026-12-16 14:40: the phone's sha256 of 24 GiB from 1 MiB = 0d652cae...337e (matches the image); GPT head md5 73fb2ada..., tail md5 ec3c80b5... match.
