@@ -1,0 +1,307 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 311f9d5..801874f 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -45,6 +45,15 @@
+  * up pressed (lavender DT gpio_keys/vol_up, pon_1/pon_2). Fed to
+  * sweet_hid_key (SweetHIDButtons: 0 power, 1 volume up, 2 volume down).
+  *
++ * 0161: lavender touch (lavtouch=0 off): Novatek NT36672A on BLSP1 QUP1 I2C
++ * (0x0c175000, gpio2/3 function 3), FW address 0x01, IRQ gpio67 (active
++ * low). GCC: BLSP1 AHB vote 0x52004 bit 17, QUP1 I2C apps RCG 0x19020 from
++ * XO (19.2 MHz), branch 0x19008 (Linux gcc-sdm660.c). QUP v1 FIFO tags,
++ * polled, 400 kHz. Touch report = Linux nvt_ts_work_func layout; fed to
++ * sweet_hid_touch (which centres a 2400-row panel: +30 rows for 2340).
++ * The touch IC itself is never reset or written except the 1-byte
++ * event-buffer pointer before each read.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -1076,6 +1085,7 @@ static const struct cdevsw sdp_cdevsw = {
+ static void sdlog_start(void);
+ static void sdseed_start(void);
+ static void lavender_keys_start(void);
++static void lavender_touch_start(void);
+ 
+ static int
+ sdp_init(void)
+@@ -1136,6 +1146,7 @@ sdp_init(void)
+ 	sdlog_start();
+ 	sdseed_start();
+ 	lavender_keys_start();
++	lavender_touch_start();
+ 	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
+ 	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
+ 	return 0;
+@@ -1440,6 +1451,270 @@ lavender_keys_start(void)
+ 	}
+ }
+ 
++/* ---- 0161: lavender touch ---- */
++
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++
++#define QUP1_PA         0x0c175000u
++#define Q_CONFIG        0x000
++#define Q_STATE         0x004
++#define Q_IO_MODE       0x008
++#define Q_SW_RESET      0x00c
++#define Q_OPERATIONAL   0x018
++#define Q_ERROR_FLAGS   0x01c
++#define Q_HW_VERSION    0x030
++#define Q_MX_WRITE_CNT  0x150
++#define Q_OUT_FIFO      0x110
++#define Q_MX_READ_CNT   0x208
++#define Q_IN_FIFO       0x218
++#define Q_I2C_CLK_CTL   0x400
++#define Q_I2C_STATUS    0x404
++#define QS_VALID        (1u << 2)
++#define QO_OUT_NOT_EMPTY (1u << 4)
++#define QO_IN_NOT_EMPTY (1u << 5)
++#define QI_BUS_ACTIVE   (1u << 8)
++#define QI_ERRORS       0x38000fcu
++#define QT_START        (1u << 8)
++#define QT_DATA         (2u << 8)
++#define QT_STOP         (3u << 8)
++#define QT_REC          (4u << 8)
++
++static volatile uint32_t *qup;
++static uint32_t qup_err;
++
++static int
++qup_state(uint32_t st)
++{
++	uint64_t end = deadline_ms(5);
++	while (!(qup[Q_STATE / 4] & QS_VALID)) {
++		if (mach_absolute_time() > end) {
++			return ETIMEDOUT;
++		}
++	}
++	qup[Q_STATE / 4] = st;
++	end = deadline_ms(5);
++	while ((qup[Q_STATE / 4] & (QS_VALID | 3)) != (QS_VALID | st)) {
++		if (mach_absolute_time() > end) {
++			return ETIMEDOUT;
++		}
++	}
++	return 0;
++}
++
++static int
++qup_begin(uint32_t wcnt, uint32_t rcnt)
++{
++	qup[Q_SW_RESET / 4] = 1;
++	uint64_t end = deadline_ms(5);
++	while ((qup[Q_STATE / 4] & (QS_VALID | 3)) != QS_VALID) {
++		if (mach_absolute_time() > end) {
++			return ETIMEDOUT;
++		}
++	}
++	qup[Q_CONFIG / 4] = 0x20f | (rcnt ? 0 : (1u << 7));    /* I2C mini core, N 15, no input */
++	qup[Q_IO_MODE / 4] = 0xc000;                             /* FIFO mode, pack + unpack */
++	qup[Q_MX_WRITE_CNT / 4] = wcnt;
++	qup[Q_MX_READ_CNT / 4] = rcnt;
++	int e = qup_state(1);
++	if (!e) {
++		qup[Q_I2C_CLK_CTL / 4] = (14u << 16) | (3u << 8) | 28u;   /* 400 kHz from 19.2 MHz */
++		e = qup_state(3);
++	}
++	return e;
++}
++
++static int
++qup_finish(uint32_t want_in, uint8_t *in)
++{
++	int e = qup_state(1);
++	uint32_t got = 0;
++	uint64_t end = deadline_ms(20);
++	while (!e) {
++		uint32_t op = qup[Q_OPERATIONAL / 4], is = qup[Q_I2C_STATUS / 4];
++		if ((is & QI_ERRORS) || qup[Q_ERROR_FLAGS / 4]) {
++			qup_err = is;
++			e = EIO;
++			break;
++		}
++		while (got < want_in && (qup[Q_OPERATIONAL / 4] & QO_IN_NOT_EMPTY)) {
++			uint32_t w = qup[Q_IN_FIFO / 4];
++			in[got++] = (uint8_t)w;
++			if (got < want_in) {
++				in[got++] = (uint8_t)(w >> 16);
++			}
++		}
++		if (got >= want_in && !(op & QO_OUT_NOT_EMPTY) && !(is & QI_BUS_ACTIVE)) {
++			break;
++		}
++		if (mach_absolute_time() > end) {
++			qup_err = is | 0x80000000u;
++			e = ETIMEDOUT;
++			break;
++		}
++	}
++	(void)qup_state(0);
++	return e;
++}
++
++/* write len bytes to 7-bit addr (START addr, DATA..., STOP on the last) */
++static int
++qup_write(uint8_t addr, const uint8_t *b, uint32_t len)
++{
++	int e = qup_begin(len + 1, 0);
++	if (e) {
++		return e;
++	}
++	uint32_t slot[64];
++	uint32_t n = 0;
++	slot[n++] = QT_START | ((uint32_t)addr << 1);
++	for (uint32_t i = 0; i < len && n < 64; i++) {
++		slot[n++] = (i == len - 1 ? QT_STOP : QT_DATA) | b[i];
++	}
++	for (uint32_t i = 0; i < n; i += 2) {
++		qup[Q_OUT_FIFO / 4] = slot[i] | (i + 1 < n ? slot[i + 1] << 16 : 0);
++	}
++	return qup_finish(0, NULL);
++}
++
++static int
++qup_read(uint8_t addr, uint8_t *b, uint32_t len)
++{
++	int e = qup_begin(2, len);
++	if (e) {
++		return e;
++	}
++	qup[Q_OUT_FIFO / 4] = ((QT_REC | len) << 16) | QT_START | ((uint32_t)addr << 1) | 1;
++	return qup_finish(len, b);
++}
++
++static int lt_sleep;
++
++static void
++lt_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	volatile uint32_t *irq_io = arg;        /* TLMM gpio67 IN_OUT: bit 0 level */
++	uint8_t buf[64];
++	bool down[10] = { false };
++	int lx[10], ly[10];
++	unsigned logged = 0, errors = 0;
++	uint32_t poll = 0;
++	PE_parse_boot_argn("lavtouchpoll", &poll, sizeof(poll));
++
++	for (;;) {
++		bool any = false;
++		for (int i = 0; i < 10; i++) {
++			any |= down[i];
++		}
++		if (poll || any || !(*irq_io & 1)) {
++			static const uint8_t ptr = 0x00;
++			int e = qup_write(0x01, &ptr, 1);
++			if (!e) {
++				e = qup_read(0x01, buf, 62);
++			}
++			if (e) {
++				if (errors++ % 200 == 0) {
++					printf("SWEET TOUCH: lavender i2c error %d (i2c status 0x%08x)\n", e, qup_err);
++				}
++			} else {
++				bool seen[10] = { false };
++				for (int i = 0; i < 10; i++) {
++					const uint8_t *p = buf + 6 * i;
++					int id = p[0] >> 3, st = p[0] & 7;
++					if (id < 1 || id > 10 || (st != 1 && st != 2)) {
++						continue;
++					}
++					int x = (p[1] << 4) | (p[3] >> 4), y = (p[2] << 4) | (p[3] & 0xf);
++					if (x >= 1080 || y >= 2340) {
++						continue;
++					}
++					seen[id - 1] = true;
++					down[id - 1] = true;
++					lx[id - 1] = x;
++					ly[id - 1] = y;
++					sweet_hid_touch(id - 1, 1, x, y + 30);
++					if (logged < 40) {
++						logged++;
++						printf("SWEET TOUCH: finger %d at %d,%d\n", id - 1, x, y);
++					}
++				}
++				for (int i = 0; i < 10; i++) {
++					if (down[i] && !seen[i]) {
++						down[i] = false;
++						sweet_hid_touch(i, 0, lx[i], ly[i] + 30);
++						if (logged < 40) {
++							logged++;
++							printf("SWEET TOUCH: finger %d up\n", i);
++						}
++					}
++				}
++			}
++		}
++		(void)tsleep(&lt_sleep, PZERO, "lavtouch", MAX(1, hz / 100));
++	}
++}
++
++static void
++lavender_touch_start(void)
++{
++	uint32_t on = 1;
++	thread_t thread;
++	PE_parse_boot_argn("lavtouch", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	vm_offset_t g17 = ml_io_map(0x00117000, 0x1000), g19 = ml_io_map(0x00119000, 0x1000);
++	vm_offset_t g52 = ml_io_map(0x00152000, 0x1000);
++	vm_offset_t south = ml_io_map(0x03102000, 0x2000);         /* gpio2, gpio3 */
++	vm_offset_t north = ml_io_map(0x03942000, 0x2000);         /* gpio66, gpio67 */
++	if (!g17 || !g19 || !g52 || !south || !north) {
++		return;
++	}
++#define G(b, o) (*(volatile uint32_t *)((b) + (o)))
++	printf("SWEET TOUCH: lavender gcc blsp1 ahb 0x%08x vote 0x%08x qup1 i2c cbcr 0x%08x rcg 0x%08x/0x%08x; "
++	    "gpio2 0x%x gpio3 0x%x gpio66 0x%x/%x gpio67 0x%x/%x\n",
++	    G(g17, 0x004), G(g52, 0x004), G(g19, 0x008), G(g19, 0x020), G(g19, 0x024),
++	    G(south, 0), G(south, 0x1000), G(north, 0), G(north, 4), G(north, 0x1000), G(north, 0x1004));
++	G(g52, 0x004) |= 1u << 17;                      /* BLSP1 AHB vote */
++	G(g19, 0x024) = 1;                              /* RCG: XO, divider 1 */
++	G(g19, 0x020) |= 1;                             /* UPDATE */
++	uint64_t end = deadline_ms(10);
++	while ((G(g19, 0x020) & 1) && mach_absolute_time() < end) {
++	}
++	G(g19, 0x008) |= 1;                             /* QUP1 I2C apps branch */
++	end = deadline_ms(10);
++	while (((G(g17, 0x004) | G(g19, 0x008)) & (1u << 31)) && mach_absolute_time() < end) {
++	}
++	printf("SWEET TOUCH: lavender clocks ahb 0x%08x qup1 0x%08x rcg 0x%08x\n",
++	    G(g17, 0x004), G(g19, 0x008), G(g19, 0x020));
++	if ((G(g17, 0x004) | G(g19, 0x008)) & (1u << 31)) {
++		printf("SWEET TOUCH: lavender I2C clocks did not come on: not touching the QUP\n");
++		return;
++	}
++	for (int i = 0; i < 2; i++) {                   /* gpio2/3: blsp_i2c1 (func 3), 2 mA, no pull */
++		G(south, 0x1000 * i) = (G(south, 0x1000 * i) & ~0x3ffu) | (3u << 2);
++	}
++#undef G
++	qup = (volatile uint32_t *)ml_io_map(QUP1_PA, 0x1000);
++	if (!qup) {
++		return;
++	}
++	qup[Q_SW_RESET / 4] = 1;
++	delay(100);
++	printf("SWEET TOUCH: lavender QUP1 hw 0x%08x io_mode 0x%08x state 0x%x\n",
++	    qup[Q_HW_VERSION / 4], qup[Q_IO_MODE / 4], qup[Q_STATE / 4]);
++	uint8_t buf[64] = { 0 };
++	static const uint8_t ptr = 0x00;
++	int e = qup_write(0x01, &ptr, 1);
++	if (!e) {
++		e = qup_read(0x01, buf, 62);
++	}
++	printf("SWEET TOUCH: lavender NT36672A first read %d (0x%08x): %02x %02x %02x %02x %02x %02x .. %02x %02x\n",
++	    e, qup_err, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[60], buf[61]);
++	if (kernel_thread_start(lt_thread, (void *)(north + 0x1004), &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /* Root device for rd=sdroot0 (IOFindBSDRoot). */
+ int sweet_sdhc_rootdev(dev_t *dev);
+ 
