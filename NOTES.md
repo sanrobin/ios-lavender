@@ -2,6 +2,14 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### MILESTONE boot 34: iOS 16 lock screen on lavender, booted from the microSD (Claude, 2026-12-16)
+
+- Boot 32 log (sdlog32.txt): seed created OK; the "progress bar" the user saw was backboardd's restart screen: SpringBoard SIGABRT x2 on `BoundingPathBitmap-1125x2436-375x812-3.00x`. Boot 33 (boot33.adt with /product): IOK finds IODeviceTree:/product, still the same SIGABRT. The asset exists in UIKitCore.framework/BoundingPathData.bundle/Assets.car.
+- Cause (inferred from the fix): the MobileGestalt cache on the card was built in boots 28-32 without /product. 0159 (CI 49811482766): boot-arg sdmgreset=1 truncates /private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist (MG rebuilds it).
+- Boot 34 (boot34.img = kernel 0159 + boot33.adt + boot 33 cmdline + sdmgreset=1): `MobileGestalt cache (was 6850 bytes) emptied: 0`, SpringBoard starts once and does not crash, 16 swaps logged. **User: the phone booted to the iOS lock screen** (10 min run). Remaining crashes: driverkitd sig 9, passd/configd SIGBUS. Log sdlog34.txt.
+- Next boots: drop sdmgreset=1 (it empties the cache every boot). Standard lavender GUI cmdline now: `debug=0xc serial=3 cpus=1 keepsyms=1 sweetcpufreq=0 wfi=0 -enable_kprintf_spam rd=sdroot0 sdrw=1 rootrw=1 sweetkeys=0 sweettouch=0 sweetusb=0 sweetbattery=0 sweetfb_direct=0 sweetfb_noconsole=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1` with boot33.adt.
+- Next work: input (lavender touch: Novatek/FocalTech over BLSP I2C; PM660 PON keys over SPMI v3 - the sweet drivers use sweet addresses), then USB, battery, more CPUs, faster SD clock.
+
 ### Boots 31-33: Apple logo, DataMigration, SpringBoard artwork (Claude, 2026-12-16)
 
 - Boot 30 panel (user): Apple logo briefly, then the kernel console text drew over it. Boot 31 = boot 30 + `sweetfb_noconsole=1` (no rebuild): Apple logo stays, with the DataMigration progress bar crawling (user). Log sdlog31.txt (145 KB): com.apple.datamigrator runs; later SpringBoard SIGABRT: `NSInternalInconsistencyException: Failed to load bounding path bitmap data from the asset manager for asset name: BoundingPathB...`; IOK: `IODeviceTree:/product -> none`.
