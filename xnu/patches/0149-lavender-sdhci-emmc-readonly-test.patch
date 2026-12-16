@@ -1,0 +1,431 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 21cdb5c..70770e7 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/sweet_sdhc.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+new file mode 100644
+index 0000000..2870313
+--- /dev/null
++++ b/bsd/dev/sweet_sdhc.c
+@@ -0,0 +1,390 @@
++/*
++ * lavender: Qualcomm SDHCI (sdhci-msm-v5) eMMC/SD driver, step 1: read-only
++ * eMMC test.
++ *
++ * ABL loads our boot image from the internal eMMC (sdhc_1, 0x0c0c4000) and
++ * leaves the host and card running: clocks on, HS200 at 192 MHz, 8-bit bus,
++ * tuned (shim/sdhc_probe.c, 2026-12-16). This driver keeps that state: no
++ * reset, no clock or timing change. It finds the card's RCA with CMD13,
++ * selects it with CMD7 if needed, and reads with CMD17/CMD18 by polled PIO
++ * through the buffer data port (the SDHCI interrupt is not routed).
++ *
++ * Read-only by construction: sdhc_cmd() refuses every command outside
++ * CMD7/8/12/13/17/18. Internal storage stays Android's (AGENTS.md).
++ *
++ * Boot-arg sdhctest=1 (IOFindBSDRoot) runs the test: EXT_CSD summary, the GPT
++ * partition list, and FNV-1a 64 over the first 4 MiB of the partition named
++ * by sdhctest_part= (default "boot"), to compare with the same bytes read
++ * under Android recovery.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define SDHC1_PA        0x0c0c4000u
++#define CQE_PA          0x0c0c5000u
++
++#define R_BLKSZ         0x04    /* [15:0] block size, [31:16] block count */
++#define R_ARG           0x08
++#define R_XFER          0x0c    /* [15:0] transfer mode, [31:16] command */
++#define R_RESP0         0x10
++#define R_RESP1         0x14
++#define R_RESP2         0x18
++#define R_RESP3         0x1c
++#define R_DATA          0x20
++#define R_PRESENT       0x24
++#define R_HOSTCTL       0x28
++#define R_CLKCTL        0x2c    /* [15:0] clock, [23:16] timeout, [31:24] reset */
++#define R_INTSTAT       0x30
++#define R_INTENA        0x34
++#define R_SIGENA        0x38
++#define R_CTRL2         0x3c
++
++#define PS_CMD_INHIBIT  (1u << 0)
++#define PS_DAT_INHIBIT  (1u << 1)
++
++#define IS_CMD_DONE     (1u << 0)
++#define IS_XFER_DONE    (1u << 1)
++#define IS_BUF_RD       (1u << 5)
++#define IS_ERROR        (1u << 15)
++#define IS_ERRMASK      0xffff0000u
++
++#define XM_BLKCNT_EN    (1u << 1)
++#define XM_AUTO_CMD12   (1u << 2)
++#define XM_READ         (1u << 4)
++#define XM_MULTI        (1u << 5)
++
++#define RSP_NONE        0x00
++#define RSP_136         0x01
++#define RSP_48          0x02
++#define RSP_48_BUSY     0x03
++#define CMD_CRC         (1u << 3)
++#define CMD_INDEX       (1u << 4)
++#define CMD_DATA        (1u << 5)
++
++#define R1              (RSP_48 | CMD_CRC | CMD_INDEX)
++
++#define BLK             512u
++#define MAX_BLOCKS      128u    /* 64 KiB per CMD18 */
++#define CMD_TIMEOUT_MS  100u
++#define DATA_TIMEOUT_MS 1000u
++
++static struct {
++	vm_offset_t regs;
++	uint32_t rca;
++	uint64_t sectors;
++	bool ready;
++} sh;
++
++static inline uint32_t
++rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(sh.regs + off);
++}
++
++static inline void
++wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(sh.regs + off) = v;
++}
++
++static uint64_t
++deadline_ms(uint32_t ms)
++{
++	uint64_t abs;
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &abs);
++	return mach_absolute_time() + abs;
++}
++
++static void
++sdhc_recover(void)
++{
++	/* software reset of the CMD and DAT lines only: card state is kept */
++	wr(R_CLKCTL, rd(R_CLKCTL) | (0x6u << 24));
++	uint64_t end = deadline_ms(CMD_TIMEOUT_MS);
++	while ((rd(R_CLKCTL) >> 24) & 0x6) {
++		if (mach_absolute_time() > end) {
++			break;
++		}
++	}
++	wr(R_INTSTAT, 0xffffffffu);
++}
++
++static bool
++sdhc_cmd_allowed(uint32_t idx)
++{
++	switch (idx) {
++	case 7: case 8: case 12: case 13: case 17: case 18:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/*
++ * One command; with data (blocks > 0) the blocks are read by PIO into buf.
++ * Returns 0, ETIMEDOUT or EIO; *resp gets response word 0.
++ */
++static int
++sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t blocks,
++    uint32_t *resp, uint32_t *errbits)
++{
++	uint32_t is = 0;
++
++	if (!sdhc_cmd_allowed(idx)) {
++		panic("SWEET SDHC: command %u refused (read-only driver)", idx);
++	}
++	uint64_t end = deadline_ms(CMD_TIMEOUT_MS);
++	while (rd(R_PRESENT) & (PS_CMD_INHIBIT | (blocks || (flags & 3) == RSP_48_BUSY ? PS_DAT_INHIBIT : 0))) {
++		if (mach_absolute_time() > end) {
++			*errbits = rd(R_PRESENT) | 0x80000000u;
++			sdhc_recover();
++			return ETIMEDOUT;
++		}
++	}
++	wr(R_INTSTAT, 0xffffffffu);
++	uint32_t xm = 0;
++	if (blocks) {
++		wr(R_BLKSZ, (blocks << 16) | BLK);
++		xm = XM_READ | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
++		flags |= CMD_DATA;
++	}
++	wr(R_ARG, arg);
++	wr(R_XFER, ((idx << 8 | flags) << 16) | xm);
++
++	end = deadline_ms(CMD_TIMEOUT_MS);
++	while (!((is = rd(R_INTSTAT)) & (IS_CMD_DONE | IS_ERROR))) {
++		if (mach_absolute_time() > end) {
++			*errbits = is | 0x40000000u;
++			sdhc_recover();
++			return ETIMEDOUT;
++		}
++	}
++	if (is & IS_ERROR) {
++		*errbits = is;
++		sdhc_recover();
++		return EIO;
++	}
++	wr(R_INTSTAT, IS_CMD_DONE);
++	*resp = rd(R_RESP0);
++
++	for (uint32_t b = 0; b < blocks; b++) {
++		end = deadline_ms(DATA_TIMEOUT_MS);
++		while (!((is = rd(R_INTSTAT)) & (IS_BUF_RD | IS_ERROR))) {
++			if (mach_absolute_time() > end) {
++				*errbits = is | 0x20000000u;
++				sdhc_recover();
++				return ETIMEDOUT;
++			}
++		}
++		if (is & IS_ERROR) {
++			*errbits = is;
++			sdhc_recover();
++			return EIO;
++		}
++		wr(R_INTSTAT, IS_BUF_RD);
++		uint32_t *w = (uint32_t *)(buf + b * BLK);
++		for (uint32_t i = 0; i < BLK / 4; i++) {
++			w[i] = rd(R_DATA);
++		}
++	}
++	if (blocks || (flags & 3) == RSP_48_BUSY) {
++		end = deadline_ms(DATA_TIMEOUT_MS);
++		while (!((is = rd(R_INTSTAT)) & (IS_XFER_DONE | IS_ERROR))) {
++			if (mach_absolute_time() > end) {
++				*errbits = is | 0x10000000u;
++				sdhc_recover();
++				return ETIMEDOUT;
++			}
++		}
++		if (is & IS_ERROR) {
++			*errbits = is;
++			sdhc_recover();
++			return EIO;
++		}
++		wr(R_INTSTAT, IS_XFER_DONE);
++	}
++	*errbits = 0;
++	return 0;
++}
++
++static int
++sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
++{
++	uint32_t resp, err;
++	while (blocks) {
++		uint32_t n = MIN(blocks, MAX_BLOCKS);
++		int e = sdhc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, R1, buf, n, &resp, &err);
++		if (e) {
++			printf("SWEET SDHC: read lba 0x%llx n %u failed %d (bits 0x%08x)\n", lba, n, e, err);
++			return e;
++		}
++		lba += n;
++		blocks -= n;
++		buf += n * BLK;
++	}
++	return 0;
++}
++
++static int
++sdhc_find_card(void)
++{
++	uint32_t resp, err;
++	/* the bootloader assigned the RCA; Linux uses 1, others 2 or more */
++	for (uint32_t rca = 1; rca <= 16; rca++) {
++		if (sdhc_cmd(13, rca << 16, R1, NULL, 0, &resp, &err) == 0) {
++			uint32_t state = (resp >> 9) & 0xf;
++			printf("SWEET SDHC: RCA %u answers, status 0x%08x (state %u)\n", rca, resp, state);
++			sh.rca = rca;
++			if (state == 3) {       /* stby: select it */
++				if (sdhc_cmd(7, rca << 16, RSP_48_BUSY | CMD_CRC | CMD_INDEX, NULL, 0, &resp, &err)) {
++					printf("SWEET SDHC: CMD7 failed (bits 0x%08x)\n", err);
++					return EIO;
++				}
++			} else if (state != 4) {
++				printf("SWEET SDHC: card not in tran/stby\n");
++				return EIO;
++			}
++			return 0;
++		}
++	}
++	printf("SWEET SDHC: no RCA 1-16 answers CMD13 (last bits 0x%08x)\n", err);
++	return ENXIO;
++}
++
++struct gpt_header {
++	char sig[8];
++	uint32_t rev, size, crc, rsvd;
++	uint64_t cur, backup, first, last;
++	uint8_t guid[16];
++	uint64_t entries;
++	uint32_t count, entsize, entcrc;
++};
++
++struct gpt_entry {
++	uint8_t type[16], uniq[16];
++	uint64_t first, last, attr;
++	uint16_t name[36];
++};
++
++static void
++gpt_name(const struct gpt_entry *e, char *out, size_t len)
++{
++	size_t i;
++	for (i = 0; i + 1 < len && i < 36 && e->name[i]; i++) {
++		out[i] = e->name[i] < 0x80 ? (char)e->name[i] : '?';
++	}
++	out[i] = 0;
++}
++
++static void
++sdhc_test(void)
++{
++	uint8_t *buf = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
++	uint32_t resp, err;
++	char want[40] = "boot", name[40];
++	uint64_t part_first = 0, part_last = 0;
++
++	if (!buf) {
++		return;
++	}
++	PE_parse_boot_argn("sdhctest_part", want, sizeof(want));
++
++	if (sdhc_cmd(8, 0, R1, buf, 1, &resp, &err) == 0) {
++		uint32_t sec = (uint32_t)buf[212] | (uint32_t)buf[213] << 8 | (uint32_t)buf[214] << 16 | (uint32_t)buf[215] << 24;
++		sh.sectors = sec;
++		printf("SWEET SDHC: EXT_CSD rev %u, %u sectors (%u MiB), part_config 0x%02x, "
++		    "bus_width %u, hs_timing 0x%02x, cmdq %u\n", buf[192], sec, sec >> 11,
++		    buf[179], buf[183], buf[185], buf[15]);
++	} else {
++		printf("SWEET SDHC: CMD8 failed (bits 0x%08x)\n", err);
++	}
++
++	if (sdhc_read(1, 1, buf)) {
++		goto out;
++	}
++	struct gpt_header h;
++	memcpy(&h, buf, sizeof(h));
++	if (memcmp(h.sig, "EFI PART", 8) != 0) {
++		printf("SWEET SDHC: LBA 1 is not a GPT header (%02x %02x %02x %02x)\n",
++		    buf[0], buf[1], buf[2], buf[3]);
++		goto out;
++	}
++	printf("SWEET SDHC: GPT %u entries of %u bytes at LBA %llu, last usable %llu\n",
++	    h.count, h.entsize, h.entries, h.last);
++	uint32_t per = h.entsize == 128 ? BLK / 128 : 1, shown = 0;
++	for (uint32_t i = 0; h.entsize == 128 && i < h.count && i < 256; i++) {
++		if (i % per == 0 && sdhc_read(h.entries + i / per, 1, buf)) {
++			goto out;
++		}
++		struct gpt_entry e;
++		memcpy(&e, buf + (i % per) * h.entsize, sizeof(e));
++		if (e.first == 0 && e.last == 0) {
++			continue;
++		}
++		gpt_name(&e, name, sizeof(name));
++		printf("%s%s@%llx+%llx", shown % 6 ? "  " : (shown ? "\nSWEET SDHC: " : "SWEET SDHC: "),
++		    name, e.first, e.last - e.first + 1);
++		shown++;
++		if (strcmp(name, want) == 0) {
++			part_first = e.first;
++			part_last = e.last;
++		}
++	}
++	printf("\nSWEET SDHC: %u partitions\n", shown);
++	if (!part_first) {
++		printf("SWEET SDHC: no partition \"%s\"\n", want);
++		goto out;
++	}
++
++	uint64_t hash = 0xcbf29ce484222325ull;
++	uint64_t total = MIN(8192ull, part_last - part_first + 1);   /* 4 MiB */
++	uint64_t t0 = mach_absolute_time(), ns;
++	for (uint64_t done = 0; done < total; done += MAX_BLOCKS) {
++		uint32_t n = (uint32_t)MIN((uint64_t)MAX_BLOCKS, total - done);
++		if (sdhc_read(part_first + done, n, buf)) {
++			goto out;
++		}
++		for (uint32_t i = 0; i < n * BLK; i++) {
++			hash = (hash ^ buf[i]) * 0x100000001b3ull;
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("SWEET SDHC: \"%s\" first %llu sectors fnv1a64 %016llx (%llu ms)\n",
++	    want, total, hash, ns / NSEC_PER_MSEC);
++out:
++	kfree_data(buf, MAX_BLOCKS * BLK);
++}
++
++void sweet_sdhc_test(void);
++
++void
++sweet_sdhc_test(void)
++{
++	sh.regs = ml_io_map(SDHC1_PA, 0x1000);
++	vm_offset_t cqe = ml_io_map(CQE_PA, 0x1000);
++	if (!sh.regs) {
++		printf("SWEET SDHC: map failed\n");
++		return;
++	}
++	printf("SWEET SDHC: eMMC host ver 0x%04x present 0x%08x host 0x%08x clk 0x%08x ctrl2 0x%08x "
++	    "sigena 0x%08x cqcfg 0x%08x\n", rd(0xfc) >> 16, rd(R_PRESENT), rd(R_HOSTCTL), rd(R_CLKCTL),
++	    rd(R_CTRL2), rd(R_SIGENA), cqe ? *(volatile uint32_t *)(cqe + 0x08) : 0xffffffffu);
++	if (cqe && (*(volatile uint32_t *)(cqe + 0x08) & 1)) {
++		printf("SWEET SDHC: command queueing engine enabled, not touching the host\n");
++		return;
++	}
++	if (sdhc_find_card() == 0) {
++		sh.ready = true;
++		sdhc_test();
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index a32b7a9..b245d91 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -701,6 +701,18 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ #if defined(SWEET)
+ 	sweet_pstore_note('R', 3);
++#endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* lavender: read-only eMMC test (bsd/dev/sweet_sdhc.c) */
++	{
++		uint32_t sdhctest = 0;
++		static bool sdhctested;
++		if (!sdhctested && PE_parse_boot_argn("sdhctest", &sdhctest, sizeof(sdhctest)) && sdhctest) {
++			extern void sweet_sdhc_test(void);
++			sdhctested = true;
++			sweet_sdhc_test();
++		}
++	}
+ #endif
+ 	matching->release();
+ 	matching = NULL;
