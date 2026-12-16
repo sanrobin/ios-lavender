@@ -2,6 +2,11 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 35: lavender buttons and touch reach the kernel HID services (Claude, 2026-12-16)
+
+- 0160 (buttons): SPMI v3 observer reads, PM660 PON RT 0x0810 (bit0 power, bit1 RESIN = vol down), PM660L GPIO7 STATUS1 0xc608 bit0 (low = vol up); sweet_hid_key. 0161 (touch): BLSP1 AHB vote + QUP1 I2C RCG from XO + branch, gpio2/3 mux 3 (SOUTH tile 0x03100000), QUP v1 FIFO tags at 400 kHz, NT36672A FW address 0x01 (write 0x00, read 62 bytes, nvt point layout), polled 100 Hz when gpio67 is low; sweet_hid_touch(x, y+30). CI 49819031064 (contains 0160+0161).
+- Boot 35 (boot35.img = kernel 0161 + boot33.adt, no sdmgreset): observed at handoff: GCC blsp1 ahb 0x2000c220 (on), qup1 i2c cbcr 0x80000000 (off) -> 0x1 after enable, gpio2/3 ctl 0x0 (ABL left them GPIO), QUP hw 0x20070000; first NT36672A read OK (ff..: idle buffer). All 3 keys seen (key 0/1/2 down/up), touches seen with plausible coordinates (40-line log cap). SweetHIDButtons/Touch log "(0 clients)" for presses before backboardd opened them (open by IOHIDEventServiceUserClient at log line ~604, after SpringBoard exec); touches after that: 85,1943; 251,1061; 133,1605 -> up at 0,1717. Log sdlog35.txt. What the screen did: ask the user.
+
 ### MILESTONE boot 34: iOS 16 lock screen on lavender, booted from the microSD (Claude, 2026-12-16)
 
 - Boot 32 log (sdlog32.txt): seed created OK; the "progress bar" the user saw was backboardd's restart screen: SpringBoard SIGABRT x2 on `BoundingPathBitmap-1125x2436-375x812-3.00x`. Boot 33 (boot33.adt with /product): IOK finds IODeviceTree:/product, still the same SIGABRT. The asset exists in UIKitCore.framework/BoundingPathData.bundle/Assets.car.
