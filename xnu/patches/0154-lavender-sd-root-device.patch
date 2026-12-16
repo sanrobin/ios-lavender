@@ -1,0 +1,325 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 69dbbaf..07fd54b 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -18,6 +18,10 @@
+  * (CMD0, CMD8, ACMD41, CMD2, CMD3, CMD9, CMD7, ACMD6 4-bit) and reads by
+  * ADMA2. No write command is allowed yet.
+  *
++ * 0154: rd=sdroot0 roots on the microSD GPT partition named by sdroot=
++ * (default "iosroot"): /dev/sdroot0 (block) and /dev/rsdroot0 (char),
++ * read-only, polled ADMA2 under one mutex.
++ *
+  * Boot-arg sdhctest= (IOFindBSDRoot): bit 0 eMMC test (EXT_CSD, GPT, FNV-1a 64
+  * over the first 4 MiB of sdhctest_part=, default "boot"), bit 1 microSD test
+  * (init, GPT, HFS+ header and FNV-1a 64 over the first 4 MiB of "iosroot").
+@@ -26,6 +30,14 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <sys/fcntl.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
+ #include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <machine/machine_routines.h>
+@@ -766,4 +778,266 @@ sweet_sdhc_test(void)
+ 	sh = &emmc_host;
+ 	kfree_data(buf, MAX_BLOCKS * BLK);
+ }
++
++/* ---- 0154: microSD partition block device, root for rd=sdroot0 ---- */
++
++static LCK_GRP_DECLARE(sweet_sdhc_grp, "sweet_sdhc");
++static LCK_MTX_DECLARE(sweet_sdhc_lock, &sweet_sdhc_grp);
++
++static struct {
++	bool ready;
++	uint64_t first, nsect;          /* partition, 512-byte sectors */
++	uint32_t secsize;               /* logical block size seen by the filesystem */
++	int bmajor, cmajor;
++	dev_t bdev;
++	uint8_t *bounce;
++} sdp;
++
++static int
++sdp_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!sdp.ready) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) ? EROFS : 0;
++}
++
++static int
++sdp_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++sdp_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * sdp.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = sdp.nsect * BLK;
++
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++	lck_mtx_lock(&sweet_sdhc_lock);
++	sh = &sd_host;
++	cmd_blksz = BLK;
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % BLK);
++		uint32_t want = MIN(count - done, MAX_BLOCKS * BLK - skip);
++		uint32_t blocks = (skip + want + BLK - 1) / BLK;
++		if (skip == 0 && want % BLK == 0) {
++			error = sdhc_read(sdp.first + pos / BLK, blocks, (uint8_t *)vaddr + done);
++		} else {
++			error = sdhc_read(sdp.first + pos / BLK, blocks, sdp.bounce);
++			if (!error) {
++				memcpy(vaddr + done, sdp.bounce + skip, want);
++			}
++		}
++		if (error) {
++			error = EIO;
++			break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	sh = &emmc_host;
++	lck_mtx_unlock(&sweet_sdhc_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++sdp_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = sdp.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > 4096 || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		sdp.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = BLK;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = sdp.nsect * BLK / sdp.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = MAX_BLOCKS * BLK / sdp.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++sdp_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return sdp_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++sdp_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return sdp_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++sdp_psize(__unused dev_t dev)
++{
++	return sdp.ready ? (int)MIN(sdp.nsect * BLK / sdp.secsize, INT_MAX) : -1;
++}
++
++static int
++sdp_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(sdp_strategy, NULL, dev, B_READ, minphys, uio, (int)sdp.secsize);
++}
++
++static int
++sdp_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw sdp_bdevsw = {
++	.d_open     = sdp_open,
++	.d_close    = sdp_close,
++	.d_strategy = sdp_strategy,
++	.d_ioctl    = sdp_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = sdp_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw sdp_cdevsw = {
++	.d_open       = sdp_open,
++	.d_close      = sdp_close,
++	.d_read       = sdp_read,
++	.d_write      = sdp_write,
++	.d_ioctl      = sdp_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++sdp_init(void)
++{
++	char want[40] = "iosroot";
++	uint64_t first, last;
++	vm_offset_t dma = 0;
++	int error;
++
++	PE_parse_boot_argn("sdroot", want, sizeof(want));
++	sdp.bounce = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
++	if (!sdp.bounce || kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma);
++	if (!pn) {
++		return ENOMEM;
++	}
++	sd_host.dma = dma;
++	sd_host.dma_pa = ptoa_64(pn);
++
++	lck_mtx_lock(&sweet_sdhc_lock);
++	sh = &sd_host;
++	cmd_blksz = BLK;
++	error = sd_host.ready ? 0 : sd_init();
++	if (!error) {
++		sd_host.ready = true;
++		error = sdhc_gpt_find(sdp.bounce, want, &first, &last);
++	}
++	if (!error && sdhc_read(first + 2, 1, sdp.bounce) == 0) {
++		printf("SWEET SDHC: SD \"%s\" volume header '%c%c' version %u\n", want,
++		    sdp.bounce[0], sdp.bounce[1], (uint32_t)sdp.bounce[2] << 8 | sdp.bounce[3]);
++	}
++	sh = &emmc_host;
++	lck_mtx_unlock(&sweet_sdhc_lock);
++	if (error) {
++		return error;
++	}
++	sdp.first = first;
++	sdp.nsect = last - first + 1;
++	sdp.secsize = DEV_BSIZE;
++	sdp.bmajor = bdevsw_add(-1, &sdp_bdevsw);
++	if (sdp.bmajor < 0) {
++		return ENXIO;
++	}
++	sdp.cmajor = cdevsw_add_with_bdev(-1, &sdp_cdevsw, sdp.bmajor);
++	if (sdp.cmajor < 0) {
++		return ENXIO;
++	}
++	sdp.bdev = makedev(sdp.bmajor, 0);
++	devfs_make_node(sdp.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "sdroot0");
++	devfs_make_node(makedev(sdp.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rsdroot0");
++	sdp.ready = true;
++	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, read-only, /dev/sdroot0 major %d\n",
++	    want, sdp.first, sdp.nsect >> 11, sdp.bmajor);
++	return 0;
++}
++
++/* Root device for rd=sdroot0 (IOFindBSDRoot). */
++int sweet_sdhc_rootdev(dev_t *dev);
++
++int
++sweet_sdhc_rootdev(dev_t *dev)
++{
++	if (!sdp.ready) {
++		int error = sdp_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = sdp.bdev;
++	return 0;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -780,7 +780,24 @@
+ 		*oflags = 0;
+ 		goto iofrootx;
+ 	}
+ #endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++//
++//	lavender: root on the microSD GPT partition (bsd/dev/sweet_sdhc.c, 0154)
++//
++	if (strcmp(rdBootVar, "sdroot0") == 0) {
++		extern int sweet_sdhc_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int sd_error = sweet_sdhc_rootdev(root);
++		if (sd_error) {
++			panic("IOFindBSDRoot: lavender SD root %s unavailable: %d", rdBootVar, sd_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
+ 
+ //
+ //	Now check if we are trying to root on a memory device
