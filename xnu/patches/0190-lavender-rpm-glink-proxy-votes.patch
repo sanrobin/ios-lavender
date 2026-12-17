@@ -1,0 +1,341 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index d35f1db..558822d 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2579,6 +2579,328 @@ adsp_watch_start(void)
+ 	}
+ }
+ 
++/*
++ * 0190: RPM power votes before the ADSP starts, like Android's PIL proxy votes for
++ * qcom,lpass@15700000 (vdd_cx = pm660l_l9_level: RPM resource "rwlc" 0, voltage level
++ * 384 = TURBO, 100 mA; clock "xo" = RPM "clk0" 0). Transport: msm glink rpm xprt
++ * (qcom,glink-rpm-native-xprt): msg RAM 0x778000 (0x7000), TOC in the last 256 bytes
++ * ("grt0", entries id/offset/size; "ap2r" tx, "r2ap" rx; each fifo = {read, write}
++ * indices then data), doorbell APCS 0x17911008 bit 0, intentless (no intents, no
++ * RX_DONE). Channel "rpm_requests", RPM-SMD message format v0 (DT rpm-smd has no reg):
++ * {'req', len, msg_id, set, type, id, data_len} + {key, nbytes, value} pairs.
++ * Only 32-bit accesses to msg RAM.
++ */
++#define RPM_MSGRAM_PA   0x00778000u
++#define RPM_MSGRAM_SZ   0x7000u
++static vm_offset_t rpm_mr, rpm_ipc;
++static volatile uint32_t *rpm_tx_d, *rpm_rx_d;          /* {read, write} */
++static volatile uint32_t *rpm_tx_f, *rpm_rx_f;
++static uint32_t rpm_tx_sz, rpm_rx_sz;
++static bool rpm_ver_ack, rpm_open_ack, rpm_remote_open;
++static uint32_t rpm_rcid, rpm_msgid = 1, rpm_ack_id, rpm_ack_len, rpm_ack_err;
++static uint32_t rpm_pkt[64], rpm_pkt_n;
++
++static void
++rpm_kick(void)
++{
++	dsb_sy();
++	*(volatile uint32_t *)(rpm_ipc + 8) = 1u;
++	dsb_sy();
++}
++
++static int
++rpm_write(const uint32_t *w, uint32_t nw)
++{
++	uint32_t r = rpm_tx_d[0], wi = rpm_tx_d[1];
++	uint32_t avail = (wi >= r) ? rpm_tx_sz - wi + r : r - wi;
++	if (r >= rpm_tx_sz || wi >= rpm_tx_sz || avail <= nw * 4) {
++		printf("SWEET RPM: tx full/bad (read %u write %u size %u, need %u)\n", r, wi, rpm_tx_sz, nw * 4);
++		return -1;
++	}
++	for (uint32_t i = 0; i < nw; i++) {
++		rpm_tx_f[wi / 4] = w[i];
++		wi += 4;
++		if (wi >= rpm_tx_sz) {
++			wi = 0;
++		}
++	}
++	dsb_sy();
++	rpm_tx_d[1] = wi;
++	rpm_kick();
++	return 0;
++}
++
++static uint32_t
++rpm_rx_avail(void)
++{
++	uint32_t r = rpm_rx_d[0], w = rpm_rx_d[1];
++	if (r >= rpm_rx_sz || w >= rpm_rx_sz) {
++		return 0;
++	}
++	return w >= r ? w - r : rpm_rx_sz - r + w;
++}
++
++static uint32_t
++rpm_peek(uint32_t off)          /* word at read index + off bytes */
++{
++	uint32_t r = rpm_rx_d[0] + off;
++	while (r >= rpm_rx_sz) {
++		r -= rpm_rx_sz;
++	}
++	return rpm_rx_f[r / 4];
++}
++
++static void
++rpm_consume(uint32_t n)
++{
++	uint32_t r = rpm_rx_d[0] + n;
++	while (r >= rpm_rx_sz) {
++		r -= rpm_rx_sz;
++	}
++	dsb_sy();
++	rpm_rx_d[0] = r;
++	dsb_sy();
++}
++
++static void
++rpm_poll(void)
++{
++	for (int guard = 0; guard < 64; guard++) {
++		uint32_t av = rpm_rx_avail(), need;
++		if (av < 8) {
++			return;
++		}
++		uint32_t w0 = rpm_peek(0), w1 = rpm_peek(4);
++		uint32_t cmd = w0 & 0xffff, p1 = w0 >> 16, p2 = w1;
++		switch (cmd) {
++		case 0:         /* VERSION */
++			printf("SWEET RPM: rx VERSION %u features 0x%x -> VERSION_ACK\n", p1, p2);
++			rpm_consume(8);
++			{ uint32_t a[2] = { 1u | (1u << 16), 0 }; (void)rpm_write(a, 2); }
++			break;
++		case 1:         /* VERSION_ACK */
++			printf("SWEET RPM: rx VERSION_ACK %u features 0x%x: link up\n", p1, p2);
++			rpm_ver_ack = true;
++			rpm_consume(8);
++			break;
++		case 2: {       /* OPEN rcid, name length, name */
++			char nm[24] = { 0 };
++			need = 8 + ((p2 + 7) & ~7u);
++			if (av < need) {
++				return;
++			}
++			for (uint32_t i = 0; i < 20 && i < p2; i += 4) {
++				uint32_t v = rpm_peek(8 + i);
++				memcpy(&nm[i], &v, 4);
++			}
++			nm[sizeof(nm) - 1] = 0;
++			printf("SWEET RPM: rx OPEN rcid %u \"%s\"\n", p1, nm);
++			rpm_consume(need);
++			if (strcmp(nm, "rpm_requests") == 0) {
++				uint32_t a[2] = { 4u | (p1 << 16), 0 };
++				rpm_rcid = p1;
++				rpm_remote_open = true;
++				(void)rpm_write(a, 2);
++			}
++			break;
++		}
++		case 4:         /* OPEN_ACK */
++			printf("SWEET RPM: rx OPEN_ACK lcid %u\n", p1);
++			if (p1 == 1) {
++				rpm_open_ack = true;
++			}
++			rpm_consume(8);
++			break;
++		case 3:         /* CLOSE */
++			printf("SWEET RPM: rx CLOSE rcid %u\n", p1);
++			rpm_consume(8);
++			{ uint32_t a[2] = { 11u | (p1 << 16), 0 }; (void)rpm_write(a, 2); }
++			break;
++		case 9:         /* TX_DATA: rcid, riid, chunk, left, data */
++		case 12: {
++			if (av < 16) {
++				return;
++			}
++			uint32_t chunk = rpm_peek(8), left = rpm_peek(12);
++			need = 16 + ((chunk + 7) & ~7u);
++			if (chunk > 1024 || av < need) {
++				if (chunk > 1024) {
++					printf("SWEET RPM: rx TX_DATA chunk %u too big, dropping fifo\n", chunk);
++					rpm_consume(av);
++				}
++				return;
++			}
++			if (cmd == 9) {
++				rpm_pkt_n = 0;
++			}
++			for (uint32_t i = 0; i < chunk; i += 4) {
++				if (rpm_pkt_n < 64) {
++					rpm_pkt[rpm_pkt_n++] = rpm_peek(16 + i);
++				}
++			}
++			rpm_consume(need);
++			if (left == 0) {
++				/* v0 ack: {type, req_len, rsc_id, msg_len, id_ack} [+ "err\0" kvp] */
++				printf("SWEET RPM: rx msg %u words: %08x %08x %08x %08x %08x %08x %08x %08x\n", rpm_pkt_n,
++				    rpm_pkt[0], rpm_pkt[1], rpm_pkt[2], rpm_pkt[3], rpm_pkt[4], rpm_pkt[5], rpm_pkt[6], rpm_pkt[7]);
++				if (rpm_pkt_n >= 5) {
++					rpm_ack_id = rpm_pkt[4];
++					rpm_ack_len = rpm_pkt[1];
++					rpm_ack_err = rpm_pkt_n > 5 ? rpm_pkt[5] : 0;
++				}
++			}
++			break;
++		}
++		case 5:         /* RX_INTENT: count pairs */
++			need = 8 + 8 * (p2 > 64 ? 64 : p2);
++			if (av < need) {
++				return;
++			}
++			rpm_consume(need);
++			break;
++		default:
++			printf("SWEET RPM: rx cmd %u p1 %u p2 0x%x\n", cmd, p1, p2);
++			rpm_consume(8);
++			break;
++		}
++	}
++}
++
++static bool
++rpm_wait(bool *flag, uint32_t ms)
++{
++	uint64_t dl = amp_deadline(ms);
++	while (!*flag && mach_absolute_time() < dl) {
++		rpm_poll();
++		if (!*flag) {
++			delay(200);
++		}
++	}
++	rpm_poll();
++	return *flag;
++}
++
++/* one active-set request; returns 0 on an ack without an error kvp */
++static int
++rpm_req(const char *tname, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv)
++{
++	uint32_t m[4 + 7 + 3 * 4];
++	uint32_t dl = nkv * 12, mid = rpm_msgid++;
++	if (nkv > 4) {
++		return -1;
++	}
++	m[0] = 9u | (1u << 16);                 /* TX_DATA lcid 1 */
++	m[1] = 0;                               /* riid (intentless) */
++	m[2] = 28 + dl;                         /* chunk */
++	m[3] = 0;                               /* left */
++	m[4] = 0x00716572u;                     /* 'req' */
++	m[5] = 20 + dl;                         /* request_len */
++	m[6] = mid;
++	m[7] = 0;                               /* active set */
++	m[8] = type;
++	m[9] = id;
++	m[10] = dl;
++	for (uint32_t i = 0; i < nkv; i++) {
++		m[11 + 3 * i] = kv[2 * i];
++		m[12 + 3 * i] = 4;
++		m[13 + 3 * i] = kv[2 * i + 1];
++	}
++	uint32_t nw = 11 + 3 * nkv;
++	if (nw & 1) {
++		m[nw++] = 0;                    /* pad to 8 bytes */
++	}
++	rpm_ack_id = 0;
++	rpm_ack_err = 0;
++	if (rpm_write(m, nw)) {
++		return -1;
++	}
++	uint64_t d = amp_deadline(500);
++	while (rpm_ack_id != mid && mach_absolute_time() < d) {
++		rpm_poll();
++		delay(200);
++	}
++	if (rpm_ack_id != mid) {
++		printf("SWEET RPM: %s %u: no ack for msg %u in 500 ms\n", tname, id, mid);
++		return -1;
++	}
++	bool err = rpm_ack_len > 12 && rpm_ack_err == 0x00727265u;     /* "err\0" */
++	printf("SWEET RPM: %s %u: ack msg %u req_len %u%s\n", tname, id, mid, rpm_ack_len, err ? " ERROR" : " ok");
++	return err ? -1 : 0;
++}
++
++static void
++rpm_vote(void)
++{
++	static bool done;
++	if (done) {
++		return;
++	}
++	done = true;
++	rpm_mr = ml_io_map(RPM_MSGRAM_PA, RPM_MSGRAM_SZ);
++	rpm_ipc = ml_io_map(0x17911000u, 0x1000);
++	if (!rpm_mr || !rpm_ipc) {
++		printf("SWEET RPM: map failed\n");
++		return;
++	}
++	volatile uint32_t *toc = (volatile uint32_t *)(rpm_mr + RPM_MSGRAM_SZ - 256);
++	uint32_t n = toc[1];
++	printf("SWEET RPM: TOC magic 0x%08x entries %u\n", toc[0], n);
++	if (toc[0] != 0x67727430u || n > 20) {
++		return;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t id = toc[2 + 3 * i], off = toc[3 + 3 * i], sz = toc[4 + 3 * i];
++		printf("SWEET RPM: TOC %u: id 0x%08x offset 0x%x size 0x%x\n", i, id, off, sz);
++		if (off + 8 + sz > RPM_MSGRAM_SZ || sz < 64 || (off & 3) || (sz & 7)) {
++			continue;
++		}
++		if (id == 0x61703272u) {        /* ap2r */
++			rpm_tx_d = (volatile uint32_t *)(rpm_mr + off);
++			rpm_tx_f = rpm_tx_d + 2;
++			rpm_tx_sz = sz;
++		} else if (id == 0x72326170u) { /* r2ap */
++			rpm_rx_d = (volatile uint32_t *)(rpm_mr + off);
++			rpm_rx_f = rpm_rx_d + 2;
++			rpm_rx_sz = sz;
++		}
++	}
++	if (!rpm_tx_d || !rpm_rx_d) {
++		printf("SWEET RPM: fifos not found\n");
++		return;
++	}
++	uint32_t tr = rpm_tx_d[0], tw = rpm_tx_d[1], rr = rpm_rx_d[0], rw = rpm_rx_d[1];
++	printf("SWEET RPM: tx read %u write %u, rx read %u write %u\n", tr, tw, rr, rw);
++	if (tr != tw || rr != rw || tr >= rpm_tx_sz || rw >= rpm_rx_sz) {
++		/* not idle: reset our indices as msm/mainline glink rpm probe does */
++		rpm_tx_d[1] = 0;
++		rpm_rx_d[0] = 0;
++		dsb_sy();
++		printf("SWEET RPM: fifos not idle: our indices reset to 0\n");
++	}
++	{ uint32_t v[2] = { 0u | (1u << 16), 0 }; (void)rpm_write(v, 2); }   /* VERSION 1, no features */
++	if (!rpm_wait(&rpm_ver_ack, 500)) {
++		printf("SWEET RPM: no VERSION_ACK in 500 ms\n");
++		return;
++	}
++	{
++		uint32_t o[2 + 4] = { 2u | (1u << 16), 13 };
++		memcpy(&o[2], "rpm_requests\0\0\0", 16);
++		(void)rpm_write(o, 6);
++	}
++	(void)rpm_wait(&rpm_open_ack, 500);
++	(void)rpm_wait(&rpm_remote_open, 500);
++	printf("SWEET RPM: rpm_requests open ack %d remote open %d (rcid %u)\n", rpm_open_ack, rpm_remote_open, rpm_rcid);
++	if (!rpm_open_ack || !rpm_remote_open) {
++		return;
++	}
++	/* XO on ("clk0" 0, "Enab" 1), then CX level TURBO ("rwlc" 0: swen 1, ma 100, vlvl 384) */
++	const uint32_t xo[2] = { 0x62616e45u, 1 };
++	const uint32_t cx[6] = { 0x6e657773u, 1, 0x0000616du, 100, 0x6c766c76u, 384 };
++	int e1 = rpm_req("xo clk0", 0x306b6c63u, 0, xo, 1);
++	int e2 = rpm_req("vdd_cx rwlc", 0x636c7772u, 0, cx, 3);
++	printf("SWEET RPM: proxy votes for the ADSP: xo %s, vdd_cx turbo %s\n", e1 ? "FAILED" : "ok", e2 ? "FAILED" : "ok");
++}
++
+ static void
+ adsp_cmd(const char *c, char *out, size_t n)
+ {
+@@ -2620,6 +2942,7 @@ adsp_cmd(const char *c, char *out, size_t n)
+ 			snprintf(out, n, "auth: state %d", adsp.state);
+ 			return;
+ 		}
++		rpm_vote();             /* 0190: Android's PIL proxy votes (vdd_cx turbo, xo) */
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		printf("SWEET ADSP: PAS auth_and_reset\n");
+ 		rc = adsp_scm(SCM_FNID(2, 5), 1, ADSP_PAS, 0, 0, &r1);

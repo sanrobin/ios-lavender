@@ -31,6 +31,8 @@
 - 0189 (CI 50011004954), boot 74: GLINK negotiated VERSION_ACK features 0x4 (as on Android), 20 x 512 intents on apr_audio_svc. **No change**: AFE/ASM/ADM silent, AVCS answers, audio_pd UP. The ADSP still gives us 116 mixed-size intents (Android shows 512-byte ones).
 - Ruled out for the silent audio PD (boots 66-74): timing, LPASS SMMU power, QRTR/IPCRTR, glink_ssr/apr_apps2, PDR registration, SMP2P sleepstate, GLINK features/intent sizes, APR header fields (match msm apr.c).
 - Open ideas: the PIL proxy votes Android holds while booting the ADSP (vdd_cx RPM corner, XO; DT qcom,lpass proxy-reg/clock, 10 s) in case the AFE thread hangs in LPASS init; the sysmon SSCTL handshake; LPASS core clocks/GDSCs that the apps side votes on sdm660.
+- Android check (2026-12-17): no audioadsprpcd on this ROM, and the first ASM answer (9.75 s) precedes adsprpcd (12 s), so the fastrpc static "audiopd" heap is not a prerequisite.
+- 0190 (in test): first RPM client. GLINK over the RPM msg RAM (0x778000, TOC "grt0" in the last 256 bytes, fifos ap2r/r2ap, doorbell APCS 0x17911008 bit 0, intentless), channel rpm_requests, RPM-SMD v0 messages. Just before auth_and_reset it votes like Android's PIL proxy votes: XO (clk0 0, Enab 1) and vdd_cx = pm660l_l9_level (rwlc 0: swen 1, ma 100, vlvl 384 TURBO), active set, never released during the test. Logs the TOC, fifo indices and every RPM ack.
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
