@@ -68,6 +68,8 @@ for i in range(phnum):
         assert BASE <= pa and pa + memsz <= BASE + SIZE, 'segment %d outside the region' % i
         segs.append((pa, i, filesz))
 print('metadata %d bytes, %d LOAD segments' % (len(mdt), len(segs)))
+if not cmd('setup').startswith('setup ok'):
+    sys.exit(1)
 if not cmd('status').startswith('state 0'):
     cmd('shutdown')
 put(1, 0, mdt)
