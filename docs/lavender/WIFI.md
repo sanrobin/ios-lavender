@@ -103,6 +103,36 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   scm_assign_from(), the helper that worked for the MBA and carveout.
 - Still to check: the WLAN MSA assign (wifi=1) also uses the topaz scm_assign().
 
+## Boot 80 (2026-12-17): modem fully up, WLFW answers
+
+- rmtfs buffer to {HLOS, MSS_MSA} via scm_assign_from: ret 0. The modem then ran
+  for 12 s: 42 QRTR services (nas, uim, wds, wda, ipa, ...), GLINK channels
+  apr_voice_svc, apr_apps2, DS, DATA1-4, DATA11, LOOPBACK_CTL_MPSS; pd-mapper
+  answered tms/pdr_enabled, avs/audio, kernel/elf_loader; tftp served
+  wlanmdsp.mbn (3859712 B) and the mcfg files; rmtfs 3 reads, 1 write.
+- **WLFW (QMI 0x45) up at 813 ms**: ind_register ok, host_cap rejected (err 1, not
+  fatal), msa_info: 2 regions (0x85700000+0x4000 secure, 0x85704000+0xfc000), both
+  assigned (ret 0), msa_ready ok, cap ok: **chip_id 140 (WCN3990), family 4002,
+  board_id ff, fw 1015032b (2021-06-10), WLAN.HL.1.0.1.c2-00811**. Then
+  "waiting MSA_READY ind" (wifi=0 stops here, as planned).
+- t=12.0 s: FATAL, crash reason "dog_hb.c:266: Task starvation: diag, ping: 4":
+  the modem's diag task stops pinging the modem watchdog. No DIAG channel was
+  opened over the smem GLINK edge, so diag probably talks to the apps over the
+  mpss smd_trans edge (Android lists mpss_smd_trans) or waits for the apps diag.
+- Next: find what Android's apps side does for modem diag (glink debugfs
+  mpss_smd_trans / mpss_smem channel lists on Android), then serve or stub it.
+
+## Android diag capture (2026-12-17, SELinux enforcing, ipc_logging/diag)
+
+- Android's diag talks to the modem over QRTR sockets, not GLINK channels:
+  at 4.7 s it opens servers DIAG_SVC_ID 0x1001, instances MODEM 0 (CNTL), 2 (DATA),
+  4 (DCI) (+64.. LPASS, 128.. WCNSS, 256.. CDSP, 320.. DIAG). At 11.3 s the modem
+  registers its MODEM_CMD (node 0 port 0x30) and MODEM_DCI_CMD (port 0x33) servers,
+  connects to MODEM_CNTL and sends 24, 2224, 3086, 44, 28 ... byte control messages;
+  the apps writes 16 and 44 bytes back.
+- Fix in test: the three modem servers announced from the apps node; every message
+  taken and logged (cmd codes), nothing sent back.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and

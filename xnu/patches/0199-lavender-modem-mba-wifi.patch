@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..f61707c 100644
+index 821c3a5..f2a57ff 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -382,7 +382,23 @@ index 821c3a5..f61707c 100644
  	/* nobody opened IPCRTR after 2 s: open it from our side */
  	if (ms >= 2000 && !g_open_sent && g_rx != NULL) {
  		LOG("t=%u ms: modem did not open IPCRTR, opening it", ms);
-@@ -1022,1324 +1128,977 @@ glink_summary(void)
+@@ -1018,1328 +1124,993 @@ glink_summary(void)
+ #define PORT_PDM            0x4001
+ #define PORT_TFTP           0x4002
+ #define PORT_RMTFS          0x4003
++/*
++ * Boot 80: FATAL "dog_hb.c:266: Task starvation: diag" 12 s after boot. Android's diag
++ * (diagfwd_socket.c, ipc_logging/diag) announces QRTR servers DIAG_SVC_ID 0x1001,
++ * instances MODEM_INST_BASE 0 + {CNTL 0, DATA 2, DCI 4}, at 4.7 s; the modem connects to
++ * them as a client once up and writes control messages (feature mask, registrations).
++ * Here: the same three servers, every message taken (RESUME_TX on confirm_rx) and its
++ * DIAG_CTRL cmd code logged, nothing sent back.
++ */
++#define PORT_DIAG_CNTL      0x4010
++#define PORT_DIAG_DATA      0x4011
++#define PORT_DIAG_DCI       0x4012
++static unsigned diag_msgs[3], diag_bytes[3], diag_logged;
+ #define PORT_SESS           0x4100
  #define QMI_REQ             0
  #define QMI_RESP            2
  
@@ -2675,7 +2691,7 @@ index 821c3a5..f61707c 100644
  };
  
  static int
-@@ -2869,7 +2628,8 @@ tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
+@@ -2869,7 +2640,8 @@ tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
  }
  
  /* rmtfs */
@@ -2685,7 +2701,7 @@ index 821c3a5..f61707c 100644
  #define VMID_HLOS           3
  #define VMID_MSS_MSA        15
  #define VMID_NAV            0x2B
-@@ -2885,6 +2645,9 @@ static uint64_t rmtfs_pa;
+@@ -2885,6 +2657,9 @@ static uint64_t rmtfs_pa;
  static uint8_t *rmtfs_va;
  static unsigned rmtfs_reads, rmtfs_writes, rmtfs_err;
  
@@ -2695,7 +2711,7 @@ index 821c3a5..f61707c 100644
  /* hyp_assign_phys (SCM 0x0C/0x16): from HLOS to the given VMIDs, read-write */
  static uint64_t
  scm_assign(uint64_t addr, uint64_t size, const uint32_t *vmids, unsigned count)
-@@ -2990,12 +2753,22 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -2990,12 +2765,22 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  	}
  	case 4: {                                   /* ALLOC_BUFF */
  		if (rmtfs_pa == 0) {
@@ -2721,7 +2737,7 @@ index 821c3a5..f61707c 100644
  			}
  		}
  		LOG("t=%u ms: rmtfs: alloc for caller %u -> %llx", g_ms, caller, rmtfs_pa);
-@@ -3043,7 +2816,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -3043,7 +2828,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  #define WLFW_MSA_INFO       0x2D
  #define WLFW_MSA_READY      0x2E
  #define WLFW_HOST_CAP       0x34
@@ -2730,7 +2746,7 @@ index 821c3a5..f61707c 100644
  #define WLFW_MSA_SIZE       0x00100000u
  #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
  #define WLFW_SEG            6144                /* QMI_WLFW_MAX_DATA_SIZE_V01 */
-@@ -3456,9 +3229,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3456,9 +3241,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
   *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
   *    each BSS seen is logged once, its BSSID masked.
   */
@@ -2743,7 +2759,7 @@ index 821c3a5..f61707c 100644
  #define WLAN_SID_MASK       0x1
  #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
  #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
-@@ -3551,9 +3324,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3551,9 +3336,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  
  /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
  
@@ -2756,7 +2772,66 @@ index 821c3a5..f61707c 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -6057,6 +5831,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -5943,17 +5729,47 @@ svc_announce(void)
+ 		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
+ 		{ 4096, 1,     PORT_TFTP },             /* tftp */
+ 		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
++		{ 0x1001, 0,   PORT_DIAG_CNTL },        /* diag: MODEM_CNTL */
++		{ 0x1001, 2,   PORT_DIAG_DATA },        /* diag: MODEM_DATA */
++		{ 0x1001, 4,   PORT_DIAG_DCI },         /* diag: MODEM_DCI */
+ 	};
+-	for (unsigned i = 0; i < 3; i++) {
++	for (unsigned i = 0; i < sizeof(svc) / sizeof(svc[0]); i++) {
+ 		struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, svc[i][0], svc[i][1], QRTR_NODE_APPS, svc[i][2] };
+ 		qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
+ 	}
+-	LOG("t=%u ms: announced pd-mapper 0x40, tftp 0x1000, rmtfs 0x0e", g_ms);
++	LOG("t=%u ms: announced pd-mapper 0x40, tftp 0x1000, rmtfs 0x0e, diag 0x1001:0/2/4", g_ms);
+ }
+ 
+ static bool
+ svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port, const uint8_t *data, uint32_t len)
+ {
++	if (dst_port == PORT_DIAG_CNTL || dst_port == PORT_DIAG_DATA || dst_port == PORT_DIAG_DCI) {
++		unsigned k = dst_port - PORT_DIAG_CNTL;
++		diag_msgs[k]++;
++		diag_bytes[k] += len;
++		if (diag_logged < 40) {
++			diag_logged++;
++			if (k == 0) {
++				/* DIAG_CTRL packets: {u32 cmd_code, u32 len, data}, several per message */
++				char ids[96];
++				uint32_t n = 0, off = 0;
++				ids[0] = 0;
++				for (int j = 0; j < 12 && off + 8 <= len; j++) {
++					uint32_t cc = data[off] | (data[off + 1] << 8) | (data[off + 2] << 16) | ((uint32_t)data[off + 3] << 24);
++					uint32_t cl = data[off + 4] | (data[off + 5] << 8) | (data[off + 6] << 16) | ((uint32_t)data[off + 7] << 24);
++					n += snprintf(ids + n, n < sizeof(ids) ? sizeof(ids) - n : 0, " %u/%u", cc, cl);
++					if (cl > len) {
++						break;
++					}
++					off += 8 + cl;
++				}
++				LOG("t=%u ms: diag CNTL from %u:%x, %u bytes, cmd/len:%s", g_ms, src_node, src_port, len, ids);
++			} else {
++				LOG("t=%u ms: diag %s from %u:%x, %u bytes", g_ms, k == 1 ? "DATA" : "DCI", src_node, src_port, len);
++			}
++		}
++		return true;
++	}
+ 	if (dst_port == PORT_TFTP) {
+ 		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
+ 			tftp_request(src_node, src_port, data, len);
+@@ -5990,6 +5806,8 @@ svc_summary(void)
+ 	LOG("WLFW: %s%s", w_step, w_fw_ready ? " (firmware ready)" : "");
+ 	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
+ 	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
++	LOG("services: diag CNTL %u msgs %u B, DATA %u msgs %u B, DCI %u msgs %u B", diag_msgs[0], diag_bytes[0],
++	    diag_msgs[1], diag_bytes[1], diag_msgs[2], diag_bytes[2]);
+ }
+ 
+ /*
+@@ -6057,6 +5875,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -2765,7 +2840,7 @@ index 821c3a5..f61707c 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +5856,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +5900,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3031,7 +3106,7 @@ index 821c3a5..f61707c 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6124,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6168,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3055,7 +3130,7 @@ index 821c3a5..f61707c 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6143,38 @@ modem_boot(void)
+@@ -6106,19 +6187,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3100,7 +3175,7 @@ index 821c3a5..f61707c 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6184,87 @@ modem_boot(void)
+@@ -6128,73 +6228,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -3233,7 +3308,7 @@ index 821c3a5..f61707c 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6274,7 @@ modem_boot(void)
+@@ -6204,7 +6318,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3242,7 +3317,7 @@ index 821c3a5..f61707c 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6282,46 @@ modem_boot(void)
+@@ -6212,21 +6326,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
