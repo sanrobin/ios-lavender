@@ -32,7 +32,11 @@
 - Ruled out for the silent audio PD (boots 66-74): timing, LPASS SMMU power, QRTR/IPCRTR, glink_ssr/apr_apps2, PDR registration, SMP2P sleepstate, GLINK features/intent sizes, APR header fields (match msm apr.c).
 - Open ideas: the PIL proxy votes Android holds while booting the ADSP (vdd_cx RPM corner, XO; DT qcom,lpass proxy-reg/clock, 10 s) in case the AFE thread hangs in LPASS init; the sysmon SSCTL handshake; LPASS core clocks/GDSCs that the apps side votes on sdm660.
 - Android check (2026-12-17): no audioadsprpcd on this ROM, and the first ASM answer (9.75 s) precedes adsprpcd (12 s), so the fastrpc static "audiopd" heap is not a prerequisite.
-- 0190 (in test): first RPM client. GLINK over the RPM msg RAM (0x778000, TOC "grt0" in the last 256 bytes, fifos ap2r/r2ap, doorbell APCS 0x17911008 bit 0, intentless), channel rpm_requests, RPM-SMD v0 messages. Just before auth_and_reset it votes like Android's PIL proxy votes: XO (clk0 0, Enab 1) and vdd_cx = pm660l_l9_level (rwlc 0: swen 1, ma 100, vlvl 384 TURBO), active set, never released during the test. Logs the TOC, fifo indices and every RPM ack.
+- **0190 (CI 50015660381), boot 75: RPM client works.**
+  - TOC "grt0", 10 entries (0x6f8-byte fifos): ap2r @0x200, r2ap @0x900, then r2mp/mp2r, r2da/da2r, r2Dc/cD2r, r2tz/tz2r (other masters). Indices all 0 at boot (idle, no reset needed).
+  - VERSION 1 features 0 both ways; the RPM opens rpm_requests (rcid 2) and glink_ssr (rcid 3, not answered yet); our OPEN acked.
+  - Acks (v0): {0x00716572, req_len 12, "msg#" 0x2367736d, 4, msg_id} = success. XO clk0 Enab 1 ok; vdd_cx rwlc swen 1 / ma 100 / vlvl 384 ok.
+  - **Audio unchanged**: votes held from before auth_and_reset through the whole test; AFE/ASM/ADM still silent, PDR UP. The proxy-vote theory is ruled out. The RPM client (rpm_vote/rpm_req in sweet_usb.c) is reusable for Wi-Fi regulators.
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
