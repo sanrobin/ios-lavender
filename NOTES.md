@@ -19,6 +19,7 @@
   - The ADSP sent **no NEW_LOOKUP**: it does not wait on any apps service.
   - The AFE is still silent; the state stays 1.
 - Not the cause so far: timing (15 s+), the SMMU power, QRTR. Untested: the "glink_ssr" / "apr_apps2" channels, the APR header details for the AFE, and AFE needing state 5 (dynamic modules over FastRPC).
+- 0185 (in test): also opens "glink_ssr" (lcid 3) and "apr_apps2" (lcid 4), logs their data (APR on apr_apps2 goes to apr_handle); after the AFE sequence, sends AFE clock on (2201), GET_STATE (2202) and clock off (2209) over apr_apps2.
 
 ### MILESTONE boot 65: APR works, the ADSP audio core answers (Claude, 2026-12-17)
 
