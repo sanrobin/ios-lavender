@@ -28,7 +28,9 @@
   - msm_apr_debug and /sys/module/glink/parameters/debug_mask stay read-only even for Magisk root, and the subsys restart nodes are absent, so there is no packet trace.
   - glink debugfs: the lpass smem xprt is VERSION 1, **FEATURES 4** (msm TRACER_PKT_FEATURE). Ours had negotiated 0x1 (mainline INTENT_REUSE bit, which msm glink never uses).
   - apr_audio_svc local intents: **20 x 512** (ids 1..20); remote (ADSP) intents: 512 each. IPCRTR: local 1 x 2048, remote 1152.
-- 0189 (in test): VERSION and VERSION_ACK with features 4 (like Android); 20 x 512 intents on apr_audio_svc; TRACER_PKT 16/17 handled like TX_DATA; consumed remote intent slots reused.
+- 0189 (CI 50011004954), boot 74: GLINK negotiated VERSION_ACK features 0x4 (as on Android), 20 x 512 intents on apr_audio_svc. **No change**: AFE/ASM/ADM silent, AVCS answers, audio_pd UP. The ADSP still gives us 116 mixed-size intents (Android shows 512-byte ones).
+- Ruled out for the silent audio PD (boots 66-74): timing, LPASS SMMU power, QRTR/IPCRTR, glink_ssr/apr_apps2, PDR registration, SMP2P sleepstate, GLINK features/intent sizes, APR header fields (match msm apr.c).
+- Open ideas: the PIL proxy votes Android holds while booting the ADSP (vdd_cx RPM corner, XO; DT qcom,lpass proxy-reg/clock, 10 s) in case the AFE thread hangs in LPASS init; the sysmon SSCTL handshake; LPASS core clocks/GDSCs that the apps side votes on sdm660.
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
