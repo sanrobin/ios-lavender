@@ -2,6 +2,15 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### MILESTONE boot 65: APR works, the ADSP audio core answers (Claude, 2026-12-17)
+
+- Boot 64 (0179, CI 49983596327): GET_STATE was sent at link-up + 30 ms. The ADSP returned the intent (RX_DONE_W_REUSE) but sent no response for 60 s.
+- Boot 65 (0180, CI 49985100728, GET_STATE polled every 500 ms): this time the **first** GET_STATE was answered. Why boot 64 got no answer is unknown; the timing was the same.
+  - Response: AVCS_CMDRSP_ADSP_EVENT_GET_STATE, state 1 (ready). The ADSP's APR header is 32 bytes (hdr_field 0x0081: version 1, 8 words, msg type 0), src 4/3, dst 5/3.
+  - AVCS_GET_VERSIONS_RSP lists 9 services: 0x3 CORE 0x00040002, 0x4 AFE 0x00260000, 0x7 ASM 0x00070002, 0x8 ADM 0x00070000, 0x9 MVM, 0xa CVS, 0xb CVP (0x00010000 each), 0xc USM 0x70000000, 0xd LSM 0x10000002.
+  - iOS stayed up; the USB recovery command worked.
+- Next: an AFE port (speaker path), then ADM/ASM playback. That needs the lavender speaker route (PM660L analog codec via the LPASS digital codec, or a MAX98927 on PRI_MI2S on some units, per NAANG360 notes) and the LPASS clocks set through AFE.
+
 ### MILESTONE boot 63: GLINK link with the ADSP is up (Claude, 2026-12-17)
 
 - 0178 (CI 49981663810): our SMP2P item 429 and GLINK FIFO 479 were created (items u443 u478 u480 u429 u479).
