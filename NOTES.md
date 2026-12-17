@@ -11,7 +11,8 @@
   - The MI2S pins were muxed.
   - AFE clock set, I2S config, DEVICE_START, DEVICE_STOP and clock off were all taken by the ADSP (RX_DONE_W_REUSE each time), but **none was answered**: no APR_BASIC_RSP. Core GET_STATE and GET_VERSIONS were answered. iOS stayed up.
 - The audio buffers will need the LPASS Q6 SMMU (0x5100000, msm-audio-ion iommus SID 1, smmu-version 2): next after the AFE answers.
-- 0182 (in test): polls GET_STATE every 1 s (state 5 = all modules loaded), probes the AFE, ASM and ADM services with opcode 0, then runs the AFE sequence at state 5 or 15 s after the service list.
+- 0182 (CI 49989849839), boot 67: GET_STATE answered every second for 60 s, **always state 1** (never 5). AFE/ASM/ADM got no answer to opcode 0 or to the AFE sequence (all packets taken). Only the core service answers.
+- 0183 (in test): votes the LPASS Q6 SMMU GDSC (GCC 0x7d034) and SMMU clock (0x7d014 bit 0) before AFE (DT: arm,smmu-lpass_q6 vdd-supply/clocks), and logs the SMMU sCR0/IDR0. Guess: the AFE thread hangs on the unpowered SMMU.
 
 ### MILESTONE boot 65: APR works, the ADSP audio core answers (Claude, 2026-12-17)
 

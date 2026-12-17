@@ -1,0 +1,66 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index b533984..601bb43 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1669,10 +1669,8 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 		}
+ 		if (apr_vers && !afe_go && (apr_last_state == 5 || t - apr_vers_t >= 1500)) {
+ 			static const uint8_t svcs[3] = { APR_SVC_AFE, 7, 8 };
+-			printf("SWEET AFE: t=%u ms, AVCS state %u: probing AFE/ASM/ADM with opcode 0\n", t * 10, apr_last_state);
+-			for (int i = 0; i < 3; i++) {
+-				apr_send_svc(svcs[i], 0, 4000 + svcs[i], NULL, 0);
+-			}
++			printf("SWEET AFE: t=%u ms, AVCS state %u: starting AFE\n", t * 10, apr_last_state);
++			(void)svcs;
+ 			afe_go = true;
+ 		}
+ 		afe_tick();
+@@ -1951,6 +1949,40 @@ amp_probe(void)
+ 	}
+ }
+ 
++/*
++ * 0183: boot 67: the AVCS state stayed 1 for 60 s; AFE, ASM, ADM never answered, not even an
++ * invalid opcode. The LPASS Q6 SMMU (0x5100000) has vdd-supply gdsc_hlos1_vote_lpass_adsp
++ * (GCC 0x7d034) and clock hlos1_vote_lpass_adsp_smmu_clk (GCC 0x7d014 bit 0, voted), which
++ * Linux holds while msm-audio-ion is attached. Vote both before the AFE sequence and log the
++ * SMMU sCR0 / IDR0 once its clock is on. GDSC: bit 0 SW_COLLAPSE, bit 31 PWR_ON.
++ */
++static void
++lpass_votes(void)
++{
++	vm_offset_t g = ml_io_map(0x0017d000, 0x1000);
++	if (!g) {
++		return;
++	}
++	volatile uint32_t *gdsc = (volatile uint32_t *)(g + 0x034), *clk = (volatile uint32_t *)(g + 0x014);
++	printf("SWEET AFE: lpass adsp gdsc vote 0x%08x smmu clk vote 0x%08x\n", *gdsc, *clk);
++	*gdsc &= ~1u;
++	uint64_t end = amp_deadline(100);
++	while (!(*gdsc & (1u << 31)) && mach_absolute_time() < end) {
++	}
++	*clk |= 1;
++	end = amp_deadline(20);
++	while ((*clk & (1u << 31)) && mach_absolute_time() < end) {
++	}
++	printf("SWEET AFE: after vote: gdsc 0x%08x smmu clk 0x%08x\n", *gdsc, *clk);
++	if (!(*clk & (1u << 31)) && (*gdsc & (1u << 31))) {
++		vm_offset_t s = ml_io_map(0x05100000, 0x1000);
++		if (s) {
++			printf("SWEET AFE: lpass smmu sCR0 0x%08x IDR0 0x%08x IDR1 0x%08x\n", *(volatile uint32_t *)s,
++			    *(volatile uint32_t *)(s + 0x20), *(volatile uint32_t *)(s + 0x24));
++		}
++	}
++}
++
+ /* PRI_MI2S pins to their audio functions (pri_mi2s_*_active in the lavender DT) */
+ static void
+ mi2s_pins(void)
+@@ -2012,6 +2044,7 @@ afe_tick(void)
+ 		return;
+ 	}
+ 	if (afe_step == 0) {
++		lpass_votes();
+ 		amp_probe();
+ 		mi2s_pins();
+ 		printf("SWEET AFE: PRI_MI2S_RX bring-up\n");
