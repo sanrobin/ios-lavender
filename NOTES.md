@@ -37,7 +37,20 @@
   - VERSION 1 features 0 both ways; the RPM opens rpm_requests (rcid 2) and glink_ssr (rcid 3, not answered yet); our OPEN acked.
   - Acks (v0): {0x00716572, req_len 12, "msg#" 0x2367736d, 4, msg_id} = success. XO clk0 Enab 1 ok; vdd_cx rwlc swen 1 / ma 100 / vlvl 384 ok.
   - **Audio unchanged**: votes held from before auth_and_reset through the whole test; AFE/ASM/ADM still silent, PDR UP. The proxy-vote theory is ruled out. The RPM client (rpm_vote/rpm_req in sweet_usb.c) is reusable for Wi-Fi regulators.
-- 0191 (in test): SSCTL like Android's subsystem_restart send_sysmon_notif(): at t=11 s, to the ADSP SSCTL server (QMI 0x2b, v2, instance 0x14 = QRTR instance 0x1402), SUBSYS_EVENT_REQ 0x23 {0x01 name, 0x02 event, 0x10 evt_driven FORCED 0} for "modem" and "cdsp" AFTER_POWERUP (1); responses logged as "SWEET SSCTL". Plain SSCTL connect sends nothing on msm (sysmon-qmi.c), so these events are the whole handshake.
+- **0191 (CI 50018495128), boot 76: SSCTL works, audio unchanged.**
+  - ADSP SSCTL server: QRTR service 0x2b instance 0x1402, node 5 port 6.
+  - SUBSYS_EVENT "modem" / "cdsp" AFTER_POWERUP: both answered result 0 error 0, each followed by a SUBSYS_EVENT_READY indication (type 4, msg 0x23).
+  - AFE/ASM/ADM still silent; PDR UP; RPM votes ok; iOS boot normal, back in recovery.
+
+### Next steps (end of session 2026-12-17)
+
+- **Audio status:** ADSP boots; AVCS, QRTR, PDR, SSCTL, RPM all work; the audio PD services (AFE 4, ASM 7, ADM 8) never answer. Ruled out (boots 66-76): timing, LPASS SMMU power, QRTR/IPCRTR, glink_ssr/apr_apps2 channels, PDR registration, SMP2P sleepstate, GLINK features/intent sizes, APR header fields, RPM proxy votes (XO, vdd_cx turbo), SSCTL events, fastrpc audiopd heap (not used on this ROM).
+- **Remaining audio ideas (weak):**
+  - Diff the ADSP's SMEM/SMP2P state against Android (root shell can read /sys/kernel/debug/ipc_logging; SMEM items via a root dd of the SMEM region is not possible from Android userspace without /dev/mem).
+  - Try AFE commands with APR dest domain/port variants (e.g. dest port 0 / src port per q6afe "apr_register" handle) and AFE_CMD_GET_PARAM / AFE_SERVICE version query (AVCS_CMD_GET_FWK_VERSION 0x1292C lists services and their versions: check whether AFE is listed as present).
+  - Answer the RPM's glink_ssr open (rcid 3) and the ADSP glink_ssr protocol (do_cleanup) for completeness.
+- **Suggested next work: Wi-Fi** (local branch lavender-wifi, not pushed: the user's rule). It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
+- Haptics: untested (the test phone's motor is broken).
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
