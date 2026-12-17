@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 55: battery works; USB state probe (Claude, 2026-12-17)
+
+- 0170 (battery, sweetbattery=3) + 0171 (USB probe at SDM660 addresses, called from sdp_init), CI 49955844363 (49955141348 cancelled). Boot 54 SD log (pulled later): measured 1747 MHz.
+- Boot 55 (kernel 0171, goldmhz=1747 sweetusb=1 sweetbattery=3): `SWEET BATTERY: lavender 98% (msoc 251/251) 4338mV 106mA 34.35C usbin 0x10 chg 0x03 external=1 charging=1`, unplugged: `97% 4223mV -699mA 35.35C usbin 0x06 chg 0x47 external=0`. User: right percentage and charging indication in iOS.
+- USB at handoff: GDSC usb30 0xa0222000 on, all clocks on, DWC3 GSNPSID 0x5533300a (3.00a), GCTL 0x00112000 (device), DCFG 0x00480984, DCTL 0x10f00000 (RUN_STOP 0), DSTS 0x00d3ae3c (halted), ABL event buffer 0x9ac9d000. Same state as sweet before its working gadget (0073-0077), so next: sweetusb=2.
+- Host side: tools/sweet-usbnet.sh is Linux (CDC-ECM). On this Windows PC, check enumeration with Get-PnpDevice (VID 1209 PID 0001); ECM networking needs WSL + usbipd or a Linux host.
+
 ### Boots 52-54: Gold clock 1113 -> 1401 -> 1747 MHz (Claude, 2026-12-17)
 
 - 0169 (CI 49871056717; first run 49869387939 failed: IODelay undeclared in a BSD file, now spin_us).
