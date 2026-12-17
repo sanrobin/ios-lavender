@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 62e0ede..4da7c27 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1759,15 +1759,29 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 	}
+ 	o = (volatile uint32_t *)sm_alloc(p, SMP2P_OUT_ADSP, 20 + 16 * 20);
+ 	if (o != NULL && (o[1] & 0xff) == 0) {
++		/*
++		 * 0188: boot 72: AVCS (root PD) answers, but nothing in the audio PD does, though
++		 * servreg says audio_pd is UP. Android's apps->ADSP SMP2P item (lavender DT) has the
++		 * entries "smp2p" (test), "sleepstate" (smp2p_sleepstate.c: bit 0 = apps awake, set
++		 * to 1 at probe, cleared before suspend) and "master-kernel" (SSR, 0). Without
++		 * "sleepstate" the ADSP may treat apps as asleep and hold non-urgent packets.
++		 */
++		static const char *const ents[3] = { "master-kernel", "smp2p", "sleepstate" };
+ 		o[0] = 0x504d5324u;                     /* "$SMP" */
+ 		o[2] = 0 | (2u << 16);                  /* local 0, remote 2 */
+-		o[3] = 16;                              /* total 16, valid 0 */
+ 		o[4] = 0;
++		for (int e = 0; e < 3; e++) {
++			char nm[16] = { 0 };
++			strlcpy(nm, ents[e], sizeof(nm));
++			memcpy((void *)(uintptr_t)&o[5 + 5 * e], nm, 16);
++			o[5 + 5 * e + 4] = e == 2 ? 1u : 0u;    /* sleepstate: awake */
++		}
++		o[3] = 16 | (3u << 16);                 /* total 16, valid 3 */
+ 		dsb_sy();
+ 		o[1] = 1 | (1u << 8);                   /* version 1 (validates), features SSR_ACK */
+ 		adsp_kick(ADSP_SMP2P_BIT);
+ 	}
+-	printf("SWEET ADSP: SMP2P out 429 %s\n", o ? "created, kicked" : "FAILED");
++	printf("SWEET ADSP: SMP2P out 429 %s (master-kernel 0, smp2p 0, sleepstate 1)\n", o ? "created, kicked" : "FAILED");
+ 	gl_desc = (volatile uint32_t *)sm_get(p, GL_DESC, &sz);
+ 	gl_rx = sm_get(p, GL_RX, &gl_rx_len);
+ 	gl_tx = sm_alloc(p, GL_TX, GL_TX_SIZE);
