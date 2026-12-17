@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..d0083ff 100644
+index 821c3a5..3c738e4 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2761,7 +2761,7 @@ index 821c3a5..d0083ff 100644
  		return;
  	}
  	w_bdf_started = true;
-@@ -3394,7 +3185,7 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3394,14 +3185,22 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  			}
  		}
  		w_cap_done = true;
@@ -2770,7 +2770,23 @@ index 821c3a5..d0083ff 100644
  		w_start_bdf();
  		break;
  	case WLFW_BDF_DOWNLOAD:
-@@ -3456,11 +3247,11 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+-		if (!ok) {
++		/*
++		 * end=1 makes the firmware CRC-check the board data; ath10k qmi.c: released
++		 * BDFs may fail it with QMI_ERR_MALFORMED_MSG (1) and the FW still uses
++		 * them, so that error on the last segment is not fatal (boot 88 saw it).
++		 */
++		if (!ok && !(err == 1 && w_bdf_off >= w_bdf_len)) {
+ 			LOG("wlfw: bdf segment %u FAILED err %u", w_bdf_seg - 1, err);
+ 			break;
+ 		}
++		if (!ok) {
++			LOG("wlfw: bdf last segment %u: CRC check err %u (not fatal, as ath10k)", w_bdf_seg - 1, err);
++		}
+ 		if (w_bdf_off < w_bdf_len) {
+ 			w_bdf_segment();
+ 		} else {
+@@ -3456,11 +3255,11 @@ wlfw_rx(const uint8_t *d, uint32_t len)
   *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
   *    each BSS seen is logged once, its BSSID masked.
   */
@@ -2786,7 +2802,7 @@ index 821c3a5..d0083ff 100644
  #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
  #define CB_CLONE_SCTLR      0x000000e0u         /* CFCFG|CFIE|CFRE, M=0: no translation */
  
-@@ -3486,9 +3277,63 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
+@@ -3486,9 +3285,63 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
  	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
  }
  
@@ -2850,7 +2866,7 @@ index 821c3a5..d0083ff 100644
  	volatile uint8_t *s = (volatile uint8_t *)ml_io_map(SMMU_PA, SMMU_SIZE);
  	if (s == NULL) {
  		LOG("smmu: map failed");
-@@ -3501,9 +3346,15 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3501,9 +3354,15 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  	uint64_t used = 0;
  
  	LOG("smmu: sCR0 %08x ID0 %08x ID1 %08x: %u SMRs, %u CBs, page %x x%u", cr0, id0, id1, nsmr, ncb, psize, npage);
@@ -2866,7 +2882,7 @@ index 821c3a5..d0083ff 100644
  		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
  			slot = i;                           /* already there: reuse */
  		} else if ((smr >> 31) == 0 && slot == ~0u) {
-@@ -3513,6 +3364,13 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3513,6 +3372,13 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  			used |= 1ull << (s2cr & 0x3F);
  		}
  	}
@@ -2880,7 +2896,7 @@ index 821c3a5..d0083ff 100644
  	for (uint32_t i = 4; i < ncb && i < 64; i++) {  /* keep clear of the loader's cb0..3 */
  		if ((used & (1ull << i)) == 0) {
  			cb = i;
-@@ -3524,36 +3382,42 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3524,36 +3390,42 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  		return false;
  	}
  	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
@@ -2942,7 +2958,7 @@ index 821c3a5..d0083ff 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -5943,17 +5807,47 @@ svc_announce(void)
+@@ -5943,17 +5815,47 @@ svc_announce(void)
  		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
  		{ 4096, 1,     PORT_TFTP },             /* tftp */
  		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
@@ -2992,7 +3008,7 @@ index 821c3a5..d0083ff 100644
  	if (dst_port == PORT_TFTP) {
  		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
  			tftp_request(src_node, src_port, data, len);
-@@ -5990,6 +5884,8 @@ svc_summary(void)
+@@ -5990,6 +5892,8 @@ svc_summary(void)
  	LOG("WLFW: %s%s", w_step, w_fw_ready ? " (firmware ready)" : "");
  	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
  	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
@@ -3001,7 +3017,7 @@ index 821c3a5..d0083ff 100644
  }
  
  /*
-@@ -6057,6 +5953,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +5961,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -3010,7 +3026,7 @@ index 821c3a5..d0083ff 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +5978,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +5986,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3276,7 +3292,7 @@ index 821c3a5..d0083ff 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6246,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6254,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3300,7 +3316,7 @@ index 821c3a5..d0083ff 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6265,38 @@ modem_boot(void)
+@@ -6106,19 +6273,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3345,7 +3361,7 @@ index 821c3a5..d0083ff 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6306,87 @@ modem_boot(void)
+@@ -6128,73 +6314,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -3354,13 +3370,13 @@ index 821c3a5..d0083ff 100644
 -			}
 -			if (!loadable(&ph[i])) {
 -				continue;
--			}
--			if (ph[i].p_flags & MDT_RELOCATABLE) {
--				relocate = true;
 +			if (loadable(&ph[i])) {
 +				min_a = MIN(min_a, ph[i].p_paddr);
 +				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  			}
+-			if (ph[i].p_flags & MDT_RELOCATABLE) {
+-				relocate = true;
+-			}
 -			min_a = MIN(min_a, ph[i].p_paddr);
 -			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  		}
@@ -3438,14 +3454,14 @@ index 821c3a5..d0083ff 100644
 +			LOG("mba: PBL status %d", st);
 +			rmb_log("pbl");
 +			goto halt;
-+		}
+ 		}
 +		if (!rmb_wait(RMB_MBA_STATUS, 3000, st_nonzero, &st) || (st != 1 && st != 2)) {
 +			LOG("mba: MBA status %d", st);
 +			rmb_log("mba");
 +			goto halt;
 +		}
 +		LOG("mba: running (PBL 1, MBA %d)", st);
-+
+ 
 +		/* 3. pil_msa_auth_modem_mdt */
 +		w32(rmb, RMB_PMI_CODE_LENGTH, 0);
 +		w32(rmb, RMB_PMI_META_DATA, (uint32_t)(MBA_PA + MBA_META_OFF));
@@ -3454,9 +3470,9 @@ index 821c3a5..d0083ff 100644
 +			LOG("mba: metadata not accepted, status %d", st);
 +			rmb_log("meta");
 +			goto halt;
- 		}
++		}
 +		LOG("mba: metadata authenticated");
- 
++
 +		/* 4. pil_boot: carveout to HLOS+MSA, segments with verify_blob, reclaim to MSA */
 +		if (scm_assign_from(min_a, region, hlos, 1, both, both_perm, 2) != 0) {
 +			goto halt;
@@ -3478,7 +3494,7 @@ index 821c3a5..d0083ff 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6396,7 @@ modem_boot(void)
+@@ -6204,7 +6404,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3487,7 +3503,7 @@ index 821c3a5..d0083ff 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6404,46 @@ modem_boot(void)
+@@ -6212,21 +6412,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
@@ -3541,7 +3557,7 @@ index 821c3a5..d0083ff 100644
  	if (mdt != NULL) {
  		IOFree(mdt, mdt_size);
  	}
-@@ -6273,6 +6490,10 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -6273,6 +6498,10 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("wifi: no SMMU stream for WLAN, the radio stays off");
  		wifi_on = 0;
  	}
