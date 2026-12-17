@@ -180,6 +180,21 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   also does arm_smmu_power_on (gdsc, bus vote, clocks) first.
 - Next option: no context bank at all, S2CR type 1 (bypass) for the WLAN stream.
 
+## Boot 84 (2026-12-18, S2CR bypass, CI 50164282997)
+
+- All 6 SMRs were free; slot 0 chosen. Logged in order: `write S2CR0 bypass`,
+  `write SMR0 valid`, `TLB sync`; then nothing more from TopazModem (no result
+  line). So the S2CR0 and SMR0 stores completed; the thread stopped at the
+  sTLBGSYNC (0x70) store, the dsb before it, or the sTLBGSTATUS (0x74) poll
+  (the poll is bounded at ~100 ms, so it cannot spin forever).
+- Each w32 is `dsb sy; str` (disassembly checked), so a stalled earlier store would
+  show up at the next dsb.
+- iOS ran for ~5 min, but at the reboot-to-recovery command the phone hung: the
+  screen showed text, buttons still did something, it dropped off USB, and the live
+  log stayed empty. The user forced it into recovery. The SD log was written this boot.
+- Linux (arm_smmu_write_sme) writes S2CR then SMR on attach and does no TLB sync
+  for it. Next: drop the TLB sync and read back SMR0/S2CR0.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
