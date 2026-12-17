@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..e77a3fa 100644
+index 821c3a5..f61707c 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2685,7 +2685,17 @@ index 821c3a5..e77a3fa 100644
  #define VMID_HLOS           3
  #define VMID_MSS_MSA        15
  #define VMID_NAV            0x2B
-@@ -2990,7 +2750,10 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -2885,6 +2645,9 @@ static uint64_t rmtfs_pa;
+ static uint8_t *rmtfs_va;
+ static unsigned rmtfs_reads, rmtfs_writes, rmtfs_err;
+ 
++static uint64_t scm_assign_from(uint64_t addr, uint64_t size, const uint32_t *src, unsigned nsrc,
++    const uint32_t *dst, const uint32_t *perm, unsigned ndst);
++
+ /* hyp_assign_phys (SCM 0x0C/0x16): from HLOS to the given VMIDs, read-write */
+ static uint64_t
+ scm_assign(uint64_t addr, uint64_t size, const uint32_t *vmids, unsigned count)
+@@ -2990,12 +2753,22 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  	}
  	case 4: {                                   /* ALLOC_BUFF */
  		if (rmtfs_pa == 0) {
@@ -2697,7 +2707,21 @@ index 821c3a5..e77a3fa 100644
  			if (rmtfs_va == NULL) {
  				rmtfs_pa = 0;
  			} else {
-@@ -3043,7 +2806,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+-				static const uint32_t v[] = { VMID_HLOS, VMID_MSS_MSA, VMID_NAV };
+-				(void)scm_assign(rmtfs_pa, RMTFS_BUF_SIZE, v, 3);
++				/*
++				 * Boot 79: {HLOS, MSA, NAV} through the topaz helper failed (ret -2, res 0xc)
++				 * and the modem went FATAL 15 ms later. msm_sharedmem (qcom,client-id 1, no
++				 * qcom,vm-nav-path in the lavender DT) assigns {HLOS, MSS_MSA}, both RW, and
++				 * scm_assign_from() is the call that worked for the MBA/carveout.
++				 */
++				static const uint32_t src[] = { VMID_HLOS }, v[] = { VMID_HLOS, VMID_MSS_MSA };
++				static const uint32_t perm[] = { PERM_RW, PERM_RW };
++				(void)scm_assign_from(rmtfs_pa, RMTFS_BUF_SIZE, src, 1, v, perm, 2);
+ 			}
+ 		}
+ 		LOG("t=%u ms: rmtfs: alloc for caller %u -> %llx", g_ms, caller, rmtfs_pa);
+@@ -3043,7 +2816,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  #define WLFW_MSA_INFO       0x2D
  #define WLFW_MSA_READY      0x2E
  #define WLFW_HOST_CAP       0x34
@@ -2706,7 +2730,7 @@ index 821c3a5..e77a3fa 100644
  #define WLFW_MSA_SIZE       0x00100000u
  #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
  #define WLFW_SEG            6144                /* QMI_WLFW_MAX_DATA_SIZE_V01 */
-@@ -3456,9 +3219,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3456,9 +3229,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
   *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
   *    each BSS seen is logged once, its BSSID masked.
   */
@@ -2719,7 +2743,7 @@ index 821c3a5..e77a3fa 100644
  #define WLAN_SID_MASK       0x1
  #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
  #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
-@@ -3551,9 +3314,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3551,9 +3324,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  
  /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
  
@@ -2732,7 +2756,7 @@ index 821c3a5..e77a3fa 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -6057,6 +5821,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +5831,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -2741,7 +2765,7 @@ index 821c3a5..e77a3fa 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +5846,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +5856,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3007,7 +3031,7 @@ index 821c3a5..e77a3fa 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6114,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6124,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3031,7 +3055,7 @@ index 821c3a5..e77a3fa 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6133,38 @@ modem_boot(void)
+@@ -6106,19 +6143,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3076,7 +3100,7 @@ index 821c3a5..e77a3fa 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6174,87 @@ modem_boot(void)
+@@ -6128,73 +6184,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -3209,7 +3233,7 @@ index 821c3a5..e77a3fa 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6264,7 @@ modem_boot(void)
+@@ -6204,7 +6274,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3218,7 +3242,7 @@ index 821c3a5..e77a3fa 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6272,46 @@ modem_boot(void)
+@@ -6212,21 +6282,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
