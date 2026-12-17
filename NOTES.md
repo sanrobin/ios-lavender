@@ -18,7 +18,8 @@
   - adsps: msm/adsp/sensor_pd.
   - adspua: **msm/adsp/audio_pd provides avs/audio** (plus tms/servreg).
 - Reading: AVCS lives in the root PD (answers us); AFE/ASM/ADM live in the audio PD (silent). Also: SELinux is enforcing and blocks /sys/bus/msm_subsys and some debugfs even for Magisk root; ipc_logging (lpass_IPCRTR, glink_ssr) is readable.
-- 0186 (in test): ask the ADSP's servreg notifier (svc 0x42, instance 74) for the audio_pd / root_pd state (REGISTER_LISTENER) at link + 10 s, before the AFE sequence (15 s); ACK STATE_UPDATED indications.
+- 0186 (CI 50003757809), boot 71: REGISTER_LISTENER answered (result 0): **msm/adsp/audio_pd UP (0x1fffffff)**, root_pd UP. The audio PD is running, yet the AFE is still silent (same sequence at 15 s).
+- 0187 (in test): ASM_STREAM_CMD_CLOSE (0x10BCD, Android's first audio command, which always gets an answer) to ASM session 1 stream 1 (ports 0x0101), ADM_CMD_DEVICE_CLOSE_V5 to ADM, and the ASM close again over apr_apps2.
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
