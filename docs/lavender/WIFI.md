@@ -163,6 +163,23 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Next: log each step of smmu_identity (each SMR/S2CR read, each write group).
   Note the icnss node has qcom,smmu-s1-bypass; TZ/hyp may own the stream mapping.
 
+## Boot 83 (2026-12-17, per-access SMMU logging, CI 50116903168)
+
+- The SD log on the card was not written at all this boot (its header is still
+  boot 82's: total 233511 B, flush #141). The live UDP log has iOS userland but
+  no TopazModem lines. Only the console RAM (pstore) has them, and it is
+  garbled/lossy.
+- Intact pstore lines: `smmu: S2CR4 = 00`, then `smmu: write CB TTBR0/TCR/TCR2/MAIR`
+  (the last SMMU line). So all SMR/S2CR reads and the CB FSR write completed; the
+  thread stopped in or after the CB TTBR0/TCR/TCR2/MAIR writes. pstore drops
+  lines (the FSR line is missing too), so the exact write is not proven.
+- Guess (not shown): the stuck write also blocked the SD controller's register
+  path, which would explain the empty SD log. USB and iOS kept running.
+- Linux (lavender-q-oss arm-smmu.c) does write the CB registers for icnss with
+  S1 bypass (SCTLR without M), so CB writes are not forbidden in principle; Linux
+  also does arm_smmu_power_on (gdsc, bus vote, clocks) first.
+- Next option: no context bank at all, S2CR type 1 (bypass) for the WLAN stream.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
