@@ -19,7 +19,7 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands |
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
 | Audio | In progress: TrustZone loading of the ADSP firmware over USB |
-| Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit |
+| Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
 | Not yet | Wi-Fi, Bluetooth, cellular, audio output, camera, sensors, GPU |
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.
