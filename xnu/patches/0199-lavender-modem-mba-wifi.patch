@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..f2a57ff 100644
+index 821c3a5..bd000f4 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2759,7 +2759,40 @@ index 821c3a5..f2a57ff 100644
  #define WLAN_SID_MASK       0x1
  #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
  #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
-@@ -3551,9 +3336,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3486,9 +3271,32 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
+ 	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
+ }
+ 
++extern "C" int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
++
++/*
++ * The anoc2 SMMU (qcom,skip-init) is clocked by smmu_aggr2_noc_clk = rpmcc
++ * AGGR2_NOC_SMMU_CLK: a 1000 Hz voter on RPM "aggr" id 2, sent as key "KHz" 1
++ * (clk-smd-rpm.c). Without it, reading the SMMU may hang the bus: vote first.
++ */
++static bool
++smmu_clock_vote(void)
++{
++	static int voted;
++	if (voted == 0) {
++		static const uint32_t khz[2] = { 0x007a484bu, 1 };          /* "KHz" 1 */
++		voted = lavender_rpm_req("anoc2 smmu aggr", 0x72676761u, 2, khz, 1) == 0 ? 1 : -1;
++		LOG("smmu: RPM aggre2_noc vote %s", voted > 0 ? "ok" : "FAILED");
++	}
++	return voted > 0;
++}
++
+ static bool
+ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ {
++	if (!smmu_clock_vote()) {
++		LOG("smmu: not touched (no aggre2_noc vote)");
++		return false;
++	}
+ 	volatile uint8_t *s = (volatile uint8_t *)ml_io_map(SMMU_PA, SMMU_SIZE);
+ 	if (s == NULL) {
+ 		LOG("smmu: map failed");
+@@ -3551,9 +3359,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  
  /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
  
@@ -2772,7 +2805,7 @@ index 821c3a5..f2a57ff 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -5943,17 +5729,47 @@ svc_announce(void)
+@@ -5943,17 +5752,47 @@ svc_announce(void)
  		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
  		{ 4096, 1,     PORT_TFTP },             /* tftp */
  		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
@@ -2822,7 +2855,7 @@ index 821c3a5..f2a57ff 100644
  	if (dst_port == PORT_TFTP) {
  		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
  			tftp_request(src_node, src_port, data, len);
-@@ -5990,6 +5806,8 @@ svc_summary(void)
+@@ -5990,6 +5829,8 @@ svc_summary(void)
  	LOG("WLFW: %s%s", w_step, w_fw_ready ? " (firmware ready)" : "");
  	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
  	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
@@ -2831,7 +2864,7 @@ index 821c3a5..f2a57ff 100644
  }
  
  /*
-@@ -6057,6 +5875,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +5898,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -2840,7 +2873,7 @@ index 821c3a5..f2a57ff 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +5900,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +5923,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3106,7 +3139,7 @@ index 821c3a5..f2a57ff 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6168,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6191,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3130,7 +3163,7 @@ index 821c3a5..f2a57ff 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6187,38 @@ modem_boot(void)
+@@ -6106,19 +6210,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3175,7 +3208,7 @@ index 821c3a5..f2a57ff 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6228,87 @@ modem_boot(void)
+@@ -6128,73 +6251,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -3184,13 +3217,13 @@ index 821c3a5..f2a57ff 100644
 -			}
 -			if (!loadable(&ph[i])) {
 -				continue;
--			}
--			if (ph[i].p_flags & MDT_RELOCATABLE) {
--				relocate = true;
 +			if (loadable(&ph[i])) {
 +				min_a = MIN(min_a, ph[i].p_paddr);
 +				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  			}
+-			if (ph[i].p_flags & MDT_RELOCATABLE) {
+-				relocate = true;
+-			}
 -			min_a = MIN(min_a, ph[i].p_paddr);
 -			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  		}
@@ -3308,7 +3341,7 @@ index 821c3a5..f2a57ff 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6318,7 @@ modem_boot(void)
+@@ -6204,7 +6341,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3317,7 +3350,7 @@ index 821c3a5..f2a57ff 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6326,46 @@ modem_boot(void)
+@@ -6212,21 +6349,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
