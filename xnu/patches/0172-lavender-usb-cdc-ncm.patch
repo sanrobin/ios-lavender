@@ -1,0 +1,272 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 4e08a16..592651c 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -379,6 +379,53 @@ static const char *const ud_strings[] = {
+ };
+ static const uint8_t ud_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
+ 
++/*
++ * CDC-NCM (0172, default; sweetusbncm=0 keeps ECM): Windows 10/11 bind
++ * their inbox UsbNcm driver to an NCM function (Class_02&SubClass_0D),
++ * reached through an interface association (device class EF/02/01).
++ * Ethernet frames travel in NTB16 blocks (USB CDC NCM 1.0): one datagram
++ * per block towards the host, every datagram of a block from it.
++ * bcdDevice 2.00 so Windows does not reuse its cached ECM descriptors.
++ */
++static bool ud_ncm = true;
++static bool ud_notify_pending;
++static uint16_t ud_ntb_seq;
++#define NCM_NTB_MAX     UD_FRAME_MAX    /* 2048: the spec minimum both ways */
++static const uint8_t ud_ncm_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
++	0x09, 0x12, 0x01, 0x00, 0x00, 0x02, 1, 2, 3, 1,
++};
++static const uint8_t ud_ncm_cfg_desc[94] = {
++	9, 2, 94, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
++	8, 0x0b, 0, 2, 0x02, 0x0d, 0x00, 0,             /* IAD: interfaces 0-1, CDC NCM */
++	9, 4, 0, 0, 1, 0x02, 0x0d, 0x00, 0,             /* comm interface 0: CDC NCM, 1 endpoint */
++	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
++	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0, /* ethernet: MAC string 4, max segment 1514 */
++	6, 0x24, 0x1a, 0x00, 0x01, 0x00,                /* NCM 1.00, no optional requests */
++	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN, 16 bytes */
++	9, 4, 1, 0, 0, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 0: no endpoints */
++	9, 4, 1, 1, 2, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 1: NTB, two bulk endpoints */
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
++};
++
++static inline void
++le16(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
++}
++static inline void
++le32(uint8_t *p, uint32_t v)
++{
++	le16(p, v); le16(p + 2, v >> 16);
++}
++static inline uint32_t
++rd16(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8;
++}
++
+ static uint32_t
+ ud_string(unsigned idx, uint8_t *out)
+ {
+@@ -403,6 +450,20 @@ ud_string(unsigned idx, uint8_t *out)
+ static void ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
+ 
++/* NCM: CONNECTION_SPEED_CHANGE (480 Mbit/s both ways), then the connection. */
++static void
++ud_notify_speed(void)
++{
++	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
++	n[0] = 0xa1; n[1] = 0x2a;
++	n[2] = 0; n[3] = 0; n[4] = 0; n[5] = 0;
++	n[6] = 8; n[7] = 0;
++	le32(n + 8, 480000000u);
++	le32(n + 12, 480000000u);
++	ud_notify_pending = true;
++	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 16, TRBCTL_NORMAL);
++}
++
+ /* NETWORK_CONNECTION notification: the host brings its link up on it. */
+ static void
+ ud_notify_connected(void)
+@@ -454,13 +515,44 @@ ud_setup(void)
+ 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
+ 	ud.data_in = (type & 0x80) != 0;
+ 	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+-		ok = (length == 0);
++		if (ud_ncm && req == 0x80 && ud.data_in) {      /* GET_NTB_PARAMETERS */
++			bzero(data, 28);
++			le16(data + 0, 28);
++			le16(data + 2, 1);                      /* NTB16 only */
++			le32(data + 4, NCM_NTB_MAX);            /* dwNtbInMaxSize */
++			le16(data + 8, 4);                      /* IN divisor */
++			le16(data + 12, 4);                     /* IN NDP alignment */
++			le32(data + 16, NCM_NTB_MAX);           /* dwNtbOutMaxSize */
++			le16(data + 20, 4);                     /* OUT divisor */
++			le16(data + 24, 4);                     /* OUT NDP alignment */
++			le16(data + 26, 1);                     /* one datagram per OUT NTB */
++			n = 28;
++		} else if (ud_ncm && req == 0x83 && ud.data_in) {   /* GET_NTB_FORMAT: NTB16 */
++			data[0] = 0; data[1] = 0; n = 2;
++		} else if (ud_ncm && req == 0x85 && ud.data_in) {   /* GET_NTB_INPUT_SIZE */
++			le32(data, NCM_NTB_MAX); n = 4;
++		} else {
++			/* OUT requests (SET_NTB_INPUT_SIZE, filters ...) are accepted, data ignored */
++			ok = !ud.data_in || length == 0;
++		}
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+-		case 1: memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc); break;
+-		case 2: memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc); break;
++		case 1:
++			if (ud_ncm) {
++				memcpy(data, ud_ncm_dev_desc, sizeof(ud_ncm_dev_desc)); n = sizeof(ud_ncm_dev_desc);
++			} else {
++				memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc);
++			}
++			break;
++		case 2:
++			if (ud_ncm) {
++				memcpy(data, ud_ncm_cfg_desc, sizeof(ud_ncm_cfg_desc)); n = sizeof(ud_ncm_cfg_desc);
++			} else {
++				memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc);
++			}
++			break;
+ 		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
+ 		default: ok = false; break;
+ 		}
+@@ -481,7 +573,12 @@ ud_setup(void)
+ 		if (index == 1) {
+ 			ud.data_alt = (uint8_t)value;
+ 			if (value == 1 && ud.configured) {
+-				ud_notify_connected();
++				ud_ntb_seq = 0;
++				if (ud_ncm) {
++					ud_notify_speed();
++				} else {
++					ud_notify_connected();
++				}
+ 			}
+ 		}
+ 	} else if (req == 10) {         /* GET_INTERFACE */
+@@ -518,12 +615,8 @@ ud_rx_arm(void)
+ }
+ 
+ static void
+-ud_rx_done(void)
++ud_rx_frame(const uint8_t *frame, uint32_t len)
+ {
+-	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_RX);
+-	ud_sync(UD_TRB_RX, 16);
+-	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+-	ud_sync(UD_RX, UD_FRAME_MAX);
+ 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 		/*
+ 		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
+@@ -535,7 +628,7 @@ ud_rx_done(void)
+ 		    mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
+ 		    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len) {
+ 			struct ifnet_stat_increment_param stats = {};
+-			memcpy(mbuf_data(m), (const void *)(ud.dma + UD_RX), len);
++			memcpy(mbuf_data(m), frame, len);
+ 			mbuf_setlen(m, len);
+ 			mbuf_pkthdr_setlen(m, len);
+ 			void *frame_header = mbuf_data(m);
+@@ -551,6 +644,52 @@ ud_rx_done(void)
+ 			mbuf_freem(m);
+ 		}
+ 	}
++}
++
++/* NTB16 from the host: NTH16 "NCMH", then NDP16 "NCM0" (index, length) pairs ending in 0, 0. */
++static void
++ud_rx_ntb(const uint8_t *b, uint32_t len)
++{
++	static unsigned bad;
++	if (len < 12 || rd16(b) != 0x434e || rd16(b + 2) != 0x484d) {
++		goto drop;
++	}
++	uint32_t blk = rd16(b + 8), ndp = rd16(b + 10);
++	if (blk != 0 && blk < len) {
++		len = blk;
++	}
++	if (ndp < 12 || ndp + 8 > len || rd16(b + ndp) != 0x434e || rd16(b + ndp + 2) != 0x304d) {
++		goto drop;
++	}
++	uint32_t ndplen = rd16(b + ndp + 4);
++	for (uint32_t e = ndp + 8; e + 4 <= ndp + ndplen && e + 4 <= len; e += 4) {
++		uint32_t idx = rd16(b + e), dlen = rd16(b + e + 2);
++		if (idx == 0 || dlen == 0) {
++			break;
++		}
++		if (idx + dlen <= len) {
++			ud_rx_frame(b + idx, dlen);
++		}
++	}
++	return;
++drop:
++	if (bad++ < 8) {
++		printf("SWEET USB: bad NTB len %u: %02x%02x%02x%02x\n", len, b[0], b[1], b[2], b[3]);
++	}
++}
++
++static void
++ud_rx_done(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_RX);
++	ud_sync(UD_TRB_RX, 16);
++	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
++	ud_sync(UD_RX, UD_FRAME_MAX);
++	if (ud_ncm) {
++		ud_rx_ntb((const uint8_t *)(ud.dma + UD_RX), len);
++	} else {
++		ud_rx_frame((const uint8_t *)(ud.dma + UD_RX), len);
++	}
+ 	ud_rx_arm();
+ }
+ 
+@@ -567,6 +706,29 @@ ud_tx_kick_locked(void)
+ 			mbuf_freem(m);
+ 			continue;
+ 		}
++		if (ud_ncm) {
++			/* NTH16 at 0, NDP16 at 12 (one entry + terminator), datagram at 32;
++			 * at 36 if the block would end on a 512-byte boundary (no ZLP needed). */
++			uint8_t *b = (uint8_t *)(ud.dma + UD_TX);
++			uint32_t off = ((32 + len) % 512) == 0 ? 36 : 32;
++			bzero(b, off);
++			le32(b, 0x484d434e);                    /* "NCMH" */
++			le16(b + 4, 12);
++			le16(b + 6, ud_ntb_seq++);
++			le16(b + 8, off + (uint32_t)len);
++			le16(b + 10, 12);
++			le32(b + 12, 0x304d434e);               /* "NCM0" */
++			le16(b + 16, 16);
++			le16(b + 20, off);
++			le16(b + 22, (uint32_t)len);
++			mbuf_copydata(m, 0, len, b + off);
++			mbuf_freem(m);
++			len += off;
++			ud.tx_busy = true;
++			ud.tx_frames++;
++			ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, (uint32_t)len, TRBCTL_NORMAL);
++			continue;
++		}
+ 		mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX));
+ 		mbuf_freem(m);
+ 		/* A frame of a multiple of 512 bytes would need a zero-length
+@@ -731,6 +893,13 @@ ud_event(uint32_t ev)
+ 		lck_mtx_unlock(ud.lock);
+ 		return;
+ 	}
++	if (ep == EP_INT && type == 1) {
++		if (ud_notify_pending) {
++			ud_notify_pending = false;
++			ud_notify_connected();
++		}
++		return;
++	}
+ 	if (ep > 1) {
+ 		return;
+ 	}
+@@ -845,6 +1014,10 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	thread_t thread;
+ 
+ 	ud.dwc = dwc;
++	int ncm = 1;
++	PE_parse_boot_argn("sweetusbncm", &ncm, sizeof(ncm));
++	ud_ncm = ncm != 0;
++	printf("SWEET USB: function %s\n", ud_ncm ? "CDC-NCM" : "CDC-ECM");
+ 	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SWEET USB: no DMA memory\n");
