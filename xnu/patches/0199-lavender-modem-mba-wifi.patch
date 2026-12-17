@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..cbb6400 100644
+index 821c3a5..939ea49 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2746,7 +2746,7 @@ index 821c3a5..cbb6400 100644
  #define WLFW_MSA_SIZE       0x00100000u
  #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
  #define WLFW_SEG            6144                /* QMI_WLFW_MAX_DATA_SIZE_V01 */
-@@ -3456,9 +3241,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3456,11 +3241,11 @@ wlfw_rx(const uint8_t *d, uint32_t len)
   *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
   *    each BSS seen is logged once, its BSSID masked.
   */
@@ -2757,8 +2757,11 @@ index 821c3a5..cbb6400 100644
 +#define SMMU_SIZE           0x00040000u
 +#define WLAN_SID            0x1A00
  #define WLAN_SID_MASK       0x1
- #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
+-#define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
++#define CB_CLONE_CBAR       0x0001f000u         /* type 1 S1_TRANS_S2_BYPASS, S1_MEMATTR WB */
  #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
+ #define CB_CLONE_SCTLR      0x000000e0u         /* CFCFG|CFIE|CFRE, M=0: no translation */
+ 
 @@ -3486,9 +3271,32 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
  	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
  }
@@ -2808,29 +2811,24 @@ index 821c3a5..cbb6400 100644
  		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
  			slot = i;                           /* already there: reuse */
  		} else if ((smr >> 31) == 0 && slot == ~0u) {
-@@ -3513,47 +3327,41 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3513,6 +3327,13 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  			used |= 1ull << (s2cr & 0x3F);
  		}
  	}
--	for (uint32_t i = 4; i < ncb && i < 64; i++) {  /* keep clear of the loader's cb0..3 */
--		if ((used & (1ull << i)) == 0) {
--			cb = i;
--			break;
--		}
--	}
--	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > SMMU_SIZE) {
--		LOG("smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
-+	(void)cb; (void)used; (void)psize; (void)npage;
 +	/*
-+	 * Boot 83: writes to a context bank stalled the bus. icnss has
-+	 * qcom,smmu-s1-bypass, so give the WLAN stream S2CR type 1 (bypass, no
-+	 * context bank): only the SMR/S2CR table is written (boot 84).
++	 * Boot 84/85: S2CR TYPE does not take "bypass" (reads back 2, fault), and the
++	 * sTLBGSYNC store stalls. Linux (icnss, qcom,smmu-s1-bypass) uses a context bank
++	 * with SCTLR.M=0 and CBAR S1_TRANS_S2_BYPASS, and no TLB sync on attach. With
++	 * M=0 the TTBR/TCR/MAIR are unused, so only CBA2R, CBAR, SCTLR are written,
++	 * then S2CR (translate, this bank) and SMR valid last (boot 86).
 +	 */
-+	if (slot == ~0u) {
-+		LOG("smmu: no free SMR");
+ 	for (uint32_t i = 4; i < ncb && i < 64; i++) {  /* keep clear of the loader's cb0..3 */
+ 		if ((used & (1ull << i)) == 0) {
+ 			cb = i;
+@@ -3524,36 +3345,42 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  		return false;
  	}
--	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+ 	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
 -	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
 -	w32(cbp, 0x20, 0);                          /* TTBR0 */
 -	w32(cbp, 0x24, 0);
@@ -2838,13 +2836,23 @@ index 821c3a5..cbb6400 100644
 -	w32(cbp, 0x10, 0);                          /* TCR2 */
 -	w32(cbp, 0x38, 0);                          /* MAIR */
 -	w32(cbp, 0x3C, 0);
--	w32(gr1, 0x800 + 4 * cb, CB_CLONE_CBA2R);
++	LOG("smmu: SMR%u, CB%u at +0x%llx: CBAR %08x SCTLR %08x FSR %08x", slot, cb,
++	    (unsigned long long)(cbp - s), r32(gr1, 0x000 + 4 * cb), r32(cbp, 0x0), r32(cbp, 0x58));
++	IOSleep(20);
++	LOG("smmu: write GR1 CBA2R%u", cb);
++	IOSleep(20);
+ 	w32(gr1, 0x800 + 4 * cb, CB_CLONE_CBA2R);
 -	w32(gr1, 0x000 + 4 * cb, CB_CLONE_CBAR);
 -	w32(cbp, 0x0, CB_CLONE_SCTLR);              /* SCTLR last */
--	w32(s, 0xC00 + 4 * slot, cb);               /* S2CR: type 0 (translate), this bank */
-+	LOG("smmu: write S2CR%u bypass", slot);
++	LOG("smmu: write GR1 CBAR%u", cb);
 +	IOSleep(20);
-+	w32(s, 0xC00 + 4 * slot, 1u << 16);        /* S2CR: type 1 bypass */
++	w32(gr1, 0x000 + 4 * cb, CB_CLONE_CBAR | (3u << 8));   /* + BPSHCFG NSH, as Linux */
++	LOG("smmu: write CB%u SCTLR", cb);
++	IOSleep(20);
++	w32(cbp, 0x0, CB_CLONE_SCTLR);
++	LOG("smmu: write S2CR%u -> CB%u", slot, cb);
++	IOSleep(20);
+ 	w32(s, 0xC00 + 4 * slot, cb);               /* S2CR: type 0 (translate), this bank */
 +	LOG("smmu: write SMR%u valid", slot);
 +	IOSleep(20);
  	w32(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid);   /* SMR valid last */
@@ -2853,17 +2861,16 @@ index 821c3a5..cbb6400 100644
 -	for (n = 0; n < 100000 && (r32(s, 0x74) & 1) != 0; n++) {
 -		IODelay(1);
 -	}
-+	/* boot 84 stalled at the sTLBGSYNC store; Linux does no TLB sync on attach (boot 85) */
-+	LOG("smmu: read back SMR%u/S2CR%u", slot, slot);
++	LOG("smmu: read back");
 +	IOSleep(20);
  	smr = r32(s, 0x800 + 4 * slot);
  	s2cr = r32(s, 0xC00 + 4 * slot);
 -	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
 -	LOG("smmu: %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s", name, sid, mask, cb,
 -	    slot, smr, s2cr, r32(cbp, 0x0), ok ? "OK" : "NOT as written");
-+	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 1;
-+	LOG("smmu: %s bypass (sid %x mask %x) SMR%u: SMR %08x S2CR %08x -> %s", name, sid, mask,
-+	    slot, smr, s2cr, ok ? "OK" : "NOT as written");
++	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0xFF) == cb;
++	LOG("smmu: %s S1-bypass CB%u SMR%u: SMR %08x S2CR %08x CBAR %08x CBA2R %08x SCTLR %08x -> %s", name, cb, slot,
++	    smr, s2cr, r32(gr1, 0x000 + 4 * cb), r32(gr1, 0x800 + 4 * cb), r32(cbp, 0x0), ok ? "OK" : "NOT as written");
 +	IOSleep(20);
 +	LOG("smmu: sGFSR %08x", r32(s, 0x48));
  	return ok;
@@ -2880,7 +2887,7 @@ index 821c3a5..cbb6400 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -5943,17 +5751,47 @@ svc_announce(void)
+@@ -5943,17 +5770,47 @@ svc_announce(void)
  		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
  		{ 4096, 1,     PORT_TFTP },             /* tftp */
  		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
@@ -2930,7 +2937,7 @@ index 821c3a5..cbb6400 100644
  	if (dst_port == PORT_TFTP) {
  		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
  			tftp_request(src_node, src_port, data, len);
-@@ -5990,6 +5828,8 @@ svc_summary(void)
+@@ -5990,6 +5847,8 @@ svc_summary(void)
  	LOG("WLFW: %s%s", w_step, w_fw_ready ? " (firmware ready)" : "");
  	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
  	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
@@ -2939,7 +2946,7 @@ index 821c3a5..cbb6400 100644
  }
  
  /*
-@@ -6057,6 +5897,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +5916,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -2948,7 +2955,7 @@ index 821c3a5..cbb6400 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +5922,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +5941,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3214,7 +3221,7 @@ index 821c3a5..cbb6400 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6190,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6209,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3238,7 +3245,7 @@ index 821c3a5..cbb6400 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6209,38 @@ modem_boot(void)
+@@ -6106,19 +6228,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3283,7 +3290,7 @@ index 821c3a5..cbb6400 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6250,87 @@ modem_boot(void)
+@@ -6128,73 +6269,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -3416,7 +3423,7 @@ index 821c3a5..cbb6400 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6340,7 @@ modem_boot(void)
+@@ -6204,7 +6359,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3425,7 +3432,7 @@ index 821c3a5..cbb6400 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6348,46 @@ modem_boot(void)
+@@ -6212,21 +6367,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();

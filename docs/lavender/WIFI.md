@@ -195,6 +195,17 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Linux (arm_smmu_write_sme) writes S2CR then SMR on attach and does no TLB sync
   for it. Next: drop the TLB sync and read back SMR0/S2CR0.
 
+## Boot 85 (2026-12-18, no TLB sync, CI 50168704434)
+
+- No stall: S2CR0/SMR0 written and read back. Before: every S2CRn = 000200ff
+  (type 2 fault, CBNDX ff), SMRs invalid. After writing S2CR0 = 00010000 (bypass):
+  reads 00020000, so CBNDX took the write but TYPE stayed fault. sGFSR 0.
+  This SMMU (or the hypervisor in front of it) does not allow S2CR bypass;
+  wifi stayed off. Modem up as in boot 81, 44 services, no FATAL; reboot command ok.
+- So boot 83 probably stalled at the same TLB sync too: pstore drops lines.
+- Next (boot 86): Linux's way: context bank with SCTLR.M=0, CBAR S1_TRANS_S2_BYPASS
+  (+BPSHCFG NSH), CBA2R VA64; S2CR translate to that bank; no TTBR/TCR/MAIR, no TLB sync.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
