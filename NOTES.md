@@ -21,7 +21,7 @@
 - 0186 (CI 50003757809), boot 71: REGISTER_LISTENER answered (result 0): **msm/adsp/audio_pd UP (0x1fffffff)**, root_pd UP. The audio PD is running, yet the AFE is still silent (same sequence at 15 s).
 - 0187 (CI 50005624978), boot 72: ASM_STREAM_CMD_CLOSE (ports 0x0101) on apr_audio_svc and apr_apps2, and ADM_CMD_DEVICE_CLOSE_V5, were all taken and **none answered**. So the whole audio PD is silent to us although servreg says it is UP; only AVCS (root PD) answers.
 - Android boot 2 (same ROM): the ADSP loads into 0x92a00000-0x94800000 (same as ours). fastrpc assigns its remote heap (heap_vmid 33) at 4.8 s. PDR register at 9.506 s, ASM close answered (EFAILED) at 9.745 s. msm_apr_debug (packet trace) is read-only for Magisk root (SELinux).
-- 0188 (in test): the apps->ADSP SMP2P item gets Android's three entries (DT smp2pgpio-*-2-out): "master-kernel" 0, "smp2p" 0, "sleepstate" 1 (apps awake, smp2p_sleepstate.c). Guess: without "sleepstate" the ADSP treats apps as asleep and holds non-urgent (audio PD) packets.
+- 0188 (CI 50007812182), boot 73: the SMP2P 429 item now holds master-kernel 0, smp2p 0, sleepstate 1. **No change**: audio_pd UP, AFE/ASM/ADM still silent, AVCS answers. Next idea: capture Android's real APR/GLINK traffic (needs SELinux permissive for msm_apr_debug, the user's call) and diff it against ours.
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
