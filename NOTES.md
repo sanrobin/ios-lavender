@@ -37,6 +37,7 @@
   - VERSION 1 features 0 both ways; the RPM opens rpm_requests (rcid 2) and glink_ssr (rcid 3, not answered yet); our OPEN acked.
   - Acks (v0): {0x00716572, req_len 12, "msg#" 0x2367736d, 4, msg_id} = success. XO clk0 Enab 1 ok; vdd_cx rwlc swen 1 / ma 100 / vlvl 384 ok.
   - **Audio unchanged**: votes held from before auth_and_reset through the whole test; AFE/ASM/ADM still silent, PDR UP. The proxy-vote theory is ruled out. The RPM client (rpm_vote/rpm_req in sweet_usb.c) is reusable for Wi-Fi regulators.
+- 0191 (in test): SSCTL like Android's subsystem_restart send_sysmon_notif(): at t=11 s, to the ADSP SSCTL server (QMI 0x2b, v2, instance 0x14 = QRTR instance 0x1402), SUBSYS_EVENT_REQ 0x23 {0x01 name, 0x02 event, 0x10 evt_driven FORCED 0} for "modem" and "cdsp" AFTER_POWERUP (1); responses logged as "SWEET SSCTL". Plain SSCTL connect sends nothing on msm (sysmon-qmi.c), so these events are the whole handshake.
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
