@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..1bf262e 100644
+index 821c3a5..962d727 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2808,38 +2808,63 @@ index 821c3a5..1bf262e 100644
  		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
  			slot = i;                           /* already there: reuse */
  		} else if ((smr >> 31) == 0 && slot == ~0u) {
-@@ -3524,18 +3338,30 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3513,29 +3327,24 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ 			used |= 1ull << (s2cr & 0x3F);
+ 		}
+ 	}
+-	for (uint32_t i = 4; i < ncb && i < 64; i++) {  /* keep clear of the loader's cb0..3 */
+-		if ((used & (1ull << i)) == 0) {
+-			cb = i;
+-			break;
+-		}
+-	}
+-	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > SMMU_SIZE) {
+-		LOG("smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
++	(void)cb; (void)used; (void)psize; (void)npage;
++	/*
++	 * Boot 83: writes to a context bank stalled the bus. icnss has
++	 * qcom,smmu-s1-bypass, so give the WLAN stream S2CR type 1 (bypass, no
++	 * context bank): only the SMR/S2CR table is written (boot 84).
++	 */
++	if (slot == ~0u) {
++		LOG("smmu: no free SMR");
  		return false;
  	}
- 	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
-+	LOG("smmu: slot SMR%u, CB%u at +0x%llx; write CB FSR", slot, cb, (unsigned long long)(cbp - s));
+-	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+-	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
+-	w32(cbp, 0x20, 0);                          /* TTBR0 */
+-	w32(cbp, 0x24, 0);
+-	w32(cbp, 0x30, 0);                          /* TCR */
+-	w32(cbp, 0x10, 0);                          /* TCR2 */
+-	w32(cbp, 0x38, 0);                          /* MAIR */
+-	w32(cbp, 0x3C, 0);
+-	w32(gr1, 0x800 + 4 * cb, CB_CLONE_CBA2R);
+-	w32(gr1, 0x000 + 4 * cb, CB_CLONE_CBAR);
+-	w32(cbp, 0x0, CB_CLONE_SCTLR);              /* SCTLR last */
+-	w32(s, 0xC00 + 4 * slot, cb);               /* S2CR: type 0 (translate), this bank */
++	LOG("smmu: write S2CR%u bypass", slot);
 +	IOSleep(20);
- 	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
-+	LOG("smmu: write CB TTBR0/TCR/TCR2/MAIR");
++	w32(s, 0xC00 + 4 * slot, 1u << 16);        /* S2CR: type 1 bypass */
++	LOG("smmu: write SMR%u valid", slot);
 +	IOSleep(20);
- 	w32(cbp, 0x20, 0);                          /* TTBR0 */
- 	w32(cbp, 0x24, 0);
- 	w32(cbp, 0x30, 0);                          /* TCR */
- 	w32(cbp, 0x10, 0);                          /* TCR2 */
- 	w32(cbp, 0x38, 0);                          /* MAIR */
- 	w32(cbp, 0x3C, 0);
-+	LOG("smmu: write GR1 CBA2R/CBAR");
-+	IOSleep(20);
- 	w32(gr1, 0x800 + 4 * cb, CB_CLONE_CBA2R);
- 	w32(gr1, 0x000 + 4 * cb, CB_CLONE_CBAR);
-+	LOG("smmu: write CB SCTLR");
-+	IOSleep(20);
- 	w32(cbp, 0x0, CB_CLONE_SCTLR);              /* SCTLR last */
-+	LOG("smmu: write S2CR%u / SMR%u", slot, slot);
-+	IOSleep(20);
- 	w32(s, 0xC00 + 4 * slot, cb);               /* S2CR: type 0 (translate), this bank */
  	w32(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid);   /* SMR valid last */
 +	LOG("smmu: TLB sync");
 +	IOSleep(20);
  	w32(s, 0x70, 0);                            /* sTLBGSYNC */
  	uint32_t n;
  	for (n = 0; n < 100000 && (r32(s, 0x74) & 1) != 0; n++) {
-@@ -3551,9 +3377,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3543,17 +3352,18 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ 	}
+ 	smr = r32(s, 0x800 + 4 * slot);
+ 	s2cr = r32(s, 0xC00 + 4 * slot);
+-	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
+-	LOG("smmu: %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s", name, sid, mask, cb,
+-	    slot, smr, s2cr, r32(cbp, 0x0), ok ? "OK" : "NOT as written");
++	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 1;
++	LOG("smmu: %s bypass (sid %x mask %x) SMR%u: SMR %08x S2CR %08x sGFSR %08x -> %s", name, sid, mask,
++	    slot, smr, s2cr, r32(s, 0x48), ok ? "OK" : "NOT as written");
+ 	return ok;
+ }
  
  /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
  
@@ -2852,7 +2877,7 @@ index 821c3a5..1bf262e 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -5943,17 +5770,47 @@ svc_announce(void)
+@@ -5943,17 +5753,47 @@ svc_announce(void)
  		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
  		{ 4096, 1,     PORT_TFTP },             /* tftp */
  		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
@@ -2902,7 +2927,7 @@ index 821c3a5..1bf262e 100644
  	if (dst_port == PORT_TFTP) {
  		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
  			tftp_request(src_node, src_port, data, len);
-@@ -5990,6 +5847,8 @@ svc_summary(void)
+@@ -5990,6 +5830,8 @@ svc_summary(void)
  	LOG("WLFW: %s%s", w_step, w_fw_ready ? " (firmware ready)" : "");
  	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
  	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
@@ -2911,7 +2936,7 @@ index 821c3a5..1bf262e 100644
  }
  
  /*
-@@ -6057,6 +5916,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +5899,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -2920,7 +2945,7 @@ index 821c3a5..1bf262e 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +5941,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +5924,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3186,7 +3211,7 @@ index 821c3a5..1bf262e 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6209,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6192,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3210,7 +3235,7 @@ index 821c3a5..1bf262e 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6228,38 @@ modem_boot(void)
+@@ -6106,19 +6211,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3255,7 +3280,7 @@ index 821c3a5..1bf262e 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6269,87 @@ modem_boot(void)
+@@ -6128,73 +6252,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -3264,13 +3289,13 @@ index 821c3a5..1bf262e 100644
 -			}
 -			if (!loadable(&ph[i])) {
 -				continue;
+-			}
+-			if (ph[i].p_flags & MDT_RELOCATABLE) {
+-				relocate = true;
 +			if (loadable(&ph[i])) {
 +				min_a = MIN(min_a, ph[i].p_paddr);
 +				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  			}
--			if (ph[i].p_flags & MDT_RELOCATABLE) {
--				relocate = true;
--			}
 -			min_a = MIN(min_a, ph[i].p_paddr);
 -			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  		}
@@ -3353,9 +3378,9 @@ index 821c3a5..1bf262e 100644
 +			LOG("mba: MBA status %d", st);
 +			rmb_log("mba");
 +			goto halt;
- 		}
++		}
 +		LOG("mba: running (PBL 1, MBA %d)", st);
- 
++
 +		/* 3. pil_msa_auth_modem_mdt */
 +		w32(rmb, RMB_PMI_CODE_LENGTH, 0);
 +		w32(rmb, RMB_PMI_META_DATA, (uint32_t)(MBA_PA + MBA_META_OFF));
@@ -3364,9 +3389,9 @@ index 821c3a5..1bf262e 100644
 +			LOG("mba: metadata not accepted, status %d", st);
 +			rmb_log("meta");
 +			goto halt;
-+		}
+ 		}
 +		LOG("mba: metadata authenticated");
-+
+ 
 +		/* 4. pil_boot: carveout to HLOS+MSA, segments with verify_blob, reclaim to MSA */
 +		if (scm_assign_from(min_a, region, hlos, 1, both, both_perm, 2) != 0) {
 +			goto halt;
@@ -3388,7 +3413,7 @@ index 821c3a5..1bf262e 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6359,7 @@ modem_boot(void)
+@@ -6204,7 +6342,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3397,7 +3422,7 @@ index 821c3a5..1bf262e 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6367,46 @@ modem_boot(void)
+@@ -6212,21 +6350,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
