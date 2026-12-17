@@ -13,7 +13,12 @@
 - The audio buffers will need the LPASS Q6 SMMU (0x5100000, msm-audio-ion iommus SID 1, smmu-version 2): next after the AFE answers.
 - 0182 (CI 49989849839), boot 67: GET_STATE answered every second for 60 s, **always state 1** (never 5). AFE/ASM/ADM got no answer to opcode 0 or to the AFE sequence (all packets taken). Only the core service answers.
 - 0183 (CI 49991600193), boot 68: GDSC vote 0x7d034 went 0x1 -> 0x80000000 (PWR_ON), SMMU clock vote on, LPASS SMMU sCR0 0x00200626 IDR0 0x4801680d IDR1 0x4000800e. AFE **still silent**; the state stays 1. So the SMMU power was not the cause (the votes stay in).
-- 0184 (in test): opens the ADSP's IPCRTR channel (QRTR over GLINK, lcid 2), exchanges HELLO (apps node 1), answers NEW_LOOKUP with the end-of-list NEW_SERVER, and logs the ADSP's NEW_SERVER / lookups / data. GLINK RX_DONE, intent and grant handling is now per channel.
+- 0184 (CI 49993854471), boot 69 (the first run pinged 192.169.7.2 because of a sed slip in the runner; iOS and USB were fine and the watchdog returned the phone to recovery; rerun ok):
+  - QRTR works: IPCRTR opened, the ADSP is node 5 and sent HELLO, we replied HELLO.
+  - The ADSP announced 13 servers (service/instance/port): 0x42/0x4a01/3, 0x107/1/47, 0x108/1/48, 0x2b/0x1402/6 (SSCTL, matches DT ssctl-instance-id 0x14), 0xf/0x801/2, 0xf/0x901/9, 0xf/1/45, 0x132/1/44, 0x33/0x501/7, 0x33/0xc01/11, 0x18/0x101/8, 0x118/0xa02/43, 0x301/1/49.
+  - The ADSP sent **no NEW_LOOKUP**: it does not wait on any apps service.
+  - The AFE is still silent; the state stays 1.
+- Not the cause so far: timing (15 s+), the SMMU power, QRTR. Untested: the "glink_ssr" / "apr_apps2" channels, the APR header details for the AFE, and AFE needing state 5 (dynamic modules over FastRPC).
 
 ### MILESTONE boot 65: APR works, the ADSP audio core answers (Claude, 2026-12-17)
 
