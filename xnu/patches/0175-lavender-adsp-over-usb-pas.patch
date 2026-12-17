@@ -1,9 +1,9 @@
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
-index 0d646e1..8fd1ba8 100644
+index da4774a..ff843da 100644
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
-@@ -973,6 +973,214 @@ extern uint64_t sweet_log_position(void);
- static void
+@@ -972,6 +972,214 @@ extern uint64_t sweet_log_position(void);
+ 
  extern void sweet_wdt_request(int reason);
  
 +/*
@@ -217,7 +217,7 @@ index 0d646e1..8fd1ba8 100644
  /*
   * 0174: commands from the PC, UDP to 192.168.7.2:5141 (tools/sweet-cmd.py):
   * "SWEET reboot recovery", "SWEET reboot bootloader" (Silver 0 resets with
-@@ -1141,6 +1349,9 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+@@ -1140,6 +1348,9 @@ sweet_usb_gadget_start(vm_offset_t dwc)
  	}
  	int livelog = 1;
  	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
