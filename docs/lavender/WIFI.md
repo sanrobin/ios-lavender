@@ -133,6 +133,17 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Fix in test: the three modem servers announced from the apps node; every message
   taken and logged (cmd codes), nothing sent back.
 
+## Boot 81 (2026-12-17): the modem stays up
+
+- Diag servers announced; the modem connected to MODEM_CNTL (from node 0 port 0x1b)
+  at 166 ms and sent 40 control messages (7068 B): FEATURE (8) 7 bytes,
+  NUM_PRESETS (12), DCI_HANDSHAKE (28), then REG (1) command registrations.
+  DATA/DCI: nothing. Nothing was sent back.
+- **No FATAL for the whole run (~5 min, until the reboot-to-recovery command).**
+  WLFW up at 795 ms, same answers as boot 80; tftp mcfg reads at 7.6 s.
+- Next: `modem=1 wifi=1`. Before it, vote the anoc2 SMMU's RPM clock
+  (risk 1 below) with lavender_rpm_req().
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
