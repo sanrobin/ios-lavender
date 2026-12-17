@@ -1,0 +1,55 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index c03dd18..52162cc 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -34,7 +34,16 @@
+ #include <net/kpi_protocol.h>
+ #include <netinet/in.h>
+ 
+-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/*
++ * 0176: large regions. ml_io_map carves from io_submap, only 8 MB
++ * (osfmk/arm/io_map.c IO_MAP_SIZE) and KMA_NOFAIL: the 30 MB ADSP region
++ * panicked boots 59/60. ml_io_map_unmappable maps from kernel_map instead.
++ */
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
++#ifndef VM_WIMG_IO
++#define VM_WIMG_IO      0x7             /* osfmk/arm/memory_types.h */
++#endif
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -1019,11 +1028,19 @@ adsp_scm(uint32_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, u
+ 	return x0;
+ }
+ 
++/* 0176: the SD log is flushed every 2 s; give each step a chance to reach it */
++static void
++adsp_step(const char *what)
++{
++	printf("SWEET ADSP: %s\n", what);
++	delay(2500 * 1000);
++}
++
+ static int
+ adsp_setup(void)
+ {
+ 	if (adsp.mdt == 0) {
+-		printf("SWEET ADSP: allocating metadata buffer\n");
++		adsp_step("allocating metadata buffer");
+ 		if (kmem_alloc_contig(kernel_map, &adsp.mdt, ADSP_MDT_MAX, PAGE_MASK, 0, 0,
+ 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 			adsp.mdt = 0;
+@@ -1034,8 +1051,9 @@ adsp_setup(void)
+ 		printf("SWEET ADSP: metadata buffer at pa 0x%llx\n", adsp.mdt_pa);
+ 	}
+ 	if (adsp.va == 0) {
+-		printf("SWEET ADSP: mapping region 0x%x + 0x%x\n", ADSP_PA, ADSP_SIZE);
+-		if ((adsp.va = ml_io_map(ADSP_PA, ADSP_SIZE)) == 0) {
++		printf("SWEET ADSP: metadata ok; mapping region 0x%x + 0x%x from kernel_map\n", ADSP_PA, ADSP_SIZE);
++		adsp_step("mapping");
++		if ((adsp.va = ml_io_map_unmappable(ADSP_PA, ADSP_SIZE, VM_WIMG_IO)) == 0) {
+ 			return ENOMEM;
+ 		}
+ 		printf("SWEET ADSP: region mapped at va 0x%lx\n", (unsigned long)adsp.va);
