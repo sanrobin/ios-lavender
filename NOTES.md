@@ -2,6 +2,15 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 52-54: Gold clock 1113 -> 1401 -> 1747 MHz (Claude, 2026-12-17)
+
+- 0169 (CI 49871056717; first run 49869387939 failed: IODelay undeclared in a BSD file, now spin_us).
+- Boot 52 goldmhz=1113: `gold -> perf pll L 58 (1113 MHz): pll status 0x00010000, rcg cfg 0x301`, measured 1113 MHz, no errors. User: faster.
+- Boot 53 goldmhz=1401: L 73, measured 1401 MHz, no errors. User: even faster.
+- Boot 54 goldmhz=1747: user: even faster, no crash reported (SD log not pulled: adb did not see the device).
+- Standard cmdline from now on: boot 35's plus `cpus=4 goldmhz=1747` (boot54.img, kernel 0169, Silver helpers on by default). Above 1747.2 MHz needs a voltage raise (ceiling 908 mV for 1958/2150 MHz) via CPRh/OSM or the SMPS; not done.
+- User note: iOS reports 26 GB capacity, 12.27 GB free: iosroot is 0x3000000 sectors (24 GiB) of the 64 GB card. Growing it means a GPT change on the microSD: ask first.
+
 ### Boots 48-51: voltage reads; Gold clock plan (Claude, 2026-12-16)
 
 - Boot 48 cpuvolt=1: perf OSM (0x179c2000) disabled (enable 0), LUT empty; Gold 600 MHz. No panic.
