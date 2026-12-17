@@ -2,6 +2,17 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
+
+- Speaker hardware (lavender DT + LineageOS lineage-20 lavender kernel, CONFIG_SND_SOC_MAX98937=y): MAX98937 smart amp at I2C 0x3a on BLSP2 QUP2 (0x0c1b6000, gpio22/23 function 3), reset gpio77, fed by PRI_MI2S (gpio12-15), AFE port 0x1000, SoC is I2S master. The PM660L analog codec is for the earpiece and headset only.
+- 0181 (CI 49987818724), boot 66:
+  - BLSP2 clocks came on and the I2C reads worked. REV_ID 0x0600 reads 0x43 (MAX98937), 0x01ff reads 0.
+  - gpio77 was low (amp held in reset); we released it.
+  - The MI2S pins were muxed.
+  - AFE clock set, I2S config, DEVICE_START, DEVICE_STOP and clock off were all taken by the ADSP (RX_DONE_W_REUSE each time), but **none was answered**: no APR_BASIC_RSP. Core GET_STATE and GET_VERSIONS were answered. iOS stayed up.
+- The audio buffers will need the LPASS Q6 SMMU (0x5100000, msm-audio-ion iommus SID 1, smmu-version 2): next after the AFE answers.
+- 0182 (in test): polls GET_STATE every 1 s (state 5 = all modules loaded), probes the AFE, ASM and ADM services with opcode 0, then runs the AFE sequence at state 5 or 15 s after the service list.
+
 ### MILESTONE boot 65: APR works, the ADSP audio core answers (Claude, 2026-12-17)
 
 - Boot 64 (0179, CI 49983596327): GET_STATE was sent at link-up + 30 ms. The ADSP returned the intent (RX_DONE_W_REUSE) but sent no response for 60 s.

@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 7283412..b533984 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1287,6 +1287,16 @@ static void apr_handle(const uint8_t *d, uint32_t len);
+ #define AFE_CLK_PRI_MI2S_IBIT   0x100
+ static unsigned afe_step, afe_wait;
+ static bool afe_rsp, afe_go;
++/*
++ * 0182: boot 66: amp found (MAX98937 rev 0x43), but the ADSP took all 6 AFE packets
++ * (RX_DONE_W_REUSE) without any response. q6core: GET_STATE 1 = AVS up, 5 = all modules
++ * loaded (ADSP_MODULES_READY_AVS_STATE). Keep polling GET_STATE every 1 s and log changes;
++ * probe the AFE, ASM and ADM services with opcode 0 (expect an APR_BASIC_RSP error if the
++ * service is registered); start the AFE sequence at state 5 or 15 s after the service list.
++ */
++static bool apr_vers;
++static uint32_t apr_last_state;
++static unsigned apr_vers_t, apr_poll_n;
+ static void afe_tick(void);
+ static uint32_t afe_status[8];
+ 
+@@ -1650,6 +1660,21 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 			apr_state_tries++;
+ 			apr_send(AVCS_GET_STATE, apr_state_tries, NULL, 0);
+ 		}
++		if (apr_vers && apr_vers_t == 0) {
++			apr_vers_t = t;
++		}
++		if (apr_vers && (t % 100) == 0 && apr_poll_n < 60) {
++			apr_poll_n++;
++			apr_send(AVCS_GET_STATE, 3000 + apr_poll_n, NULL, 0);
++		}
++		if (apr_vers && !afe_go && (apr_last_state == 5 || t - apr_vers_t >= 1500)) {
++			static const uint8_t svcs[3] = { APR_SVC_AFE, 7, 8 };
++			printf("SWEET AFE: t=%u ms, AVCS state %u: probing AFE/ASM/ADM with opcode 0\n", t * 10, apr_last_state);
++			for (int i = 0; i < 3; i++) {
++				apr_send_svc(svcs[i], 0, 4000 + svcs[i], NULL, 0);
++			}
++			afe_go = true;
++		}
+ 		afe_tick();
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+@@ -1737,9 +1762,12 @@ apr_handle(const uint8_t *d, uint32_t len)
+ 	    psz, hl, d[5], d[4], d[9], d[8], plen);
+ 	if (opcode == AVCS_GET_STATE_RSP && plen >= 4) {
+ 		memcpy(w, pl, 4);
+-		printf("SWEET ADSP: AVCS state %u (%s) after %u tries\n", w[0], w[0] == 1 ? "ready" : "not ready",
+-		    apr_state_tries);
+-		if (w[0] == 1 && !apr_state_rx) {
++		if (token < 3000 || w[0] != apr_last_state) {
++			printf("SWEET ADSP: AVCS state %u (%s) token %u after %u tries\n", w[0],
++			    w[0] == 5 ? "modules ready" : w[0] ? "ready" : "not ready", token, apr_state_tries);
++		}
++		apr_last_state = w[0];
++		if (w[0] != 0 && !apr_state_rx) {
+ 			apr_state_rx = true;
+ 			apr_send(AVCS_GET_VERSIONS, 1000, NULL, 0);
+ 		}
+@@ -1752,7 +1780,7 @@ apr_handle(const uint8_t *d, uint32_t len)
+ 			memcpy(w, pl + 8 + 8 * i, 8);
+ 			printf("SWEET ADSP:   service 0x%08x version 0x%08x\n", w[0], w[1]);
+ 		}
+-		afe_go = true;                  /* start the AFE sequence from the link loop */
++		apr_vers = true;                /* the link loop polls the state, then starts AFE */
+ 	} else if (opcode == APR_BASIC_RSP && plen >= 8) {
+ 		memcpy(w, pl, 8);
+ 		printf("SWEET ADSP: APR basic response: opcode 0x%08x status 0x%x\n", w[0], w[1]);
