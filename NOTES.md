@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 60: watchdog to recovery works; ADSP setup still kills the kernel (Claude, 2026-12-17)
+
+- boot60.img = kernel-0175b (CI 49967444272) + loader with the gen2 PON fix. The owner enabled adb in Android, then Claude ran `adb reboot bootloader` and the runner (tmp/auto60.sh) booted it at 10:05:08; USB networking came up at 10:05:30.
+- sweet-adsp.py sent the `setup` command (after reading the 7964-byte mdt, 20 LOAD segments). No reply, and the phone stopped answering. No `SWEET ADSP: allocating...` line reached the live log or the SD log (the last SD line was `firmware port 5142 open` plus normal userspace), so the kernel died inside adsp_setup or before its first printf was flushed. pstore is interleaved and unreadable.
+- Observed: the Silver watchdog rebooted the phone straight into RECOVERY (10:06:55, about 60 s after the hang). The gen2 PON subtype 0x04/0x05 fix works, and no buttons were needed.
+- Suspect (unconfirmed): `ml_io_map(0x92a00000, 0x1e00000)`, since the ml_io_map space is small (TopazModem maps large regions through IOMemoryDescriptor). Next kernel step, when the owner allows kernel changes: map the ADSP region in small windows or through IOMemoryDescriptor, and log before each step with a flush delay.
+
 ### Wi-Fi port, local only (Claude, 2026-12-17)
 
 - The owner asked for work on Wi-Fi while away, with no Wi-Fi code pushed. Everything is on the LOCAL branch `lavender-wifi`, commit 90e5dc0, no upstream; do not push it until the owner says so. Worktree: C:/Users/Phoenix/.claude/jobs/a992c1d8/tmp/wt (a job temp dir; the branch is in the main repo).
