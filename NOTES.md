@@ -2,6 +2,15 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### MILESTONE boot 63: GLINK link with the ADSP is up (Claude, 2026-12-17)
+
+- 0178 (CI 49981663810): our SMP2P item 429 and GLINK FIFO 479 were created (items u443 u478 u480 u429 u479).
+- 10 ms later the ADSP SMP2P 443 had 2 entries: "smp2p" = 0 and **"slave-kernel" = 0x6**.
+- GLINK: the ADSP sent VERSION 1 (features 0x7), we sent VERSION_ACK, and it sent VERSION_ACK (0x1): link up.
+- ADSP channel OPENs: glink_ssr (rcid 1), **apr_audio_svc (2)**, apr_apps2 (3), fastrpcglink-apps-dsp (4), IPCRTR (6). We acked and opened apr_audio_svc (lcid 1); the ADSP sent OPEN_ACK and 116 intents (64x128, 32x512, 16x1024, 4x4096). No TX_DATA: APR waits for the client. iOS stayed up; the USB recovery command worked.
+- The runner's SD-log pull raced recovery (0 bytes); pulling by hand worked. auto64.sh waits for mmcblk1.
+- 0179 (testing): APR on apr_audio_svc. Tracks the ADSP intents, sends AVCS_CMD_ADSP_EVENT_GET_STATE (0x1290C) then AVCS_GET_VERSIONS (0x12905), decodes the responses, and answers TX_DATA with RX_DONE_W_REUSE.
+
 ### Boot 62: what the ADSP publishes in SMEM (Claude, 2026-12-17)
 
 - 0177 (CI 49979583507): a read-only SMEM watch after auth_and_reset. Observed:
