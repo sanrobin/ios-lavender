@@ -194,8 +194,8 @@ __attribute__((noreturn)) static void reboot_to(uint32_t why, uint32_t reason)
 	uint64_t ch = spmi_chan(0, 0x08);			/* PM660 PON */
 	uint32_t sub = 0, old = 0;
 	if (ch && !spmi_rd(ch, 0x05, &sub) && !spmi_rd(ch, 0x8f, &old)) {
-		/* gen2 PON (subtype 0x08/0x09): reason in bits 7:1, older: 7:2 */
-		uint32_t gen2 = sub == 0x08 || sub == 0x09;
+		/* gen2 PON (subtype 0x04/0x05, Linux is_pon_gen2): reason in bits 7:1, older: 7:2 */
+		uint32_t gen2 = sub == 0x04 || sub == 0x05;
 		uint32_t v = gen2 ? ((old & 1u) | (reason << 1)) : ((old & 3u) | (reason << 2));
 		spmi_wr(ch, 0x8f, v);
 		box->wdt_state |= (uint64_t)(v & 0xff) << 16 << 16;	/* bits 32-39: value written */

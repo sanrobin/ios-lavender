@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
-index da4774a..ff843da 100644
+index da4774a..c03dd18 100644
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
-@@ -972,6 +972,214 @@ extern uint64_t sweet_log_position(void);
+@@ -972,6 +972,228 @@ extern uint64_t sweet_log_position(void);
  
  extern void sweet_wdt_request(int reason);
  
@@ -57,6 +57,7 @@ index da4774a..ff843da 100644
 +adsp_setup(void)
 +{
 +	if (adsp.mdt == 0) {
++		printf("SWEET ADSP: allocating metadata buffer\n");
 +		if (kmem_alloc_contig(kernel_map, &adsp.mdt, ADSP_MDT_MAX, PAGE_MASK, 0, 0,
 +		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +			adsp.mdt = 0;
@@ -64,9 +65,14 @@ index da4774a..ff843da 100644
 +		}
 +		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)adsp.mdt);
 +		adsp.mdt_pa = ptoa_64(pn);
++		printf("SWEET ADSP: metadata buffer at pa 0x%llx\n", adsp.mdt_pa);
 +	}
-+	if (adsp.va == 0 && (adsp.va = ml_io_map(ADSP_PA, ADSP_SIZE)) == 0) {
-+		return ENOMEM;
++	if (adsp.va == 0) {
++		printf("SWEET ADSP: mapping region 0x%x + 0x%x\n", ADSP_PA, ADSP_SIZE);
++		if ((adsp.va = ml_io_map(ADSP_PA, ADSP_SIZE)) == 0) {
++			return ENOMEM;
++		}
++		printf("SWEET ADSP: region mapped at va 0x%lx\n", (unsigned long)adsp.va);
 +	}
 +	return 0;
 +}
@@ -75,8 +81,8 @@ index da4774a..ff843da 100644
 +static int
 +adsp_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
 +{
-+	if (adsp_setup()) {
-+		return ENOMEM;
++	if (adsp.mdt == 0 || adsp.va == 0) {
++		return ENXIO;           /* "setup" first */
 +	}
 +	if (region == 1) {
 +		if (adsp.state != 0 || off > ADSP_MDT_MAX || len > ADSP_MDT_MAX - off) {
@@ -105,7 +111,11 @@ index da4774a..ff843da 100644
 +adsp_cmd(const char *c, char *out, size_t n)
 +{
 +	uint64_t rc, r1 = 0;
-+	if (strcmp(c, "status") == 0) {
++	if (strcmp(c, "setup") == 0) {
++		int e = adsp_setup();
++		snprintf(out, n, "setup %s: mdt pa 0x%llx, region va 0x%lx", e ? "FAILED" : "ok",
++		    adsp.mdt_pa, (unsigned long)adsp.va);
++	} else if (strcmp(c, "status") == 0) {
 +		snprintf(out, n, "state %d mdt %u bytes %llu", adsp.state, adsp.mdt_len, adsp.bytes);
 +	} else if (strcmp(c, "init") == 0) {
 +		if (adsp_setup() || adsp.mdt_len < 52 || adsp.state != 0) {
@@ -113,16 +123,19 @@ index da4774a..ff843da 100644
 +			return;
 +		}
 +		flush_dcache64((addr64_t)adsp.mdt_pa, ADSP_MDT_MAX, TRUE);
++		printf("SWEET ADSP: PAS init_image(1, 0x%llx), %u bytes\n", adsp.mdt_pa, adsp.mdt_len);
 +		rc = adsp_scm(SCM_FNID(2, 1), 2 | (2u << 6), ADSP_PAS, adsp.mdt_pa, 0, &r1);  /* SCM_ARGS(2, VAL, RW) */
 +		if (rc || r1) {
 +			snprintf(out, n, "init_image failed: rc %lld ret %lld", (long long)rc, (long long)r1);
 +			return;
 +		}
++		printf("SWEET ADSP: PAS mem_setup\n");
 +		rc = adsp_scm(SCM_FNID(2, 2), 3, ADSP_PAS, ADSP_PA, ADSP_SIZE, &r1);
 +		if (rc || r1) {
 +			snprintf(out, n, "init_image ok, mem_setup failed: rc %lld ret %lld", (long long)rc, (long long)r1);
 +			return;
 +		}
++		printf("SWEET ADSP: zeroing region\n");
 +		volatile uint64_t *d = (volatile uint64_t *)adsp.va;
 +		for (uint32_t i = 0; i < ADSP_SIZE / 8; i++) {
 +			d[i] = 0;
@@ -136,6 +149,7 @@ index da4774a..ff843da 100644
 +			return;
 +		}
 +		__asm__ volatile ("dsb sy" ::: "memory");
++		printf("SWEET ADSP: PAS auth_and_reset\n");
 +		rc = adsp_scm(SCM_FNID(2, 5), 1, ADSP_PAS, 0, 0, &r1);
 +		if (rc || r1) {
 +			snprintf(out, n, "auth_and_reset failed: rc %lld ret %lld (%llu bytes loaded)",
@@ -217,7 +231,7 @@ index da4774a..ff843da 100644
  /*
   * 0174: commands from the PC, UDP to 192.168.7.2:5141 (tools/sweet-cmd.py):
   * "SWEET reboot recovery", "SWEET reboot bootloader" (Silver 0 resets with
-@@ -1140,6 +1348,9 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+@@ -1140,6 +1362,9 @@ sweet_usb_gadget_start(vm_offset_t dwc)
  	}
  	int livelog = 1;
  	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
