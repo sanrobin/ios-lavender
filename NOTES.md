@@ -2,6 +2,11 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 56: USB device mode works on lavender (Claude, 2026-12-17)
+
+- Boot 56 (kernel 0171, as boot 55 with sweetusb=2): the Windows PC enumerates the phone: `Get-PnpDevice` -> `Sweet iOS (USB Ethernet)`, USB\VID_1209&PID_0001\0001, Status Error (no Windows driver for CDC-ECM). Sweet's gadget (0073-0077) works unchanged at the lavender addresses.
+- Open: networking from Windows. Options: CDC-NCM function (Windows 10/11 UsbNcm inbox driver), or usbipd-win into WSL with tools/sweet-usbnet.sh.
+
 ### Boot 55: battery works; USB state probe (Claude, 2026-12-17)
 
 - 0170 (battery, sweetbattery=3) + 0171 (USB probe at SDM660 addresses, called from sdp_init), CI 49955844363 (49955141348 cancelled). Boot 54 SD log (pulled later): measured 1747 MHz.
