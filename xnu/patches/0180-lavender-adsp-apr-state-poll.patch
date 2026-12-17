@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 8003fbe..f7a5718 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1252,6 +1252,12 @@ static unsigned gl_ri_n;
+ static bool gl_link_up, gl_remote_open, gl_open_acked, apr_started;
+ static uint8_t gl_rxbuf[4096];
+ static unsigned apr_tx, apr_rx;
++/*
++ * 0180: boot 64: the ADSP took GET_STATE at link-up + 20 ms (RX_DONE_W_REUSE) and never
++ * answered. Like q6core_is_adsp_ready, which polls: resend every 500 ms until a response.
++ */
++static bool apr_state_rx;
++static unsigned apr_state_tries;
+ 
+ static void apr_send(uint32_t opcode, uint32_t token, const void *payload, uint32_t plen);
+ static void apr_handle(const uint8_t *d, uint32_t len);
+@@ -1610,8 +1616,11 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 		}
+ 		if (!apr_started && gl_link_up && gl_remote_open && gl_open_acked && gl_ri_n > 0) {
+ 			apr_started = true;
+-			printf("SWEET ADSP: apr_audio_svc up (%u intents): APR AVCS_CMD_ADSP_EVENT_GET_STATE\n", gl_ri_n);
+-			apr_send(AVCS_GET_STATE, 1, NULL, 0);
++			printf("SWEET ADSP: apr_audio_svc up (%u intents) at t=%u ms: polling AVCS GET_STATE\n", gl_ri_n, t * 10);
++		}
++		if (apr_started && !apr_state_rx && (t % 50) == 0 && apr_state_tries < 100) {
++			apr_state_tries++;
++			apr_send(AVCS_GET_STATE, apr_state_tries, NULL, 0);
+ 		}
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+@@ -1693,8 +1702,12 @@ apr_handle(const uint8_t *d, uint32_t len)
+ 	    psz, hl, d[5], d[4], d[9], d[8], plen);
+ 	if (opcode == AVCS_GET_STATE_RSP && plen >= 4) {
+ 		memcpy(w, pl, 4);
+-		printf("SWEET ADSP: AVCS state %u (%s)\n", w[0], w[0] == 1 ? "ready" : "not ready");
+-		apr_send(AVCS_GET_VERSIONS, 2, NULL, 0);
++		printf("SWEET ADSP: AVCS state %u (%s) after %u tries\n", w[0], w[0] == 1 ? "ready" : "not ready",
++		    apr_state_tries);
++		if (w[0] == 1 && !apr_state_rx) {
++			apr_state_rx = true;
++			apr_send(AVCS_GET_VERSIONS, 1000, NULL, 0);
++		}
+ 	} else if (opcode == AVCS_GET_VERSIONS_RSP && plen >= 8) {
+ 		uint32_t build, n;
+ 		memcpy(&build, pl, 4);
