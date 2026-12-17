@@ -2,6 +2,8 @@
 
 ## Active lavender handoff, 2026-12-15
 
+- **Haptics: untested.** The test phone's vibration motor is broken (the user, 2026-12-17), so haptic/vibrator work cannot be verified on this unit. Do not treat a silent motor as a driver failure.
+
 ### Android reference (xiaomi.eu V12.5.7.0.QFGCNXM, kernel 4.4.192, Magisk root; Claude, 2026-12-17)
 
 - dmesg at boot:
