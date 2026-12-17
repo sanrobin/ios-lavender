@@ -69,6 +69,15 @@ Phdr 0 is the ELF header and phdr 1 the hash. Segments 2-29 are loadable and
 relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 `modem_fw_region` (0x7e00000). b15, b19 and b29 have no file data (bss).
 
+## Boot 77 (2026-12-17, first test, `modem=1`)
+
+- SWEET EMMC: read-only, 66 partitions; SMEM version 12; apps<->modem partition found.
+- Then a kernel panic, "Unhandled implementation specific error" (SError): the
+  "mba: before" log read QDSP6SS/RMB registers before the MSS clocks were on.
+- Fix (0199 update): no q6/rmb/halt-port access until `mss_clocks_on()` succeeds;
+  RPM proxy votes first, like Linux pil-q6v5-mss (xo clk0 0; vdd_cx rwcx 0 and
+  vdd_mx rwmx 0 at level 384), through `lavender_rpm_req()` (0198, sweet_usb.c).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and

@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..7a9db1f 100644
+index 821c3a5..e825f24 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2619,7 +2619,7 @@ index 821c3a5..7a9db1f 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -6080,7 +5752,233 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +5752,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -2811,7 +2811,7 @@ index 821c3a5..7a9db1f 100644
 +mss_halt(void)
 +{
 +	static const uint64_t ports[] = { HALT_Q6_PA, HALT_MODEM_PA, HALT_NC_PA };
-+	for (unsigned i = 0; i < 3; i++) {
++	for (unsigned i = 0; mss_clk_ok && i < 3; i++) {
 +		volatile uint8_t *h = (volatile uint8_t *)ml_io_map(ports[i], 0x1000);
 +		if (h == NULL) {
 +			continue;
@@ -2827,9 +2827,40 @@ index 821c3a5..7a9db1f 100644
 +	}
 +}
 +
++/*
++ * Boot 77: reading QDSP6SS/RMB before mss_clocks_on() raised an SError ("Unhandled
++ * implementation specific error"): the MSS register block only answers with
++ * MSS_CFG_AHB on. No q6/rmb/halt-port access until the clocks are on.
++ */
++static bool mss_clk_ok;
++
++/*
++ * Proxy votes like Linux pil-q6v5-mss for qcom,mss@4080000 (lavender DT): vdd_cx =
++ * pm660l_s3_level (RPM "rwcx" 0), vdd_mx = pm660l_s5_level ("rwmx" 0), both level 384
++ * (TURBO); proxy clock xo (RPM "clk0" 0). qdss_clk (clk0 1, key "STAT") is a trace
++ * clock and left out. RPM client: bsd/dev/sweet_usb.c (0190/0198).
++ */
++extern "C" int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
++
++static bool
++mss_proxy_votes(void)
++{
++	static const uint32_t xo[2] = { 0x62616e45u, 1 };                       /* "Enab" 1 */
++	static const uint32_t lvl[4] = { 0x6e657773u, 1, 0x6c766c76u, 384 };     /* "swen" 1, "vlvl" 384 */
++	int e1 = lavender_rpm_req("mss xo clk0", 0x306b6c63u, 0, xo, 1);
++	int e2 = lavender_rpm_req("mss vdd_cx rwcx", 0x78637772u, 0, lvl, 2);
++	int e3 = lavender_rpm_req("mss vdd_mx rwmx", 0x786d7772u, 0, lvl, 2);
++	LOG("proxy votes: xo %s, vdd_cx %s, vdd_mx %s", e1 ? "FAILED" : "ok", e2 ? "FAILED" : "ok", e3 ? "FAILED" : "ok");
++	return e1 == 0 && e2 == 0 && e3 == 0;
++}
++
 +static void
 +rmb_log(const char *when)
 +{
++	if (!mss_clk_ok) {
++		LOG("%s: RMB not read (MSS clocks not on)", when);
++		return;
++	}
 +	LOG("%s: RMB pbl %08x mba %08x cmd %08x meta %08x start %08x len %08x", when, r32(rmb, RMB_PBL_STATUS),
 +	    r32(rmb, RMB_MBA_STATUS), r32(rmb, RMB_MBA_COMMAND), r32(rmb, RMB_PMI_META_DATA),
 +	    r32(rmb, RMB_PMI_CODE_START), r32(rmb, RMB_PMI_CODE_LENGTH));
@@ -2854,7 +2885,7 @@ index 821c3a5..7a9db1f 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +5989,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6020,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -2878,7 +2909,7 @@ index 821c3a5..7a9db1f 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6008,39 @@ modem_boot(void)
+@@ -6106,19 +6039,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -2892,8 +2923,7 @@ index 821c3a5..7a9db1f 100644
 +		LOG("mba: register mappings failed");
 +		return false;
 +	}
-+	LOG("mba: before: restart %08x q6 reset %08x pwr %08x", r32(rst, 0), r32(q6, QDSP6SS_RESET), r32(q6, QDSP6SS_PWR_CTL));
-+	rmb_log("before");
++	LOG("mba: before: restart %08x (q6/rmb not read until the MSS clocks are on)", r32(rst, 0));
  
 +	/* 1. MBA (first MB) and metadata (second MB) into pil_mba_region */
 +	mba_size = fw_size("mba.mbn");
@@ -2924,7 +2954,7 @@ index 821c3a5..7a9db1f 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6050,80 @@ modem_boot(void)
+@@ -6128,73 +6080,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -2960,7 +2990,8 @@ index 821c3a5..7a9db1f 100644
 -		meta = (uint8_t *)pool_alloc(meta_size, &meta_pa);
 -		if (meta == NULL) {
 -			LOG("metadata: pool allocation of %llu bytes failed", meta_size);
-+		if (scm_assign_from(MBA_PA, MBA_SIZE, hlos, 1, msa, rw, 1) != 0) {
++		if (!mss_proxy_votes()) {
++			LOG("mba: RPM proxy votes failed: not touching the MSS");
  			goto out;
  		}
 -		memcpy(meta, mdt, hdr);
@@ -2975,7 +3006,9 @@ index 821c3a5..7a9db1f 100644
 -			if (got != (int64_t)ph[hash].p_filesz) {
 -				goto out;
 -			}
--		}
++		if (scm_assign_from(MBA_PA, MBA_SIZE, hlos, 1, msa, rw, 1) != 0) {
++			goto out;
+ 		}
 -		mb();
  
 -		st = scm(SCM_FN(SCM_SVC_PIL, PIL_INIT_IMAGE), 2 | (SCM_ARG_RW << 6), PAS_ID_MODEM, meta_pa, 0, &res);
@@ -2987,6 +3020,9 @@ index 821c3a5..7a9db1f 100644
 +			LOG("mba: an MSS clock did not come on");
 +			goto halt;
 +		}
++		mss_clk_ok = true;
++		LOG("mba: clocks on: q6 reset %08x pwr %08x", r32(q6, QDSP6SS_RESET), r32(q6, QDSP6SS_PWR_CTL));
++		rmb_log("before");
 +		dbg = r32(q6, QDSP6SS_DBG_CFG);
 +		w32(rst, 0, 1);
 +		IODelay(200);
@@ -3011,14 +3047,14 @@ index 821c3a5..7a9db1f 100644
 +			LOG("mba: PBL status %d", st);
 +			rmb_log("pbl");
 +			goto halt;
-+		}
+ 		}
 +		if (!rmb_wait(RMB_MBA_STATUS, 3000, st_nonzero, &st) || (st != 1 && st != 2)) {
 +			LOG("mba: MBA status %d", st);
 +			rmb_log("mba");
 +			goto halt;
 +		}
 +		LOG("mba: running (PBL 1, MBA %d)", st);
-+
+ 
 +		/* 3. pil_msa_auth_modem_mdt */
 +		w32(rmb, RMB_PMI_CODE_LENGTH, 0);
 +		w32(rmb, RMB_PMI_META_DATA, (uint32_t)(MBA_PA + MBA_META_OFF));
@@ -3027,9 +3063,9 @@ index 821c3a5..7a9db1f 100644
 +			LOG("mba: metadata not accepted, status %d", st);
 +			rmb_log("meta");
 +			goto halt;
- 		}
++		}
 +		LOG("mba: metadata authenticated");
- 
++
 +		/* 4. pil_boot: carveout to HLOS+MSA, segments with verify_blob, reclaim to MSA */
 +		if (scm_assign_from(min_a, region, hlos, 1, both, both_perm, 2) != 0) {
 +			goto halt;
@@ -3051,7 +3087,7 @@ index 821c3a5..7a9db1f 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6133,7 @@ modem_boot(void)
+@@ -6204,7 +6170,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3060,7 +3096,7 @@ index 821c3a5..7a9db1f 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6141,46 @@ modem_boot(void)
+@@ -6212,21 +6178,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
