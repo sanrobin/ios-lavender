@@ -206,6 +206,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Next (boot 86): Linux's way: context bank with SCTLR.M=0, CBAR S1_TRANS_S2_BYPASS
   (+BPSHCFG NSH), CBA2R VA64; S2CR translate to that bank; no TTBR/TCR/MAIR, no TLB sync.
 
+## Boot 86 (2026-12-18, S1-bypass context bank, CI 50171831190): SMMU done
+
+- `WLAN S1-bypass CB4 SMR0: SMR 80011a00 S2CR 00000004 CBAR 0001f300 CBA2R 00000001
+  SCTLR 000000e0 -> OK`, sGFSR 0. No stall; reboot command ok.
+- WLFW as before (ind_register, msa_info + assigns, msa_ready, cap), then no
+  indication at all (no MSA_READY, no FW_READY). host_cap answered err 1.
+- Android's icnss (lavender-q-oss) differs: it calls icnss_hw_power_on() (the
+  four WCN3990 LDOs + cxo_ref_clk_pin) before ind_register; it sends no host_cap
+  and no BDF; it only counts MSA_READY ind and waits for FW_READY after cap.
+  Our code never powered the WCN3990.
+- Next (boot 87): RPM votes pm660 l5 848 mV, l9 1.75 V, l6 1.2 V, l19 3.2 V
+  (ldoa swen+uv) and RF_CLK1 (clka 4, pccb + swen) before the modem boots.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
