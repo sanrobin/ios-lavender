@@ -22,6 +22,11 @@
 - 0187 (CI 50005624978), boot 72: ASM_STREAM_CMD_CLOSE (ports 0x0101) on apr_audio_svc and apr_apps2, and ADM_CMD_DEVICE_CLOSE_V5, were all taken and **none answered**. So the whole audio PD is silent to us although servreg says it is UP; only AVCS (root PD) answers.
 - Android boot 2 (same ROM): the ADSP loads into 0x92a00000-0x94800000 (same as ours). fastrpc assigns its remote heap (heap_vmid 33) at 4.8 s. PDR register at 9.506 s, ASM close answered (EFAILED) at 9.745 s. msm_apr_debug (packet trace) is read-only for Magisk root (SELinux).
 - 0188 (CI 50007812182), boot 73: the SMP2P 429 item now holds master-kernel 0, smp2p 0, sleepstate 1. **No change**: audio_pd UP, AFE/ASM/ADM still silent, AVCS answers. Next idea: capture Android's real APR/GLINK traffic (needs SELinux permissive for msm_apr_debug, the user's call) and diff it against ours.
+- Android capture (setenforce 0 until reboot, with the user's OK):
+  - msm_apr_debug and /sys/module/glink/parameters/debug_mask stay read-only even for Magisk root, and the subsys restart nodes are absent, so there is no packet trace.
+  - glink debugfs: the lpass smem xprt is VERSION 1, **FEATURES 4** (msm TRACER_PKT_FEATURE). Ours had negotiated 0x1 (mainline INTENT_REUSE bit, which msm glink never uses).
+  - apr_audio_svc local intents: **20 x 512** (ids 1..20); remote (ADSP) intents: 512 each. IPCRTR: local 1 x 2048, remote 1152.
+- 0189 (in test): VERSION and VERSION_ACK with features 4 (like Android); 20 x 512 intents on apr_audio_svc; TRACER_PKT 16/17 handled like TX_DATA; consumed remote intent slots reused.
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 

@@ -1,0 +1,111 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 4da7c27..d35f1db 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1532,7 +1532,7 @@ gl_handle(uint32_t avail)
+ 	switch (cmd) {
+ 	case 0:         /* VERSION */
+ 		printf("SWEET ADSP: glink rx VERSION %u features 0x%x -> VERSION_ACK\n", p1, p2);
+-		gl_cmd(1, 1, p2 & 1);
++		gl_cmd(1, 1, p2 & 4);   /* 0189: like msm glink (Android): only TRACER_PKT (bit 2) */
+ 		return 8;
+ 	case 1:         /* VERSION_ACK */
+ 		printf("SWEET ADSP: glink rx VERSION_ACK %u features 0x%x: link up\n", p1, p2);
+@@ -1548,7 +1548,7 @@ gl_handle(uint32_t avail)
+ 		printf("SWEET ADSP: glink rx OPEN rcid %u \"%s\"\n", p1, name);
+ 		if (strcmp(name, GL_CHAN) == 0) {
+ 			struct { uint32_t m[2]; char n[16]; } o;
+-			uint32_t in[2 + 8];
++			uint32_t in[2 + 40];
+ 			gl_rcid = p1;
+ 			gl_remote_open = true;
+ 			gl_cmd(4, p1, 0);                                       /* OPEN_ACK */
+@@ -1557,14 +1557,14 @@ gl_handle(uint32_t avail)
+ 			o.m[1] = sizeof(GL_CHAN);
+ 			memcpy(o.n, GL_CHAN, sizeof(GL_CHAN));
+ 			(void)gl_write(&o, 8 + sizeof(GL_CHAN));                /* our OPEN */
+-			in[0] = 5 | (GL_LCID << 16);                            /* INTENT x4, 4 KB */
+-			in[1] = 4;
+-			for (int i = 0; i < 4; i++) {
+-				in[2 + 2 * i] = 4096;
++			in[0] = 5 | (GL_LCID << 16);                            /* INTENT x20, 512 bytes */
++			in[1] = 20;
++			for (int i = 0; i < 20; i++) {
++				in[2 + 2 * i] = 512;
+ 				in[3 + 2 * i] = (uint32_t)(i + 1);
+ 			}
+-			(void)gl_write(in, 8 + 8 * 4);
+-			printf("SWEET ADSP: glink: %s: OPEN_ACK, OPEN lcid %u, 4 intents\n", GL_CHAN, GL_LCID);
++			(void)gl_write(in, 8 + 8 * 20);
++			printf("SWEET ADSP: glink: %s: OPEN_ACK, OPEN lcid %u, 20 intents of 512\n", GL_CHAN, GL_LCID);
+ 		} else if (strcmp(name, xch[0].name) == 0 || strcmp(name, xch[1].name) == 0) {
+ 			struct xch *x = &xch[strcmp(name, xch[0].name) == 0 ? 0 : 1];
+ 			struct { uint32_t m[2]; char n[16]; } o;
+@@ -1626,11 +1626,18 @@ gl_handle(uint32_t avail)
+ 		for (uint32_t i = 0; i < p2; i++) {
+ 			uint32_t pair[2];
+ 			gl_rx_peek(8 + 8 * i, pair, 8);
+-			if (p1 == gl_rcid && gl_ri_n < 160) {
+-				gl_ri[gl_ri_n].size = pair[0];
+-				gl_ri[gl_ri_n].id = pair[1];
+-				gl_ri[gl_ri_n].used = false;
+-				gl_ri_n++;
++			if (p1 == gl_rcid) {
++				unsigned k;
++				for (k = 0; k < gl_ri_n && gl_ri[k].size != 0; k++) {   /* reuse consumed slots */
++				}
++				if (k < 160) {
++					gl_ri[k].size = pair[0];
++					gl_ri[k].id = pair[1];
++					gl_ri[k].used = false;
++					if (k == gl_ri_n) {
++						gl_ri_n++;
++					}
++				}
+ 			} else if (xch_rcid(p1) >= 0 && xch[xch_rcid(p1)].ri_n < 64) {
+ 				struct xch *x = &xch[xch_rcid(p1)];
+ 				x->ri[x->ri_n].size = pair[0];
+@@ -1650,7 +1657,9 @@ gl_handle(uint32_t avail)
+ 		return sz;
+ 	}
+ 	case 9:         /* TX_DATA rcid, intent id, chunk, left, data */
+-	case 12: {
++	case 16:        /* TRACER_PKT: same layout */
++	case 12:
++	case 17: {
+ 		if (avail < 16) {
+ 			return 0;
+ 		}
+@@ -1663,14 +1672,14 @@ gl_handle(uint32_t avail)
+ 			return 0;
+ 		}
+ 		static uint32_t got;
+-		if (cmd == 9) {
++		if (cmd == 9 || cmd == 16) {
+ 			got = 0;
+ 		}
+ 		if (got + m[2] <= sizeof(gl_rxbuf)) {
+ 			gl_rx_peek(16, gl_rxbuf + got, m[2]);
+ 			got += m[2];
+ 		}
+-		printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : "TX_DATA_CONT",
++		printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : cmd == 16 ? "TRACER_PKT" : "TX_DATA_CONT",
+ 		    p1, p2, m[2], m[3]);
+ 		if (m[3] == 0) {
+ 			gl_hex("data", gl_rxbuf, MIN(got, 32));
+@@ -1789,7 +1798,14 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 	    gl_desc ? gl_desc[0] : 0, gl_desc ? gl_desc[1] : 0, gl_desc ? gl_desc[2] : 0, gl_desc ? gl_desc[3] : 0,
+ 	    gl_rx, gl_rx_len, gl_tx);
+ 	if (gl_desc != NULL && gl_rx != NULL && gl_tx != NULL && gl_rx_len >= 64) {
+-		gl_cmd(0, 1, 1);                        /* VERSION 1, INTENT_REUSE */
++		/*
++		 * 0189: boot 73 and Android's glink debugfs: Android's lpass smem xprt negotiates
++		 * VERSION 1 with FEATURES 4 (msm glink_smem_native_xprt: TRACER_PKT_FEATURE only);
++		 * we had accepted bit 0 (mainline INTENT_REUSE), which msm glink never uses. Android
++		 * also queues 20 x 512-byte RX intents (ids 1..20) on apr_audio_svc. Mirror both,
++		 * and treat TRACER_PKT (16) / TRACER_PKT_CONT (17) like TX_DATA / TX_DATA_CONT.
++		 */
++		gl_cmd(0, 1, 4);                        /* VERSION 1, TRACER_PKT */
+ 		printf("SWEET ADSP: glink tx VERSION 1\n");
+ 	} else {
+ 		gl_desc = NULL;
