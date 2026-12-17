@@ -1,0 +1,423 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 27c7110..6fe7f55 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -44,6 +44,9 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+ #ifndef VM_WIMG_IO
+ #define VM_WIMG_IO      0x7             /* osfmk/arm/memory_types.h */
+ #endif
++#ifndef VM_WIMG_WCOMB
++#define VM_WIMG_WCOMB   0x6             /* Normal non-cacheable */
++#endif
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -1205,41 +1208,339 @@ sm_items(uint32_t p, uint32_t psize, uint32_t cl, char *out, size_t n, uint32_t
+ 	return sig ^ free_unc ^ (free_c << 1);
+ }
+ 
++/*
++ * 0178: the ADSP link. Boot 62 showed the ADSP creating u443 (its SMP2P, 0 entries),
++ * u478 (GLINK descriptor) and u480 (its TX FIFO, 16 KB) in the 0/2 partition within
++ * 100 ms of auth_and_reset, then waiting. Like Linux (qcom_smp2p, qcom_glink_smem):
++ *  - SMP2P: allocate our item 429 (local 0 -> remote 2), version 1, SSR_ACK, kick bit 10;
++ *  - GLINK: allocate 479 (our TX FIFO, 16 KB), descriptor 478 = [tx tail, tx head,
++ *    rx tail, rx head] from our side, VERSION 1, kick bit 9;
++ *  - answer VERSION with VERSION_ACK, log every command, OPEN_ACK + OPEN + 4 intents for
++ *    the "apr_audio_svc" channel only; TX_DATA payloads logged (first 32 bytes), RX_DONE.
++ * Allocation follows qcom_smem_alloc_private under the sfpb hwlock 3 (0x1f43000, owner
++ * 1, NAANG360 notes confirm the address). Polled, 60 s. SMEM is mapped Normal NC.
++ */
++#define HWLOCK_PA       0x01f43000u     /* sfpb 0x1f40000 + 3 * 0x1000 */
++#define APCS_IPC_PA     0x17911008u
++#define ADSP_SMP2P_BIT  10
++#define ADSP_GLINK_BIT  9
++#define GL_DESC         478
++#define GL_TX           479
++#define GL_RX           480
++#define GL_TX_SIZE      0x4000u
++#define GL_LCID         1
++#define GL_CHAN         "apr_audio_svc"
++
++static vm_offset_t adsp_hwlock, adsp_apcs;
++static volatile uint32_t *gl_desc;
++static uint8_t *gl_tx, *gl_rx;
++static uint32_t gl_rx_len, gl_rcid;
++static unsigned gl_cmds;
++
++static inline void dsb_sy(void) { __asm__ volatile ("dsb sy" ::: "memory"); }
++
+ static void
+-adsp_watch_thread(void *arg __unused, wait_result_t wr __unused)
++adsp_kick(unsigned bit)
+ {
+-	static char items[600];
+-	uint32_t psize = 0, cl = 0, p, last = 0, last_sp = 0, off;
+-	if (adsp_smem == 0) {
+-		adsp_smem = ml_io_map_unmappable(SMEM_PA, SMEM_SIZE, VM_WIMG_IO);
++	dsb_sy();
++	*(volatile uint32_t *)(adsp_apcs + (APCS_IPC_PA & 0xfff)) = 1u << bit;
++	dsb_sy();
++}
++
++static uint8_t *
++sm_get(uint32_t p, uint16_t item, uint32_t *size)
++{
++	uint32_t free_unc = sm32(p + 12);
++	for (uint32_t e = p + 32, k = 0; e + 16 <= p + free_unc && k < 64; k++) {
++		uint32_t w0 = sm32(e), sz = sm32(e + 4), pads = sm32(e + 8);
++		if ((w0 & 0xffff) != 0xa5a5) {
++			return NULL;
++		}
++		if ((w0 >> 16) == item) {
++			if (size) {
++				*size = sz - (pads & 0xffff);
++			}
++			return (uint8_t *)(adsp_smem + e + 16 + (pads >> 16));
++		}
++		e += 16 + (pads >> 16) + sz;
+ 	}
+-	if (adsp_smem == 0) {
+-		printf("SWEET ADSP: SMEM map failed\n");
+-		return;
++	return NULL;
++}
++
++static uint8_t *
++sm_alloc(uint32_t p, uint16_t item, uint32_t size)
++{
++	volatile uint32_t *lock = (volatile uint32_t *)adsp_hwlock;
++	uint32_t aligned = (size + 7) & ~7u, need = 16 + aligned;
++	uint8_t *v = sm_get(p, item, NULL);
++	int n;
++	if (v != NULL) {
++		return v;
++	}
++	for (n = 0; n < 100000; n++) {
++		*lock = 1;
++		dsb_sy();
++		if (*lock == 1) {
++			break;
++		}
++		delay(10);
++	}
++	if (n == 100000) {
++		printf("SWEET ADSP: SMEM hwlock busy (owner %u)\n", *lock);
++		return NULL;
++	}
++	v = sm_get(p, item, NULL);
++	volatile uint32_t *hdr = (volatile uint32_t *)(adsp_smem + p);
++	uint32_t free_unc = hdr[3], free_c = hdr[4];
++	if (v == NULL && free_unc + need <= free_c) {
++		volatile uint32_t *e = (volatile uint32_t *)(adsp_smem + p + free_unc);
++		e[0] = 0xa5a5u | ((uint32_t)item << 16);
++		e[1] = aligned;
++		e[2] = aligned - size;          /* padding_data, padding_hdr 0 */
++		e[3] = 0;
++		v = (uint8_t *)(e + 4);
++		bzero(v, aligned);
++		dsb_sy();
++		hdr[3] = free_unc + need;
++		dsb_sy();
++	} else if (v == NULL) {
++		printf("SWEET ADSP: partition full (unc 0x%x cached 0x%x need 0x%x)\n", free_unc, free_c, need);
++	}
++	dsb_sy();
++	*lock = 0;
++	dsb_sy();
++	return v;
++}
++
++static uint32_t
++gl_rx_avail(void)
++{
++	uint32_t h = gl_desc[3], t = gl_desc[2];
++	return h >= t ? h - t : gl_rx_len - t + h;
++}
++
++static void
++gl_rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = gl_desc[2] + off;
++	while (t >= gl_rx_len) {
++		t -= gl_rx_len;
+ 	}
+-	sm_toc_log();
+-	p = sm_partition(0, 2, &psize, &cl);
+-	printf("SWEET ADSP: apps<->adsp partition off 0x%x size 0x%x (hdr %08x hosts %08x size 0x%x free unc 0x%x cached 0x%x)\n",
+-	    p, psize, sm32(p), sm32(p + 4), sm32(p + 8), sm32(p + 12), sm32(p + 16));
+-	if (p == 0 || psize == 0 || p + psize > SMEM_SIZE) {
++	uint32_t n1 = MIN(n, gl_rx_len - t);
++	memcpy(dst, gl_rx + t, n1);
++	if (n > n1) {
++		memcpy((uint8_t *)dst + n1, gl_rx, n - n1);
++	}
++}
++
++static void
++gl_rx_advance(uint32_t n)
++{
++	uint32_t t = gl_desc[2] + ((n + 7) & ~7u);
++	while (t >= gl_rx_len) {
++		t -= gl_rx_len;
++	}
++	dsb_sy();
++	gl_desc[2] = t;
++}
++
++static int
++gl_write(const void *msg, uint32_t len)
++{
++	uint32_t head = gl_desc[1], tail = gl_desc[0];
++	uint32_t avail = tail <= head ? GL_TX_SIZE - head + tail : tail - head;
++	uint32_t need = (len + 7) & ~7u;
++	if (avail < need + 8) {
++		printf("SWEET ADSP: glink TX full (head 0x%x tail 0x%x)\n", head, tail);
++		return ENOSPC;
++	}
++	uint32_t n1 = MIN(len, GL_TX_SIZE - head);
++	memcpy(gl_tx + head, msg, n1);
++	if (len > n1) {
++		memcpy(gl_tx, (const uint8_t *)msg + n1, len - n1);
++	}
++	head += need;
++	if (head >= GL_TX_SIZE) {
++		head -= GL_TX_SIZE;
++	}
++	dsb_sy();
++	gl_desc[1] = head;
++	adsp_kick(ADSP_GLINK_BIT);
++	return 0;
++}
++
++static void
++gl_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	uint32_t m[2] = { cmd | ((uint32_t)p1 << 16), p2 };
++	(void)gl_write(m, 8);
++}
++
++static void
++gl_hex(const char *what, const uint8_t *d, uint32_t n)
++{
++	char line[3 * 32 + 1];
++	uint32_t k = 0;
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		k += snprintf(line + k, sizeof(line) - k, "%02x ", d[i]);
++	}
++	line[k] = 0;
++	printf("SWEET ADSP:   %s: %s\n", what, line);
++}
++
++/* one command from the ADSP; returns its size in the FIFO (0: incomplete, ~0: unknown) */
++static uint32_t
++gl_handle(uint32_t avail)
++{
++	uint32_t m[4] = { 0 };
++	uint8_t buf[64];
++	gl_rx_peek(0, m, 8);
++	uint16_t cmd = m[0] & 0xffff, p1 = m[0] >> 16;
++	uint32_t p2 = m[1];
++	gl_cmds++;
++	switch (cmd) {
++	case 0:         /* VERSION */
++		printf("SWEET ADSP: glink rx VERSION %u features 0x%x -> VERSION_ACK\n", p1, p2);
++		gl_cmd(1, 1, p2 & 1);
++		return 8;
++	case 1:         /* VERSION_ACK */
++		printf("SWEET ADSP: glink rx VERSION_ACK %u features 0x%x: link up\n", p1, p2);
++		return 8;
++	case 2: {       /* OPEN rcid, name length, name */
++		uint32_t sz = 8 + ((p2 + 7) & ~7u);
++		char name[33] = { 0 };
++		if (avail < sz) {
++			return 0;
++		}
++		gl_rx_peek(8, name, MIN(p2, 32));
++		printf("SWEET ADSP: glink rx OPEN rcid %u \"%s\"\n", p1, name);
++		if (strcmp(name, GL_CHAN) == 0) {
++			struct { uint32_t m[2]; char n[16]; } o;
++			uint32_t in[2 + 8];
++			gl_rcid = p1;
++			gl_cmd(4, p1, 0);                                       /* OPEN_ACK */
++			bzero(&o, sizeof(o));
++			o.m[0] = 2 | (GL_LCID << 16);
++			o.m[1] = sizeof(GL_CHAN);
++			memcpy(o.n, GL_CHAN, sizeof(GL_CHAN));
++			(void)gl_write(&o, 8 + sizeof(GL_CHAN));                /* our OPEN */
++			in[0] = 5 | (GL_LCID << 16);                            /* INTENT x4, 4 KB */
++			in[1] = 4;
++			for (int i = 0; i < 4; i++) {
++				in[2 + 2 * i] = 4096;
++				in[3 + 2 * i] = (uint32_t)(i + 1);
++			}
++			(void)gl_write(in, 8 + 8 * 4);
++			printf("SWEET ADSP: glink: %s: OPEN_ACK, OPEN lcid %u, 4 intents\n", GL_CHAN, GL_LCID);
++		}
++		return sz;
++	}
++	case 4:         /* OPEN_ACK */
++		printf("SWEET ADSP: glink rx OPEN_ACK lcid %u\n", p1);
++		return 8;
++	case 5: {       /* INTENT: count pairs {size, id} */
++		uint32_t sz = 8 + 8 * p2;
++		if (avail < sz) {
++			return 0;
++		}
++		gl_rx_peek(8, buf, MIN(sz - 8, 16));
++		printf("SWEET ADSP: glink rx INTENT rcid %u count %u (first size %u id %u)\n", p1, p2,
++		    *(uint32_t *)buf, *(uint32_t *)(buf + 4));
++		return sz;
++	}
++	case 9:         /* TX_DATA rcid, intent id, chunk, left, data */
++	case 12: {
++		if (avail < 16) {
++			return 0;
++		}
++		gl_rx_peek(8, &m[2], 8);
++		uint32_t sz = 16 + m[2];
++		if (m[2] > gl_rx_len) {
++			return ~0u;
++		}
++		if (avail < sz) {
++			return 0;
++		}
++		gl_rx_peek(16, buf, MIN(m[2], 32));
++		printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : "TX_DATA_CONT",
++		    p1, p2, m[2], m[3]);
++		gl_hex("data", buf, MIN(m[2], 32));
++		if (m[3] == 0) {
++			gl_cmd(6, GL_LCID, p2);                                 /* RX_DONE */
++		}
++		return sz;
++	}
++	case 3: case 6: case 7: case 8: case 11: case 13: case 14: case 15:
++		printf("SWEET ADSP: glink rx cmd %u p1 %u p2 0x%x\n", cmd, p1, p2);
++		if (cmd == 3) {
++			gl_cmd(11, p1, 0);                                      /* CLOSE_ACK */
++		}
++		if (cmd == 7) {                                                 /* RX_INTENT_REQ: grant */
++			uint32_t in[4] = { 5 | (GL_LCID << 16), 1, MAX(p2, 4096u), 100 + gl_cmds };
++			(void)gl_write(in, 16);
++			gl_cmd(8, GL_LCID, 1);
++		}
++		return 8;
++	default:
++		printf("SWEET ADSP: glink rx unknown cmd %u p1 %u p2 0x%x (avail %u): parsing stops\n", cmd, p1, p2, avail);
++		return ~0u;
++	}
++}
++
++static void
++adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
++{
++	static char items[600];
++	uint32_t last = 0, last_sp = 0, off, sz = 0;
++	volatile uint32_t *o;
++	bool stop = false;
++
++	adsp_hwlock = ml_io_map(HWLOCK_PA, 0x1000);
++	adsp_apcs = ml_io_map(APCS_IPC_PA & ~0xfffu, 0x1000);
++	if (adsp_hwlock == 0 || adsp_apcs == 0) {
++		printf("SWEET ADSP: hwlock/APCS map failed\n");
+ 		return;
+ 	}
+-	for (unsigned t = 0; t <= 600; t++) {       /* 60 s, 100 ms steps */
++	for (int n = 0; n < 50 && (sm_get(p, GL_DESC, NULL) == NULL || sm_get(p, GL_RX, NULL) == NULL); n++) {
++		delay(100 * 1000);
++	}
++	o = (volatile uint32_t *)sm_alloc(p, SMP2P_OUT_ADSP, 20 + 16 * 20);
++	if (o != NULL && (o[1] & 0xff) == 0) {
++		o[0] = 0x504d5324u;                     /* "$SMP" */
++		o[2] = 0 | (2u << 16);                  /* local 0, remote 2 */
++		o[3] = 16;                              /* total 16, valid 0 */
++		o[4] = 0;
++		dsb_sy();
++		o[1] = 1 | (1u << 8);                   /* version 1 (validates), features SSR_ACK */
++		adsp_kick(ADSP_SMP2P_BIT);
++	}
++	printf("SWEET ADSP: SMP2P out 429 %s\n", o ? "created, kicked" : "FAILED");
++	gl_desc = (volatile uint32_t *)sm_get(p, GL_DESC, &sz);
++	gl_rx = sm_get(p, GL_RX, &gl_rx_len);
++	gl_tx = sm_alloc(p, GL_TX, GL_TX_SIZE);
++	printf("SWEET ADSP: glink desc %p (%u bytes: %08x %08x %08x %08x) rx %p (%u) tx %p\n", (void *)gl_desc, sz,
++	    gl_desc ? gl_desc[0] : 0, gl_desc ? gl_desc[1] : 0, gl_desc ? gl_desc[2] : 0, gl_desc ? gl_desc[3] : 0,
++	    gl_rx, gl_rx_len, gl_tx);
++	if (gl_desc != NULL && gl_rx != NULL && gl_tx != NULL && gl_rx_len >= 64) {
++		gl_cmd(0, 1, 1);                        /* VERSION 1, INTENT_REUSE */
++		printf("SWEET ADSP: glink tx VERSION 1\n");
++	} else {
++		gl_desc = NULL;
++	}
++	for (unsigned t = 0; t <= 6000; t++) {          /* 60 s, 10 ms steps */
+ 		uint32_t sig = sm_items(p, psize, cl, items, sizeof(items), &off, SMP2P_IN_ADSP);
+-		if (sig != last || t == 0) {
+-			printf("SWEET ADSP: t=%u ms items:%s\n", t * 100, items);
++		if (sig != last) {
++			printf("SWEET ADSP: t=%u ms items:%s\n", t * 10, items);
+ 			last = sig;
+ 		}
+-		if (off != 0 && sm32(off) == 0x504d5324u) {     /* "$SMP" */
+-			uint32_t w1 = sm32(off + 4), pids = sm32(off + 8), ents = sm32(off + 12), flags = sm32(off + 16);
+-			uint32_t valid = ents >> 16, sp = 0;
++		if (off != 0 && sm32(off) == 0x504d5324u) {
++			uint32_t ents = sm32(off + 12), valid = ents >> 16, sp = ents ^ sm32(off + 16);
+ 			for (uint32_t i = 0; i < valid && i < 16; i++) {
+ 				sp = sp * 31 + sm32(off + 20 + 20 * i + 16);
+ 			}
+-			sp ^= flags ^ ents;
+ 			if (sp != last_sp) {
+-				printf("SWEET ADSP: t=%u ms SMP2P 443: version %u features 0x%x pids %u->%u entries %u/%u flags 0x%x\n",
+-				    t * 100, w1 & 0xff, w1 >> 8, pids & 0xffff, pids >> 16, valid, ents & 0xffff, flags);
++				printf("SWEET ADSP: t=%u ms SMP2P 443: entries %u/%u flags 0x%x\n", t * 10, valid, ents & 0xffff,
++				    sm32(off + 16));
+ 				for (uint32_t i = 0; i < valid && i < 16; i++) {
+ 					char name[17];
+ 					sm_str(off + 20 + 20 * i, name, 17);
+@@ -1248,9 +1549,44 @@ adsp_watch_thread(void *arg __unused, wait_result_t wr __unused)
+ 				last_sp = sp;
+ 			}
+ 		}
+-		delay(100 * 1000);
++		while (gl_desc != NULL && !stop) {
++			uint32_t avail = gl_rx_avail();
++			if (avail < 8 || avail > gl_rx_len) {
++				break;
++			}
++			uint32_t used = gl_handle(avail);
++			if (used == ~0u) {
++				stop = true;
++			} else if (used == 0) {
++				break;
++			} else {
++				gl_rx_advance(used);
++			}
++		}
++		delay(10 * 1000);
++	}
++	printf("SWEET ADSP: link watch done: %u glink commands\n", gl_cmds);
++}
++
++static void
++adsp_watch_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t psize = 0, cl = 0, p;
++	if (adsp_smem == 0) {
++		adsp_smem = ml_io_map_unmappable(SMEM_PA, SMEM_SIZE, VM_WIMG_WCOMB);
++	}
++	if (adsp_smem == 0) {
++		printf("SWEET ADSP: SMEM map failed\n");
++		return;
++	}
++	sm_toc_log();
++	p = sm_partition(0, 2, &psize, &cl);
++	printf("SWEET ADSP: apps<->adsp partition off 0x%x size 0x%x cacheline %u (free unc 0x%x cached 0x%x)\n",
++	    p, psize, cl, sm32(p + 12), sm32(p + 16));
++	if (p == 0 || psize == 0 || p + psize > SMEM_SIZE) {
++		return;
+ 	}
+-	printf("SWEET ADSP: SMEM watch done\n");
++	adsp_link(p, psize, cl);
+ }
+ 
+ static void
