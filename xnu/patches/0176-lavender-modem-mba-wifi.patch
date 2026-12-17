@@ -1,0 +1,3116 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 75f9e96..b01fbce 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -2140,4 +2140,133 @@ sweet_sdhc_rootdev(dev_t *dev)
+ 	*dev = sdp.bdev;
+ 	return 0;
+ }
++/*
++ * ---- lavender Wi-Fi (local, not pushed): eMMC partition reads for the modem ----
++ * The modem firmware (modem partition, FAT16), its EFS partitions (modemst1/2,
++ * fsg, fsc: rmtfs) and the Wi-Fi board data are read from the internal eMMC,
++ * read-only: the eMMC allowlist (CMD7/8/12/13/17/18) is unchanged, so nothing
++ * here can write. ABL's HS200 state is kept (no reset or clock change), as in
++ * the 0149 test that matched Android byte for byte (boot 24). Shares the SD
++ * driver's lock: `sh` (host in flight) is global.
++ * lavender_emmc_read_part(name, off, dst, len): 0, or EAGAIN (not set up yet:
++ * the SD root comes first), ENOENT (no such partition), ERANGE, EIO, ENXIO.
++ * Same contract as topaz's sweet_ufs_read_part, which TopazModem calls.
++ */
++#define EMR_MAXPARTS    80
++
++static struct {
++	bool tried, ready;
++	uint8_t *bounce;
++	unsigned nparts;
++	struct {
++		char name[36];
++		uint64_t first, last;
++	} part[EMR_MAXPARTS];
++} emr;
++
++/* sweet_sdhc_lock held */
++static int
++emr_init(void)
++{
++	vm_offset_t dma = 0;
++	struct gpt_header h;
++	char name[40];
++
++	if (emr.tried) {
++		return emr.ready ? 0 : ENXIO;
++	}
++	emr.tried = true;
++	emr.bounce = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
++	if (!emr.bounce || kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma);
++	vm_offset_t cqe = ml_io_map(CQE_PA, 0x1000);
++	emmc_host.regs = ml_io_map(SDHC1_PA, 0x1000);
++	if (!pn || !cqe || !emmc_host.regs) {
++		return ENOMEM;
++	}
++	emmc_host.dma = dma;
++	emmc_host.dma_pa = ptoa_64(pn);
++	if (*(volatile uint32_t *)(cqe + 0x08) & 1) {
++		printf("SWEET EMMC: command queueing engine enabled, not touching the host\n");
++		return ENXIO;
++	}
++	sh = &emmc_host;
++	cmd_blksz = BLK;
++	if (sdhc_find_card() != 0) {
++		return ENXIO;
++	}
++	emmc_host.ready = true;
++	if (sdhc_read(1, 1, emr.bounce)) {
++		return EIO;
++	}
++	memcpy(&h, emr.bounce, sizeof(h));
++	if (memcmp(h.sig, "EFI PART", 8) != 0 || h.entsize != 128) {
++		printf("SWEET EMMC: no GPT at LBA 1\n");
++		return ENXIO;
++	}
++	for (uint32_t i = 0; i < h.count && i < 256 && emr.nparts < EMR_MAXPARTS; i++) {
++		if (i % 4 == 0 && sdhc_read(h.entries + i / 4, 1, emr.bounce)) {
++			return EIO;
++		}
++		struct gpt_entry e;
++		memcpy(&e, emr.bounce + (i % 4) * 128, sizeof(e));
++		if (e.first == 0 && e.last == 0) {
++			continue;
++		}
++		gpt_name(&e, name, sizeof(name));
++		strlcpy(emr.part[emr.nparts].name, name, sizeof(emr.part[0].name));
++		emr.part[emr.nparts].first = e.first;
++		emr.part[emr.nparts].last = e.last;
++		emr.nparts++;
++	}
++	printf("SWEET EMMC: read-only, %u partitions\n", emr.nparts);
++	emr.ready = true;
++	return 0;
++}
++
++int lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++
++int
++lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
++{
++	struct sdhc_host *saved;
++	int e;
++	unsigned i;
++
++	if (!sd_host.ready) {
++		return EAGAIN;                  /* the SD root (and the driver's state) first */
++	}
++	lck_mtx_lock(&sweet_sdhc_lock);
++	saved = sh;
++	e = emr_init();
++	for (i = 0; !e && i < emr.nparts && strcmp(emr.part[i].name, want) != 0; i++) {
++	}
++	if (!e && i == emr.nparts) {
++		e = ENOENT;
++	}
++	if (!e && (off + len < off || (off + len + BLK - 1) / BLK > emr.part[i].last - emr.part[i].first + 1)) {
++		e = ERANGE;
++	}
++	sh = &emmc_host;
++	cmd_blksz = BLK;
++	while (!e && len) {
++		uint64_t lba = emr.part[i].first + off / BLK;
++		uint32_t skip = (uint32_t)(off % BLK);
++		uint32_t n = (uint32_t)MIN((uint64_t)MAX_BLOCKS, (skip + len + BLK - 1) / BLK);
++		uint64_t take = MIN(len, (uint64_t)n * BLK - skip);
++		e = sdhc_read(lba, n, emr.bounce);
++		if (!e) {
++			memcpy(dst, emr.bounce + skip, take);
++			dst = (uint8_t *)dst + take;
++			off += take;
++			len -= take;
++		}
++	}
++	sh = saved;
++	lck_mtx_unlock(&sweet_sdhc_lock);
++	return e;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 821c3a5..7a9db1f 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -12,6 +12,12 @@
+  * GPU's 0x90000000-0xD0000000), memory shared with the modem is write-combined (Normal NC:
+  * no cache upkeep, unaligned access ok), the carveout is mapped only while copying, the
+  * modem must start cold, polling only (no interrupts), no EFS writes.
++ *
++ * lavender (Redmi Note 7, SDM660, WCN3990; 0176, UNTESTED): same driver, lavender addresses
++ * (lavender.dts), firmware read-only from the eMMC "modem" partition (sweet_sdhc.c
++ * lavender_emmc_read_part), and the modem started the SDM660 way: MBA self-auth
++ * (pil-msa.c) instead of PAS, see "MBA self-auth boot" below. EFS (modemst1/modemst2/fsg)
++ * is served read-only from eMMC, writes stay in RAM (eMMC is read-only for XNU).
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -44,16 +50,16 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define MDT_RELOCATABLE     (1u << 27)
+ 
+ /* middle DDR bank, RAM the kernel does not manage; below 0xF0000000 for TZ/the modem */
+-#define MODEM_POOL_BASE     0xE0000000ull
++#define MODEM_POOL_BASE     0x96000000ull       /* lavender: unreserved DRAM below XNU (0xa4000000+), clear of every DT carveout (topaz 0xE0000000) */
+ #define MODEM_POOL_SIZE     0x01000000ull       /* 16 MB: metadata, SCM args, rmtfs, CE rings, WMI memory */
+ 
+-#define SMEM_PA             0x46000000ull
++#define SMEM_PA             0x86000000ull       /* lavender DT qcom,smem@86000000 (topaz 0x46000000) */
+ #define SMEM_SIZE           0x00200000u
+ #define SMEM_GLOBAL_HOST    0xFFFE
+-#define TCSR_MUTEX_PA       0x00340000ull       /* qcom,tcsr-mutex, stride 0x1000 */
++#define TCSR_MUTEX_PA       0x01F40000ull       /* lavender ipc-spinlock@1f40000: 8 locks in 0x8000, stride 0x1000 (topaz 0x340000) */
+ #define SMEM_HWLOCK         3
+ #define HWLOCK_APPS_ID      1
+-#define APCS_PA             0x0F111000ull
++#define APCS_PA             0x17911000ull       /* lavender: IPC register 0x17911008 (topaz 0x0F111000) */
+ #define APCS_IPC            8                   /* apcs_glb mailbox */
+ #define MPSS_SMP2P_BIT      14
+ 
+@@ -136,7 +142,7 @@ smc(uint64_t a[8])
+ 
+ static unsigned scm_resumes;
+ 
+-static uint64_t
++static uint64_t __attribute__((unused))   /* PAS calls: topaz only; lavender boots the modem by MBA */
+ scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
+ {
+ 	uint64_t args[8] = { fn, arginfo, a, b, c, 0, 0, 0 };
+@@ -165,38 +171,46 @@ scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t
+  * same NON-HLOS.bin (HyperOS 2.0.208; every file is one contiguous run); the CRC32 tells
+  * whether the phone's partition is that image.
+  */
+-extern "C" int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++/*
++ * lavender (Redmi Note 7, SDM660; local Wi-Fi port, not pushed): the files come from the
++ * internal eMMC partition "modem" (FAT16), read-only through sweet_sdhc.c
++ * (lavender_emmc_read_part, same contract). Offsets/CRCs from tools/fatmap.py over a
++ * read-only copy of this phone's partition (every file one contiguous run).
++ */
++extern "C" int lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++#define sweet_ufs_read_part lavender_emmc_read_part
+ 
+-static char fw_part[32] = "modem_a";
++static char fw_part[32] = "modem";
+ static const struct { const char *name; uint32_t off, size, crc; } fw_files[] = {
+-	{ "modem.b00", 0x1e1d000, 0x414, 0xaacde80c },
+-	{ "modem.b01", 0x1e21000, 0x1f78, 0x80555ebe },
+-	{ "modem.b02", 0x1e25000, 0x2930, 0x0858b3a0 },
+-	{ "modem.b03", 0x1e29000, 0x2518, 0x93a2467e },
+-	{ "modem.b04", 0x1e2d000, 0x4a3ac, 0xbf85c65c },
+-	{ "modem.b05", 0x1e79000, 0x119d8, 0xf3637bd9 },
+-	{ "modem.b06", 0x1e8d000, 0x100c, 0x89d24f27 },
+-	{ "modem.b07", 0x1e91000, 0x90b4, 0xefeddcd9 },
+-	{ "modem.b08", 0x1e9d000, 0x4f054, 0xeb2e2bdb },
+-	{ "modem.b09", 0x1eed000, 0x143ee8, 0xc8344d45 },
+-	{ "modem.b10", 0x2031000, 0x40000, 0x7e9db699 },
+-	{ "modem.b11", 0x2071000, 0x540, 0x0030dad4 },
+-	{ "modem.b12", 0x2075000, 0xe2210, 0x7d37ba08 },
+-	{ "modem.b14", 0x2159000, 0x2d, 0x7a4002c7 },
+-	{ "modem.b15", 0x215d000, 0x7c, 0x959b6a58 },
+-	{ "modem.b16", 0x2161000, 0x9c1a0, 0xd902be24 },
+-	{ "modem.b17", 0x2201000, 0x61110, 0xd2182ca7 },
+-	{ "modem.b18", 0x2265000, 0x2d29a9, 0x672e3b04 },
+-	{ "modem.b19", 0x2539000, 0x2d94cc, 0x916bcc13 },
+-	{ "modem.b22", 0x2815000, 0x10ec0, 0x444b4456 },
+-	{ "modem.b23", 0x2829000, 0x1722040, 0x3c3bc2a3 },
+-	{ "modem.b24", 0x3f4d000, 0xa07900, 0x4001a993 },
+-	{ "modem.b25", 0x4955000, 0x77a45, 0xda7bfa33 },
+-	{ "modem.b26", 0x49cd000, 0x15104, 0x33437cee },
+-	{ "modem.b27", 0x49e5000, 0x1378, 0x161303ae },
+-	{ "modem.b28", 0x49e9000, 0xb0, 0x1e475201 },
+-	{ "modem.b29", 0x49ed000, 0x7d52c, 0x7d6f01a3 },
+-	{ "modem.mdt", 0x4a6d000, 0x238c, 0x8742d22b },
++	{ "mba.mbn", 0x24600, 0x3a2b0, 0x0bfaf650 },
++	{ "modem.b00", 0x2aa4600, 0x3f4, 0x5d65b582 },
++	{ "modem.b01", 0x2aa8600, 0x1ce8, 0x8bd260b8 },
++	{ "modem.b02", 0x2aac600, 0xb030, 0x1c96e9ec },
++	{ "modem.b03", 0x2ab8600, 0x2238, 0x09820544 },
++	{ "modem.b04", 0x2abc600, 0x359c0, 0xac3f9e46 },
++	{ "modem.b05", 0x2af4600, 0x4a1d3, 0xdf14238e },
++	{ "modem.b06", 0x2b40600, 0xc8b8, 0xa3d7fac0 },
++	{ "modem.b07", 0x2b50600, 0x2078c, 0x2cd670e6 },
++	{ "modem.b08", 0x2b74600, 0x57054, 0xcbb8a849 },
++	{ "modem.b09", 0x2bcc600, 0x494, 0x0b53d4e7 },
++	{ "modem.b10", 0x2bd0600, 0x2701dc, 0xa5fe71d4 },
++	{ "modem.b11", 0x2e44600, 0x133000, 0x5c50ebc8 },
++	{ "modem.b12", 0x2f78600, 0x1495390, 0x6b3fcd57 },
++	{ "modem.b13", 0x4410600, 0x4a530, 0x8ce195cc },
++	{ "modem.b14", 0x445c600, 0x2d, 0x923a7192 },
++	{ "modem.b16", 0x4460600, 0x7a590, 0x07404d5a },
++	{ "modem.b17", 0x44dc600, 0xd13611, 0xb627e35f },
++	{ "modem.b18", 0x51f0600, 0x2eea50, 0xe0ce787a },
++	{ "modem.b20", 0x54e0600, 0x11340, 0xb063c95e },
++	{ "modem.b21", 0x54f4600, 0xa6be6, 0x6a3dabb9 },
++	{ "modem.b22", 0x559c600, 0xa16000, 0xf8acea33 },
++	{ "modem.b23", 0x5fb4600, 0x10000, 0x35cb23a9 },
++	{ "modem.b24", 0x5fc4600, 0x100000, 0xefcf445a },
++	{ "modem.b25", 0x60c4600, 0x13e44, 0x97aefef5 },
++	{ "modem.b26", 0x60d8600, 0x1308, 0x1c5ab818 },
++	{ "modem.b27", 0x60dc600, 0xe0, 0x27322e5d },
++	{ "modem.b28", 0x60e0600, 0x69fe0, 0x3367a007 },
++	{ "modem.mdt", 0x614c600, 0x20dc, 0xabd9faf8 },
+ };
+ 
+ static int
+@@ -428,7 +442,7 @@ extern "C" void read_random(void *buffer, unsigned int numBytes);
+ #define SMEM_GLINK_FIFO_TX  479
+ #define SMEM_GLINK_FIFO_RX  480
+ #define GLINK_TX_SIZE       0x4000u
+-#define GLINK_IRQ_BIT       12
++#define GLINK_IRQ_BIT       15                  /* lavender glink-smem-native-xprt-modem irq-mask 0x8000 (topaz 12) */
+ #define GLINK_FEATURES      1                   /* INTENT_REUSE */
+ 
+ #define CMD_VERSION         0
+@@ -1022,1324 +1036,977 @@ glink_summary(void)
+ #define QMI_REQ             0
+ #define QMI_RESP            2
+ 
+-/* generated by fwtable_all.py from NON-HLOS.bin (HyperOS 2.0.208 modem_a): 657 files, 657 extents */
++/* generated by tools/fatmap.py --tftp from this phone's modem partition: 484 files, 483 extents */
+ static const struct { uint32_t off, len; } fw_ext[] = {
+-	{ 0x25000, 0x4d4 },
+-	{ 0x29000, 0x2098 },
+-	{ 0x2d000, 0x14ef4 },
+-	{ 0x45000, 0x5e9c0 },
+-	{ 0xa5000, 0x18f388 },
+-	{ 0x235000, 0x19f628 },
+-	{ 0x3d5000, 0xb60 },
+-	{ 0x3d9000, 0x63e4 },
+-	{ 0x3e1000, 0x6f6c },
+-	{ 0x3e9000, 0x12dc },
+-	{ 0x3ed000, 0x104 },
+-	{ 0x3f1000, 0xf2a0 },
+-	{ 0x401000, 0x11ae4 },
+-	{ 0x415000, 0xa4000 },
+-	{ 0x4b9000, 0x170484 },
+-	{ 0x62d000, 0x44004 },
+-	{ 0x675000, 0x2dfb },
+-	{ 0x679000, 0x1b60 },
+-	{ 0x67d000, 0x2dc },
+-	{ 0x681000, 0x1f60 },
+-	{ 0x685000, 0x6fec },
+-	{ 0x68d000, 0x3a56c },
+-	{ 0x6c9000, 0x94000 },
+-	{ 0x75d000, 0x4db23e },
+-	{ 0xc39000, 0x15dd6a },
+-	{ 0xd99000, 0x423c },
+-	{ 0xda1000, 0x51a74 },
+-	{ 0xdf5000, 0xb70 },
+-	{ 0xdf9000, 0xd1f98 },
+-	{ 0xecd000, 0x50230 },
+-	{ 0xf21000, 0xe00 },
+-	{ 0xf25000, 0x13f0 },
+-	{ 0xf29000, 0x23810 },
+-	{ 0xf4d000, 0x116400 },
+-	{ 0x1065000, 0xd4 },
+-	{ 0x1069000, 0x256c },
+-	{ 0x15000, 0x193 },
+-	{ 0x19000, 0x195 },
+-	{ 0x1d000, 0x22b },
+-	{ 0x76b1000, 0x66d8 },
+-	{ 0x76b9000, 0x66d8 },
+-	{ 0x76c1000, 0x66d8 },
+-	{ 0x76c9000, 0x66d8 },
+-	{ 0x76d1000, 0x66d8 },
+-	{ 0x76d9000, 0x66d8 },
+-	{ 0x76e1000, 0x66d8 },
+-	{ 0x76e9000, 0x66d8 },
+-	{ 0x76f1000, 0x66d8 },
+-	{ 0x76f9000, 0x66d8 },
+-	{ 0x7701000, 0x66d8 },
+-	{ 0x7709000, 0x66d8 },
+-	{ 0x7711000, 0x66d8 },
+-	{ 0x7719000, 0x66d8 },
+-	{ 0x7721000, 0x66d8 },
+-	{ 0x7729000, 0x66d8 },
+-	{ 0x7731000, 0x66d8 },
+-	{ 0x7739000, 0x66d8 },
+-	{ 0x7741000, 0x66d8 },
+-	{ 0x7749000, 0x66d8 },
+-	{ 0x7751000, 0x66d8 },
+-	{ 0x7759000, 0x66d8 },
+-	{ 0x7761000, 0x66d8 },
+-	{ 0x7769000, 0x66d8 },
+-	{ 0x7771000, 0x66d8 },
+-	{ 0x7779000, 0x66d8 },
+-	{ 0x7781000, 0x66d8 },
+-	{ 0x7789000, 0x66d8 },
+-	{ 0x7791000, 0x66d8 },
+-	{ 0x7799000, 0x66d8 },
+-	{ 0x77a1000, 0x66d8 },
+-	{ 0x77a9000, 0x66d8 },
+-	{ 0x77b1000, 0x66d8 },
+-	{ 0x77b9000, 0x66d8 },
+-	{ 0x77c1000, 0x66d8 },
+-	{ 0x77c9000, 0x66d8 },
+-	{ 0x77d1000, 0x66d8 },
+-	{ 0x77d9000, 0x66d8 },
+-	{ 0x77e1000, 0x66d8 },
+-	{ 0x77e9000, 0x66d8 },
+-	{ 0x77f1000, 0x66d8 },
+-	{ 0x77f9000, 0x66d8 },
+-	{ 0x7801000, 0x66d8 },
+-	{ 0x7809000, 0x66d8 },
+-	{ 0x7811000, 0x66d8 },
+-	{ 0x7819000, 0x66d8 },
+-	{ 0x7821000, 0x66d8 },
+-	{ 0x7829000, 0x66d8 },
+-	{ 0x7831000, 0x66d8 },
+-	{ 0x7839000, 0x66d8 },
+-	{ 0x7841000, 0x66d8 },
+-	{ 0x106d000, 0x134 },
+-	{ 0x1071000, 0x1b28 },
+-	{ 0x1075000, 0x97d3 },
+-	{ 0x1081000, 0x91 },
+-	{ 0x1085000, 0x2b8 },
+-	{ 0x1089000, 0x14c },
+-	{ 0x108d000, 0x98 },
+-	{ 0x1091000, 0x1cab },
+-	{ 0x1095000, 0x1c5c },
+-	{ 0x1099000, 0x1d4 },
+-	{ 0x109d000, 0x1c18 },
+-	{ 0x10a1000, 0x39898 },
+-	{ 0x10dd000, 0x1a07c },
+-	{ 0x10f9000, 0x44c },
+-	{ 0x10fd000, 0x20db5c },
+-	{ 0x130d000, 0x5b60 },
+-	{ 0x1315000, 0x95378 },
+-	{ 0x13ad000, 0xa20 },
+-	{ 0x13b1000, 0xe614 },
+-	{ 0x13c1000, 0x1dec },
+-	{ 0x21000, 0x193 },
+-	{ 0x760d000, 0x9c2df },
+-	{ 0x13c5000, 0x200 },
+-	{ 0x13c9000, 0x4e70 },
+-	{ 0x13d1000, 0xa89d },
+-	{ 0x13dd000, 0xc4 },
+-	{ 0x13e1000, 0x391 },
+-	{ 0x13e5000, 0x1c0 },
+-	{ 0x13e9000, 0x130 },
+-	{ 0x13ed000, 0x2231 },
+-	{ 0x13f1000, 0x5070 },
+-	{ 0x13f9000, 0x200 },
+-	{ 0x13fd000, 0x1b28 },
+-	{ 0x1401000, 0x109ed8 },
+-	{ 0x150d000, 0x144 },
+-	{ 0x1511000, 0x103760 },
+-	{ 0x1615000, 0x468 },
+-	{ 0x1619000, 0x130 },
+-	{ 0x161d000, 0x24749 },
+-	{ 0x1645000, 0x1d28 },
+-	{ 0x1649000, 0x134 },
+-	{ 0x164d000, 0x1b28 },
+-	{ 0x1651000, 0x3b8c68 },
+-	{ 0x1a0d000, 0x9b },
+-	{ 0x1a11000, 0x2763a4 },
+-	{ 0x1c89000, 0x230 },
+-	{ 0x1c8d000, 0xa8 },
+-	{ 0x1c91000, 0x268d6 },
+-	{ 0x1cb9000, 0x1c5c },
+-	{ 0x1cbd000, 0x134 },
+-	{ 0x1cc1000, 0x1b28 },
+-	{ 0x1cc5000, 0x1430b },
+-	{ 0x1cdd000, 0xd4 },
+-	{ 0x1ce1000, 0x6bb4 },
+-	{ 0x1ce9000, 0x430 },
+-	{ 0x1ced000, 0x98 },
+-	{ 0x1cf1000, 0x6c49 },
+-	{ 0x1cf9000, 0x1c5c },
+-	{ 0x1cfd000, 0x200 },
+-	{ 0x1d01000, 0x1b28 },
+-	{ 0x1d05000, 0x541d },
+-	{ 0x1d0d000, 0xc2 },
+-	{ 0x1d11000, 0x388 },
+-	{ 0x1d15000, 0x1c0 },
+-	{ 0x1d19000, 0x130 },
+-	{ 0x1d1d000, 0x137d },
+-	{ 0x1d21000, 0x1d28 },
+-	{ 0x1d25000, 0x200 },
+-	{ 0x1d29000, 0x1b28 },
+-	{ 0x1d2d000, 0xc0f5 },
+-	{ 0x1d3d000, 0xc5 },
+-	{ 0x1d41000, 0x4c60 },
+-	{ 0x1d49000, 0x180 },
+-	{ 0x1d4d000, 0x130 },
+-	{ 0x1d51000, 0x10a9 },
+-	{ 0x1d55000, 0x1d28 },
+-	{ 0x1d59000, 0x134 },
+-	{ 0x1d5d000, 0x1b28 },
+-	{ 0x1d61000, 0x2bb74 },
+-	{ 0x1d8d000, 0x89 },
+-	{ 0x1d91000, 0xe47c },
+-	{ 0x1da1000, 0x188 },
+-	{ 0x1da5000, 0x98 },
+-	{ 0x1da9000, 0x68ee },
+-	{ 0x1db1000, 0x1c5c },
+-	{ 0x1db5000, 0x200 },
+-	{ 0x1db9000, 0x1b28 },
+-	{ 0x1dbd000, 0x1b20a },
+-	{ 0x1dd9000, 0xbe },
+-	{ 0x1ddd000, 0xc7c },
+-	{ 0x1de1000, 0x298 },
+-	{ 0x1de5000, 0x130 },
+-	{ 0x1de9000, 0x3931 },
+-	{ 0x1ded000, 0x1d28 },
+-	{ 0x1df1000, 0x134 },
+-	{ 0x1df5000, 0x1b28 },
+-	{ 0x1df9000, 0xaf99 },
+-	{ 0x1e05000, 0x8a },
+-	{ 0x1e09000, 0xa88 },
+-	{ 0x1e0d000, 0x174 },
+-	{ 0x1e11000, 0x98 },
+-	{ 0x1e15000, 0x231b },
+-	{ 0x1e19000, 0x1c5c },
+-	{ 0x1e1d000, 0x414 },
+-	{ 0x1e21000, 0x1f78 },
+-	{ 0x1e25000, 0x2930 },
+-	{ 0x1e29000, 0x2518 },
+-	{ 0x1e2d000, 0x4a3ac },
+-	{ 0x1e79000, 0x119d8 },
+-	{ 0x1e8d000, 0x100c },
+-	{ 0x1e91000, 0x90b4 },
+-	{ 0x1e9d000, 0x4f054 },
+-	{ 0x1eed000, 0x143ee8 },
+-	{ 0x2031000, 0x40000 },
+-	{ 0x2071000, 0x540 },
+-	{ 0x2075000, 0xe2210 },
+-	{ 0x2159000, 0x2d },
+-	{ 0x215d000, 0x7c },
+-	{ 0x2161000, 0x9c1a0 },
+-	{ 0x2201000, 0x61110 },
+-	{ 0x2265000, 0x2d29a9 },
+-	{ 0x2539000, 0x2d94cc },
+-	{ 0x2815000, 0x10ec0 },
+-	{ 0x2829000, 0x1722040 },
+-	{ 0x3f4d000, 0xa07900 },
+-	{ 0x4955000, 0x77a45 },
+-	{ 0x49cd000, 0x15104 },
+-	{ 0x49e5000, 0x1378 },
+-	{ 0x49e9000, 0xb0 },
+-	{ 0x49ed000, 0x7d52c },
+-	{ 0x4a6d000, 0x238c },
+-	{ 0x5351000, 0x588c },
+-	{ 0x5335000, 0x4404 },
+-	{ 0x5341000, 0x402c },
+-	{ 0x5359000, 0x20 },
+-	{ 0x535d000, 0x232 },
+-	{ 0x5361000, 0x1 },
+-	{ 0x537d000, 0xb4ac },
+-	{ 0x5395000, 0xb838 },
+-	{ 0x53ad000, 0xb7d8 },
+-	{ 0x53c1000, 0xbdc8 },
+-	{ 0x53d9000, 0xb50c },
+-	{ 0x53f1000, 0xc048 },
+-	{ 0x5409000, 0xc16c },
+-	{ 0x5421000, 0xc328 },
+-	{ 0x5439000, 0xbf28 },
+-	{ 0x544d000, 0xc418 },
+-	{ 0x5469000, 0xc2bc },
+-	{ 0x5481000, 0xbb40 },
+-	{ 0x5499000, 0xbd1c },
+-	{ 0x54ad000, 0xbc08 },
+-	{ 0x54c1000, 0xc464 },
+-	{ 0x54d9000, 0xbc00 },
+-	{ 0x5501000, 0xb7cc },
+-	{ 0x54ed000, 0xb898 },
+-	{ 0x5515000, 0xeb6c },
+-	{ 0x552d000, 0xc05c },
+-	{ 0x5545000, 0xb964 },
+-	{ 0x5575000, 0xb948 },
+-	{ 0x555d000, 0xbd34 },
+-	{ 0x5589000, 0xaff0 },
+-	{ 0x559d000, 0xbedc },
+-	{ 0x55b5000, 0xc240 },
+-	{ 0x55cd000, 0xf490 },
+-	{ 0x55e5000, 0x1011c },
+-	{ 0x5601000, 0xb388 },
+-	{ 0x5615000, 0xb8b8 },
+-	{ 0x5629000, 0xbc40 },
+-	{ 0x563d000, 0xb8d8 },
+-	{ 0x5651000, 0xb80c },
+-	{ 0x5665000, 0xc2dc },
+-	{ 0x567d000, 0xb7dc },
+-	{ 0x5691000, 0xb940 },
+-	{ 0x56a5000, 0xbcf4 },
+-	{ 0x56c1000, 0xc4a4 },
+-	{ 0x56d9000, 0xc794 },
+-	{ 0x56f1000, 0xc148 },
+-	{ 0x5711000, 0xd030 },
+-	{ 0x5725000, 0xe098 },
+-	{ 0x573d000, 0x6c5c },
+-	{ 0x5749000, 0xcc88 },
+-	{ 0x575d000, 0x5eb0 },
+-	{ 0x5769000, 0x6c64 },
+-	{ 0x5775000, 0xc664 },
+-	{ 0x5789000, 0xc7e4 },
+-	{ 0x579d000, 0x6c64 },
+-	{ 0x57a9000, 0x5b60 },
+-	{ 0x57b5000, 0x5e04 },
+-	{ 0x57f1000, 0x119bc },
+-	{ 0x57c9000, 0xa698 },
+-	{ 0x57d9000, 0x11c50 },
+-	{ 0x580d000, 0x7618 },
+-	{ 0x5819000, 0xe4c0 },
+-	{ 0x582d000, 0xe120 },
+-	{ 0x5841000, 0x9fa0 },
+-	{ 0x5851000, 0xa060 },
+-	{ 0x5861000, 0x9cc4 },
+-	{ 0x5871000, 0xe350 },
+-	{ 0x5889000, 0xbcc0 },
+-	{ 0x58a1000, 0x690c },
+-	{ 0x58ad000, 0xd604 },
+-	{ 0x58c5000, 0x52f4 },
+-	{ 0x71a1000, 0xb7f4 },
+-	{ 0x71b5000, 0xc568 },
+-	{ 0x71cd000, 0xab94 },
+-	{ 0x58dd000, 0xc878 },
+-	{ 0x58f5000, 0xbbc0 },
+-	{ 0x590d000, 0xbbf0 },
+-	{ 0x5921000, 0xb824 },
+-	{ 0x5931000, 0xb90c },
+-	{ 0x5955000, 0xbbfc },
+-	{ 0x5945000, 0xc304 },
+-	{ 0x5965000, 0xbeec },
+-	{ 0x5975000, 0xbe0c },
+-	{ 0x5985000, 0xb88c },
+-	{ 0x599d000, 0xb8f4 },
+-	{ 0x59c9000, 0xbbe0 },
+-	{ 0x59d9000, 0xbbf8 },
+-	{ 0x59f1000, 0xc734 },
+-	{ 0x59b1000, 0xb854 },
+-	{ 0x6595000, 0xc7c4 },
+-	{ 0x5a09000, 0xd034 },
+-	{ 0x5b31000, 0xc4c8 },
+-	{ 0x5b45000, 0xbf00 },
+-	{ 0x5b55000, 0xb448 },
+-	{ 0x5a25000, 0xcd68 },
+-	{ 0x5a4d000, 0xcac8 },
+-	{ 0x5a39000, 0xccfc },
+-	{ 0x5a61000, 0xd02c },
+-	{ 0x5a75000, 0xd688 },
+-	{ 0x5a89000, 0xbff8 },
+-	{ 0x5a99000, 0xca3c },
+-	{ 0x5aad000, 0xcdc4 },
+-	{ 0x5ac1000, 0xc82c },
+-	{ 0x5ad9000, 0x5b58 },
+-	{ 0x5ae9000, 0xca60 },
+-	{ 0x5afd000, 0xca98 },
+-	{ 0x5b19000, 0xbb48 },
+-	{ 0x5b69000, 0xc688 },
+-	{ 0x5b85000, 0xb7d8 },
+-	{ 0x5b9d000, 0xbdf0 },
+-	{ 0x5bad000, 0xbfe0 },
+-	{ 0x5bc1000, 0xbc40 },
+-	{ 0x5bd9000, 0xb944 },
+-	{ 0x5be9000, 0xbecc },
+-	{ 0x5c01000, 0xd440 },
+-	{ 0x5c1d000, 0xbac8 },
+-	{ 0x5c35000, 0xba58 },
+-	{ 0x5c4d000, 0xb954 },
+-	{ 0x5c5d000, 0xbf58 },
+-	{ 0x5c6d000, 0xbec4 },
+-	{ 0x5c7d000, 0xd450 },
+-	{ 0x5c91000, 0xc0d0 },
+-	{ 0x5ca5000, 0xbba4 },
+-	{ 0x5cbd000, 0xc1cc },
+-	{ 0x5cd5000, 0xc03c },
+-	{ 0x5cf1000, 0xc018 },
+-	{ 0x5d25000, 0xbce8 },
+-	{ 0x5d3d000, 0xc0cc },
+-	{ 0x5d0d000, 0xb5e4 },
+-	{ 0x5d55000, 0xc828 },
+-	{ 0x5df5000, 0xb3fc },
+-	{ 0x5d71000, 0xb8f4 },
+-	{ 0x5d89000, 0xc190 },
+-	{ 0x5d9d000, 0xc94c },
+-	{ 0x5db9000, 0xbf18 },
+-	{ 0x5dc9000, 0xbb1c },
+-	{ 0x5ddd000, 0xb95c },
+-	{ 0x5e09000, 0xbb00 },
+-	{ 0x5e1d000, 0xce10 },
+-	{ 0x5e39000, 0xc678 },
+-	{ 0x5e4d000, 0xc7e4 },
+-	{ 0x5e61000, 0xc5dc },
+-	{ 0x5e7d000, 0xb8b8 },
+-	{ 0x5e95000, 0xbf04 },
+-	{ 0x5ea5000, 0xb8fc },
+-	{ 0x5eb5000, 0xc1d0 },
+-	{ 0x5ec9000, 0xd5ac },
+-	{ 0x5edd000, 0x6180 },
+-	{ 0x5ee9000, 0xb84c },
+-	{ 0x5ef9000, 0xdc88 },
+-	{ 0x5f0d000, 0xb8f8 },
+-	{ 0x5f1d000, 0xc9c0 },
+-	{ 0x5f31000, 0xc5d0 },
+-	{ 0x5f45000, 0xcbb4 },
+-	{ 0x5f59000, 0xaf7c },
+-	{ 0x5f6d000, 0xcc50 },
+-	{ 0x5f89000, 0xb8cc },
+-	{ 0x5f9d000, 0xcf44 },
+-	{ 0x5fb9000, 0xb9d8 },
+-	{ 0x5fcd000, 0xbc4c },
+-	{ 0x5fe1000, 0xb8e8 },
+-	{ 0x601d000, 0xc568 },
+-	{ 0x5ff9000, 0xbe88 },
+-	{ 0x6009000, 0xbd30 },
+-	{ 0x6035000, 0xc150 },
+-	{ 0x6051000, 0xbaf8 },
+-	{ 0x6061000, 0xbcf8 },
+-	{ 0x6071000, 0xbde0 },
+-	{ 0x6085000, 0xb8c8 },
+-	{ 0x609d000, 0xc2d0 },
+-	{ 0x60b9000, 0xbd74 },
+-	{ 0x6121000, 0xc7e0 },
+-	{ 0x6149000, 0xc7dc },
+-	{ 0x6135000, 0xc800 },
+-	{ 0x615d000, 0xbf6c },
+-	{ 0x616d000, 0xb4b8 },
+-	{ 0x6185000, 0xbff8 },
+-	{ 0x6195000, 0xc9a0 },
+-	{ 0x61a9000, 0xbd20 },
+-	{ 0x61bd000, 0xc8a4 },
+-	{ 0x61d9000, 0xb288 },
+-	{ 0x61e9000, 0xbdb0 },
+-	{ 0x61fd000, 0xb9fc },
+-	{ 0x620d000, 0xb4a0 },
+-	{ 0x6225000, 0xbb18 },
+-	{ 0x623d000, 0xb6c8 },
+-	{ 0x624d000, 0xc754 },
+-	{ 0x6261000, 0xb9a8 },
+-	{ 0x6271000, 0xbda8 },
+-	{ 0x6281000, 0xb8b8 },
+-	{ 0x6291000, 0xb524 },
+-	{ 0x62a1000, 0xbf44 },
+-	{ 0x62b1000, 0xc224 },
+-	{ 0x62c5000, 0xbf18 },
+-	{ 0x62dd000, 0xc478 },
+-	{ 0x62f1000, 0xc2b0 },
+-	{ 0x6305000, 0xc7fc },
+-	{ 0x6319000, 0xc314 },
+-	{ 0x632d000, 0xcb54 },
+-	{ 0x6341000, 0xca0c },
+-	{ 0x6359000, 0xc144 },
+-	{ 0x60d1000, 0xc8d4 },
+-	{ 0x60e5000, 0xa828 },
+-	{ 0x60f5000, 0xa7a8 },
+-	{ 0x6109000, 0xb924 },
+-	{ 0x6385000, 0xbb10 },
+-	{ 0x6371000, 0xb9c4 },
+-	{ 0x65ad000, 0xc0dc },
+-	{ 0x6399000, 0xbf50 },
+-	{ 0x63b1000, 0xbb34 },
+-	{ 0x63c5000, 0xc2cc },
+-	{ 0x63e1000, 0xbf60 },
+-	{ 0x63f1000, 0xb818 },
+-	{ 0x6401000, 0xc6b4 },
+-	{ 0x6415000, 0xb91c },
+-	{ 0x6425000, 0x5f6c },
+-	{ 0x6435000, 0xc1cc },
+-	{ 0x6449000, 0xcee0 },
+-	{ 0x645d000, 0xc6e4 },
+-	{ 0x6485000, 0xce40 },
+-	{ 0x6471000, 0xc720 },
+-	{ 0x6499000, 0xab68 },
+-	{ 0x64a9000, 0xcca4 },
+-	{ 0x64bd000, 0xab60 },
+-	{ 0x64cd000, 0xc118 },
+-	{ 0x64e1000, 0xc360 },
+-	{ 0x64f5000, 0xcc98 },
+-	{ 0x6509000, 0xc384 },
+-	{ 0x651d000, 0xcec8 },
+-	{ 0x6539000, 0xbdbc },
+-	{ 0x654d000, 0xc5e0 },
+-	{ 0x6565000, 0xb708 },
+-	{ 0x6579000, 0xc064 },
+-	{ 0x65c9000, 0xb368 },
+-	{ 0x65dd000, 0xaee4 },
+-	{ 0x65f1000, 0xa210 },
+-	{ 0x6605000, 0x9bf4 },
+-	{ 0x6621000, 0xc238 },
+-	{ 0x6635000, 0x393c },
+-	{ 0x663d000, 0xc638 },
+-	{ 0x6655000, 0xbd84 },
+-	{ 0x666d000, 0xbcb4 },
+-	{ 0x6685000, 0xd9f0 },
+-	{ 0x6699000, 0xda10 },
+-	{ 0x66c1000, 0xe430 },
+-	{ 0x66d5000, 0xebf0 },
+-	{ 0x66ad000, 0xda28 },
+-	{ 0x66e9000, 0xda40 },
+-	{ 0x66fd000, 0xdd08 },
+-	{ 0x6711000, 0xda34 },
+-	{ 0x6725000, 0xda2c },
+-	{ 0x6739000, 0xda30 },
+-	{ 0x674d000, 0xd9d4 },
+-	{ 0x6761000, 0xd8b8 },
+-	{ 0x6775000, 0xeba8 },
+-	{ 0x6789000, 0xd9cc },
+-	{ 0x679d000, 0xda2c },
+-	{ 0x67b1000, 0xd980 },
+-	{ 0x67cd000, 0xfb3c },
+-	{ 0x67e1000, 0xefa0 },
+-	{ 0x67fd000, 0xbc00 },
+-	{ 0x6829000, 0xb4b8 },
+-	{ 0x6839000, 0xb7fc },
+-	{ 0x6849000, 0xb578 },
+-	{ 0x6859000, 0xb5fc },
+-	{ 0x6869000, 0xbd6c },
+-	{ 0x6879000, 0xb508 },
+-	{ 0x6811000, 0xe110 },
+-	{ 0x68a9000, 0xbd1c },
+-	{ 0x68b9000, 0xe0c8 },
+-	{ 0x68d5000, 0xbb24 },
+-	{ 0x68e1000, 0xba68 },
+-	{ 0x6891000, 0xa2c0 },
+-	{ 0x68f9000, 0xbf00 },
+-	{ 0x6911000, 0xc10c },
+-	{ 0x692d000, 0xc114 },
+-	{ 0x693d000, 0xb014 },
+-	{ 0x6955000, 0xc7d0 },
+-	{ 0x696d000, 0xb7f0 },
+-	{ 0x697d000, 0xb7f0 },
+-	{ 0x6991000, 0xb79c },
+-	{ 0x69a5000, 0xb79c },
+-	{ 0x69b9000, 0xbab4 },
+-	{ 0x69cd000, 0xb8a0 },
+-	{ 0x69e5000, 0xb9f0 },
+-	{ 0x69f9000, 0xb958 },
+-	{ 0x6a39000, 0xbb10 },
+-	{ 0x6a11000, 0xbd94 },
+-	{ 0x6a25000, 0xbd28 },
+-	{ 0x6a51000, 0xb798 },
+-	{ 0x6a65000, 0xb8dc },
+-	{ 0x6a79000, 0xc2fc },
+-	{ 0x6a91000, 0xb8b0 },
+-	{ 0x6aa5000, 0xb420 },
+-	{ 0x6ad5000, 0xbc18 },
+-	{ 0x6ae9000, 0xb61c },
+-	{ 0x6afd000, 0xb7e4 },
+-	{ 0x6abd000, 0xb8d4 },
+-	{ 0x6b15000, 0xb948 },
+-	{ 0x6b29000, 0xb928 },
+-	{ 0x6b41000, 0xd5fc },
+-	{ 0x6b55000, 0xd4a0 },
+-	{ 0x6b69000, 0xd5e4 },
+-	{ 0x6b7d000, 0x61b8 },
+-	{ 0x6b89000, 0xd490 },
+-	{ 0x6ba5000, 0xc9c8 },
+-	{ 0x6bc1000, 0x5454 },
+-	{ 0x6bd5000, 0xbb7c },
+-	{ 0x6bed000, 0xbff0 },
+-	{ 0x6c01000, 0xf0dc },
+-	{ 0x6c15000, 0xf0d8 },
+-	{ 0x6c59000, 0xc434 },
+-	{ 0x6c2d000, 0xd210 },
+-	{ 0x6c41000, 0xba04 },
+-	{ 0x6c71000, 0xc850 },
+-	{ 0x6c89000, 0x116e8 },
+-	{ 0x6cb1000, 0x132dc },
+-	{ 0x6ca1000, 0x93f0 },
+-	{ 0x6cd1000, 0xcec8 },
+-	{ 0x6d11000, 0xc97c },
+-	{ 0x6d29000, 0xb79c },
+-	{ 0x6cf9000, 0xb8d8 },
+-	{ 0x6ced000, 0xb964 },
+-	{ 0x6d3d000, 0xbdc8 },
+-	{ 0x6d51000, 0xc778 },
+-	{ 0x6d6d000, 0x32cc },
+-	{ 0x6d81000, 0xbed0 },
+-	{ 0x7151000, 0xb904 },
+-	{ 0x6d99000, 0xb850 },
+-	{ 0x6dad000, 0xbaa4 },
+-	{ 0x6dd5000, 0xbdec },
+-	{ 0x6ded000, 0xc99c },
+-	{ 0x6dc1000, 0xb3dc },
+-	{ 0x6e49000, 0xca88 },
+-	{ 0x6e09000, 0xc0b0 },
+-	{ 0x6e25000, 0xbdd0 },
+-	{ 0x6e35000, 0xbdd0 },
+-	{ 0x6e61000, 0xbee4 },
+-	{ 0x6e79000, 0xbdc0 },
+-	{ 0x6e91000, 0xb8f0 },
+-	{ 0x6ea5000, 0xba58 },
+-	{ 0x6ebd000, 0xc208 },
+-	{ 0x6f09000, 0xb250 },
+-	{ 0x6f1d000, 0xbba4 },
+-	{ 0x6f31000, 0xc720 },
+-	{ 0x6ed9000, 0xb428 },
+-	{ 0x6ef1000, 0xbbb8 },
+-	{ 0x6f4d000, 0xc364 },
+-	{ 0x6f69000, 0xbb8c },
+-	{ 0x6f7d000, 0xd70c },
+-	{ 0x6f99000, 0xc6e4 },
+-	{ 0x7165000, 0xb950 },
+-	{ 0x6fc9000, 0xb938 },
+-	{ 0x6ff1000, 0xc2a4 },
+-	{ 0x6fe1000, 0xc254 },
+-	{ 0x6fb5000, 0xb9a4 },
+-	{ 0x700d000, 0xb9c8 },
+-	{ 0x7065000, 0xc388 },
+-	{ 0x7021000, 0xbd54 },
+-	{ 0x7039000, 0xbcb8 },
+-	{ 0x707d000, 0xbb04 },
+-	{ 0x7095000, 0xc010 },
+-	{ 0x70a9000, 0xc030 },
+-	{ 0x7051000, 0xa408 },
+-	{ 0x70c5000, 0xc5f0 },
+-	{ 0x70e1000, 0xb8f0 },
+-	{ 0x70f9000, 0xbb30 },
+-	{ 0x7111000, 0xbdbc },
+-	{ 0x7125000, 0xb990 },
+-	{ 0x7139000, 0xbb84 },
+-	{ 0x7179000, 0xb7b0 },
+-	{ 0x7189000, 0xb744 },
+-	{ 0x71d9000, 0x20 },
+-	{ 0x71dd000, 0x4a2c },
+-	{ 0x71e5000, 0x378d },
+-	{ 0x71e9000, 0x3ece },
+-	{ 0x5309000, 0x2cf },
+-	{ 0x76ad000, 0x2c9 },
+-	{ 0x4a71000, 0x134 },
+-	{ 0x4a75000, 0x1b28 },
+-	{ 0x4a79000, 0x4c0c0 },
+-	{ 0x4ac9000, 0x8f },
+-	{ 0x4acd000, 0x3b80 },
+-	{ 0x4ad1000, 0x238 },
+-	{ 0x4ad5000, 0x98 },
+-	{ 0x4ad9000, 0xb3c3 },
+-	{ 0x4ae5000, 0x1c5c },
+-	{ 0x4f29000, 0x3df2b6 },
+-	{ 0x71ed000, 0x493ba },
+-	{ 0x4ae9000, 0x134 },
+-	{ 0x4aed000, 0x1b28 },
+-	{ 0x4af1000, 0x55b1 },
+-	{ 0x4af9000, 0x98 },
+-	{ 0x4afd000, 0x460 },
+-	{ 0x4b01000, 0xdc },
+-	{ 0x4b05000, 0x98 },
+-	{ 0x4b09000, 0x102c },
+-	{ 0x4b0d000, 0x1c5c },
+-	{ 0x4b11000, 0x134 },
+-	{ 0x4b15000, 0x1b28 },
+-	{ 0x4b19000, 0x43c7c },
+-	{ 0x4b5d000, 0xcc },
+-	{ 0x4b61000, 0x1688bc },
+-	{ 0x4ccd000, 0x4c0 },
+-	{ 0x4cd1000, 0x98 },
+-	{ 0x4cd5000, 0xb1a5 },
+-	{ 0x4ce1000, 0x1c5c },
+-	{ 0x4ce5000, 0x200 },
+-	{ 0x4ce9000, 0x1b28 },
+-	{ 0x4ced000, 0x4ff70 },
+-	{ 0x4d3d000, 0xf8 },
+-	{ 0x4d41000, 0x16b250 },
+-	{ 0x4ead000, 0x980 },
+-	{ 0x4eb1000, 0x130 },
+-	{ 0x4eb5000, 0x1452b },
+-	{ 0x4ecd000, 0x1d28 },
+-	{ 0x4ed1000, 0x200 },
+-	{ 0x4ed5000, 0x1b28 },
+-	{ 0x4ed9000, 0xcecd },
+-	{ 0x4ee9000, 0xc2 },
+-	{ 0x4eed000, 0x840 },
+-	{ 0x4ef1000, 0x288 },
+-	{ 0x4ef5000, 0x130 },
+-	{ 0x4ef9000, 0x1b48 },
+-	{ 0x4efd000, 0x1d28 },
+-	{ 0x4f01000, 0x134 },
+-	{ 0x4f05000, 0x1b28 },
+-	{ 0x4f09000, 0x7d3b },
+-	{ 0x4f11000, 0xbb },
+-	{ 0x4f15000, 0x334 },
+-	{ 0x4f19000, 0x10c },
+-	{ 0x4f1d000, 0x98 },
+-	{ 0x4f21000, 0x1510 },
+-	{ 0x4f25000, 0x1c5c },
+-	{ 0x7239000, 0x2ecfa },
+-	{ 0x7269000, 0x3a39c0 },
++	{ 0x1170600, 0x314 },
++	{ 0x1174600, 0x1c08 },
++	{ 0x1178600, 0x2468 },
++	{ 0x117c600, 0x1c100 },
++	{ 0x119c600, 0x18ed4c },
++	{ 0x132c600, 0x117bd8 },
++	{ 0x1444600, 0x868 },
++	{ 0x1448600, 0x110eb },
++	{ 0x145c600, 0x17c10 },
++	{ 0x1474600, 0xa604 },
++	{ 0x1480600, 0x717a0 },
++	{ 0x14f4600, 0x11c3a4 },
++	{ 0x1614600, 0x8004 },
++	{ 0x1620600, 0x21e4c },
++	{ 0x1644600, 0x5888 },
++	{ 0x164c600, 0x25cd8 },
++	{ 0x1674600, 0x2fbd0 },
++	{ 0x16a4600, 0x44 },
++	{ 0x16a8600, 0x77fcd4 },
++	{ 0x1e28600, 0x71bd8 },
++	{ 0x1e9c600, 0xbb8 },
++	{ 0x1ea0600, 0x1ef84 },
++	{ 0x1ec0600, 0x1f1c },
++	{ 0x14600, 0x193 },
++	{ 0x18600, 0x195 },
++	{ 0x1c600, 0x22b },
++	{ 0x6cc8600, 0x4ad0 },
++	{ 0x6cd0600, 0x4ad0 },
++	{ 0x6cd8600, 0x4ad0 },
++	{ 0x6ce0600, 0x4ad0 },
++	{ 0x6ce8600, 0x4ad0 },
++	{ 0x6cf0600, 0x4ad0 },
++	{ 0x6cf8600, 0x4ad0 },
++	{ 0x6d00600, 0x4ad0 },
++	{ 0x6d08600, 0x4ad0 },
++	{ 0x6d10600, 0x4ad0 },
++	{ 0x6d18600, 0x4ad0 },
++	{ 0x6d20600, 0x4ad0 },
++	{ 0x6d28600, 0x4ad0 },
++	{ 0x6d30600, 0x4ad0 },
++	{ 0x6d38600, 0x4ad0 },
++	{ 0x6d40600, 0x4ad0 },
++	{ 0x6d48600, 0x4ad0 },
++	{ 0x6d50600, 0x4ad0 },
++	{ 0x6d58600, 0x4ad0 },
++	{ 0x6d60600, 0x4ad0 },
++	{ 0x6d68600, 0x4ad0 },
++	{ 0x6d70600, 0x4ad0 },
++	{ 0x6d78600, 0x4ad0 },
++	{ 0x6d80600, 0x4ad0 },
++	{ 0x6d88600, 0x4ad0 },
++	{ 0x1ec4600, 0x134 },
++	{ 0x1ec8600, 0x1a28 },
++	{ 0x1ecc600, 0x1489f },
++	{ 0x1ee4600, 0x63b0 },
++	{ 0x1eec600, 0x7c },
++	{ 0x1ef0600, 0x88 },
++	{ 0x1ef4600, 0x88 },
++	{ 0x1ef8600, 0x110 },
++	{ 0x1efc600, 0x1b5c },
++	{ 0x1f00600, 0x154 },
++	{ 0x1f04600, 0x1a48 },
++	{ 0x1f08600, 0x19c0 },
++	{ 0x1f0c600, 0x29bcc },
++	{ 0x1f38600, 0x140b5c },
++	{ 0x207c600, 0xa483c },
++	{ 0x2124600, 0x810 },
++	{ 0x2128600, 0xd553 },
++	{ 0x2138600, 0x1b9c },
++	{ 0x20600, 0x193 },
++	{ 0x213c600, 0x114 },
++	{ 0x2140600, 0x1a08 },
++	{ 0x2144600, 0x305d8 },
++	{ 0x2178600, 0x308 },
++	{ 0x217c600, 0x80 },
++	{ 0x2180600, 0x80 },
++	{ 0x2184600, 0x4f0 },
++	{ 0x2188600, 0x1b1c },
++	{ 0x218c600, 0x1c8 },
++	{ 0x2190600, 0x1a08 },
++	{ 0x2194600, 0x3c418 },
++	{ 0x21d4600, 0x5e0 },
++	{ 0x21d8600, 0x100 },
++	{ 0x21dc600, 0x100 },
++	{ 0x21e0600, 0xed0 },
++	{ 0x21e4600, 0x1bd0 },
++	{ 0x21e8600, 0x16c },
++	{ 0x21ec600, 0x4fa4 },
++	{ 0x21f4600, 0x14 },
++	{ 0x21f8600, 0x7a },
++	{ 0x21fc600, 0x16a },
++	{ 0x2200600, 0xc },
++	{ 0x2204600, 0x4 },
++	{ 0x2208600, 0x17 },
++	{ 0x220c600, 0x6 },
++	{ 0x2210600, 0x6 },
++	{ 0x2214600, 0x6 },
++	{ 0x2218600, 0x6 },
++	{ 0x221c600, 0xcc7c },
++	{ 0x222c600, 0x3f4 },
++	{ 0x683c600, 0xf0 },
++	{ 0x6840600, 0x170 },
++	{ 0x6844600, 0x14 },
++	{ 0x6848600, 0x4 },
++	{ 0x684c600, 0x18 },
++	{ 0x6850600, 0x14 },
++	{ 0x6854600, 0x8 },
++	{ 0x6858600, 0x8 },
++	{ 0x685c600, 0x8 },
++	{ 0x6860600, 0x219a0 },
++	{ 0x6884600, 0x18410 },
++	{ 0x68a0600, 0x4880 },
++	{ 0x68a8600, 0x2d4 },
++	{ 0x2230600, 0x200 },
++	{ 0x2234600, 0x1a28 },
++	{ 0x2238600, 0x3cc5 },
++	{ 0x223c600, 0x1890 },
++	{ 0x2240600, 0x108 },
++	{ 0x2244600, 0x110 },
++	{ 0x2248600, 0x110 },
++	{ 0x224c600, 0x870 },
++	{ 0x2250600, 0x1c28 },
++	{ 0x68ac600, 0x6442b },
++	{ 0x2254600, 0x200 },
++	{ 0x2258600, 0x1a28 },
++	{ 0x225c600, 0x193a8 },
++	{ 0x2278600, 0x6ab0 },
++	{ 0x2280600, 0x130 },
++	{ 0x2284600, 0x110 },
++	{ 0x2288600, 0x110 },
++	{ 0x228c600, 0x990 },
++	{ 0x2290600, 0x1c28 },
++	{ 0x2294600, 0x134 },
++	{ 0x2298600, 0x1a28 },
++	{ 0x229c600, 0x110d5c },
++	{ 0x23b0600, 0x15fcc8 },
++	{ 0x2510600, 0x340 },
++	{ 0x2514600, 0x88 },
++	{ 0x2518600, 0x88 },
++	{ 0x251c600, 0x1f30 },
++	{ 0x2520600, 0x1b5c },
++	{ 0x6d90600, 0x1e4 },
++	{ 0x2524600, 0x134 },
++	{ 0x2528600, 0x1a28 },
++	{ 0x252c600, 0x47052 },
++	{ 0x2574600, 0xf618 },
++	{ 0x2584600, 0x344 },
++	{ 0x2588600, 0x88 },
++	{ 0x258c600, 0x88 },
++	{ 0x2590600, 0x1378 },
++	{ 0x2594600, 0x1b5c },
++	{ 0x2598600, 0x200 },
++	{ 0x259c600, 0x1a28 },
++	{ 0x25a0600, 0x1992c },
++	{ 0x25bc600, 0x81b0 },
++	{ 0x25c8600, 0x108 },
++	{ 0x25cc600, 0x110 },
++	{ 0x25d0600, 0x110 },
++	{ 0x25d4600, 0xf78 },
++	{ 0x25d8600, 0x1c28 },
++	{ 0x25dc600, 0x134 },
++	{ 0x25e0600, 0x1a28 },
++	{ 0x25e4600, 0x29cd09 },
++	{ 0x2884600, 0xd290 },
++	{ 0x2894600, 0x314 },
++	{ 0x2898600, 0x88 },
++	{ 0x289c600, 0x88 },
++	{ 0x28a0600, 0x678 },
++	{ 0x28a4600, 0x1b5c },
++	{ 0x28a8600, 0x134 },
++	{ 0x28ac600, 0x1a28 },
++	{ 0x28b0600, 0x11de8 },
++	{ 0x28c4600, 0x7d80 },
++	{ 0x28cc600, 0xcc },
++	{ 0x28d0600, 0x88 },
++	{ 0x28d4600, 0x88 },
++	{ 0x28d8600, 0x1b0 },
++	{ 0x28dc600, 0x1b5c },
++	{ 0x24600, 0x3a2b0 },
++	{ 0x28e0600, 0x134 },
++	{ 0x28e4600, 0x1a28 },
++	{ 0x28e8600, 0xd6e3f },
++	{ 0x29c0600, 0x204a8 },
++	{ 0x29e4600, 0x400 },
++	{ 0x29e8600, 0x88 },
++	{ 0x29ec600, 0x88 },
++	{ 0x29f0600, 0xb748 },
++	{ 0x29fc600, 0x1b5c },
++	{ 0x2a00600, 0x134 },
++	{ 0x2a04600, 0x1a28 },
++	{ 0x2a08600, 0x3874f },
++	{ 0x2a44600, 0x144f8 },
++	{ 0x2a5c600, 0xec },
++	{ 0x2a60600, 0x88 },
++	{ 0x2a64600, 0x88 },
++	{ 0x2a68600, 0x838 },
++	{ 0x2a6c600, 0x1b5c },
++	{ 0x2a70600, 0x134 },
++	{ 0x2a74600, 0x1a28 },
++	{ 0x2a78600, 0x11740 },
++	{ 0x2a8c600, 0x2080 },
++	{ 0x2a90600, 0xac },
++	{ 0x2a94600, 0x88 },
++	{ 0x2a98600, 0x88 },
++	{ 0x2a9c600, 0x188 },
++	{ 0x2aa0600, 0x1b5c },
++	{ 0x2aa4600, 0x3f4 },
++	{ 0x2aa8600, 0x1ce8 },
++	{ 0x2aac600, 0xb030 },
++	{ 0x2ab8600, 0x2238 },
++	{ 0x2abc600, 0x359c0 },
++	{ 0x2af4600, 0x4a1d3 },
++	{ 0x2b40600, 0xc8b8 },
++	{ 0x2b50600, 0x2078c },
++	{ 0x2b74600, 0x57054 },
++	{ 0x2bcc600, 0x494 },
++	{ 0x2bd0600, 0x2701dc },
++	{ 0x2e44600, 0x133000 },
++	{ 0x2f78600, 0x1495390 },
++	{ 0x4410600, 0x4a530 },
++	{ 0x445c600, 0x2d },
++	{ 0x4460600, 0x7a590 },
++	{ 0x44dc600, 0xd13611 },
++	{ 0x51f0600, 0x2eea50 },
++	{ 0x54e0600, 0x11340 },
++	{ 0x54f4600, 0xa6be6 },
++	{ 0x559c600, 0xa16000 },
++	{ 0x5fb4600, 0x10000 },
++	{ 0x5fc4600, 0x100000 },
++	{ 0x60c4600, 0x13e44 },
++	{ 0x60d8600, 0x1308 },
++	{ 0x60dc600, 0xe0 },
++	{ 0x60e0600, 0x69fe0 },
++	{ 0x614c600, 0x20dc },
++	{ 0x598600, 0x3004 },
++	{ 0x5a0600, 0x3004 },
++	{ 0x5a8600, 0x2d5c },
++	{ 0x5b8600, 0x2fa4 },
++	{ 0x5c0600, 0x2fa4 },
++	{ 0x5c8600, 0x2cd8 },
++	{ 0x630600, 0x45f0 },
++	{ 0x5dc600, 0x2eb4 },
++	{ 0x5e4600, 0x2eb4 },
++	{ 0x5ec600, 0x2dc8 },
++	{ 0x5fc600, 0x3770 },
++	{ 0x604600, 0x34d8 },
++	{ 0x614600, 0x2e94 },
++	{ 0x61c600, 0x2e94 },
++	{ 0x624600, 0x2c64 },
++	{ 0x65c600, 0x45f0 },
++	{ 0x648600, 0x2eb4 },
++	{ 0x650600, 0x2dc8 },
++	{ 0x6a0600, 0x45f0 },
++	{ 0x674600, 0x2eb4 },
++	{ 0x67c600, 0x2dc8 },
++	{ 0x68c600, 0x2e94 },
++	{ 0x694600, 0x2c64 },
++	{ 0x6b4600, 0x3000 },
++	{ 0x6bc600, 0x2d58 },
++	{ 0x6cc600, 0x2fa8 },
++	{ 0x6d4600, 0x2fa8 },
++	{ 0x6dc600, 0x2ce0 },
++	{ 0x6e0600, 0x20 },
++	{ 0x6e4600, 0x647 },
++	{ 0x704600, 0xb558 },
++	{ 0x71c600, 0xaee0 },
++	{ 0x734600, 0xb1bc },
++	{ 0x748600, 0xa2f8 },
++	{ 0x75c600, 0xbd28 },
++	{ 0x770600, 0xe4c8 },
++	{ 0x788600, 0xb9ec },
++	{ 0x79c600, 0xee3c },
++	{ 0x7b4600, 0xabb8 },
++	{ 0x7d0600, 0xca18 },
++	{ 0x7e4600, 0xca6c },
++	{ 0x7fc600, 0x6224 },
++	{ 0x808600, 0xb3b0 },
++	{ 0x818600, 0x5184 },
++	{ 0x824600, 0x622c },
++	{ 0x830600, 0xafa0 },
++	{ 0x840600, 0x6224 },
++	{ 0x84c600, 0x51d4 },
++	{ 0x858600, 0x50d0 },
++	{ 0x894600, 0x10640 },
++	{ 0x86c600, 0x9a74 },
++	{ 0x87c600, 0x10d70 },
++	{ 0x8b0600, 0x95f4 },
++	{ 0x8c0600, 0x96b8 },
++	{ 0x8d0600, 0x9738 },
++	{ 0x8e0600, 0x94f4 },
++	{ 0x8f0600, 0xd568 },
++	{ 0x90c600, 0x5c70 },
++	{ 0x918600, 0xc564 },
++	{ 0x930600, 0x4978 },
++	{ 0x1130600, 0xb824 },
++	{ 0x1144600, 0xba08 },
++	{ 0x1158600, 0xa3a4 },
++	{ 0x948600, 0xa32c },
++	{ 0x95c600, 0xbd78 },
++	{ 0xa00600, 0xba00 },
++	{ 0x984600, 0x9ee8 },
++	{ 0x974600, 0xbb88 },
++	{ 0x994600, 0xbc18 },
++	{ 0x9a4600, 0x9e78 },
++	{ 0x9b4600, 0xc330 },
++	{ 0x9c8600, 0x9d0c },
++	{ 0x9dc600, 0x5510 },
++	{ 0x9ec600, 0xb998 },
++	{ 0xa14600, 0xc160 },
++	{ 0xa30600, 0xbe64 },
++	{ 0xa48600, 0xb418 },
++	{ 0xa58600, 0x391c },
++	{ 0xa60600, 0xbc0c },
++	{ 0xa70600, 0xbccc },
++	{ 0xa84600, 0xb954 },
++	{ 0xa9c600, 0xbf3c },
++	{ 0xaac600, 0x55a4 },
++	{ 0xab8600, 0xc270 },
++	{ 0xacc600, 0xb9e0 },
++	{ 0xadc600, 0xbc70 },
++	{ 0xaf0600, 0xb9f8 },
++	{ 0xb04600, 0xb830 },
++	{ 0xb1c600, 0xb330 },
++	{ 0xb34600, 0xb6e8 },
++	{ 0xb4c600, 0xb6d0 },
++	{ 0xb90600, 0xb700 },
++	{ 0xba0600, 0x9d4c },
++	{ 0xbb8600, 0xb80c },
++	{ 0xbc8600, 0xb490 },
++	{ 0xbdc600, 0x3a80 },
++	{ 0xbec600, 0xb9c8 },
++	{ 0xbfc600, 0xb8e0 },
++	{ 0xc0c600, 0xb5b0 },
++	{ 0xc1c600, 0xb8d0 },
++	{ 0xc34600, 0xbc48 },
++	{ 0xc44600, 0xbbc4 },
++	{ 0xc54600, 0xba24 },
++	{ 0xc64600, 0xb648 },
++	{ 0xb64600, 0x9cf8 },
++	{ 0xb78600, 0xb960 },
++	{ 0xc78600, 0xbff4 },
++	{ 0xc8c600, 0xbb14 },
++	{ 0xc9c600, 0x564c },
++	{ 0xcac600, 0xb384 },
++	{ 0xcd0600, 0xba3c },
++	{ 0xcbc600, 0xc0b4 },
++	{ 0xce0600, 0x9f38 },
++	{ 0xcf0600, 0xb6ac },
++	{ 0xd00600, 0x9de8 },
++	{ 0xd10600, 0xb2ac },
++	{ 0xd20600, 0xa018 },
++	{ 0xd30600, 0xb43c },
++	{ 0xd40600, 0xba6c },
++	{ 0xd54600, 0xbe4c },
++	{ 0xd6c600, 0x93cc },
++	{ 0xd80600, 0x999c },
++	{ 0xd94600, 0x9890 },
++	{ 0xda8600, 0x92c8 },
++	{ 0xdc4600, 0xc108 },
++	{ 0xdd8600, 0x3820 },
++	{ 0xde0600, 0xbcf8 },
++	{ 0xdf4600, 0xb830 },
++	{ 0xe0c600, 0xd5fc },
++	{ 0xe20600, 0xbf84 },
++	{ 0xe30600, 0xd1f0 },
++	{ 0xe4c600, 0x9d10 },
++	{ 0xe5c600, 0xaee8 },
++	{ 0xe70600, 0xb790 },
++	{ 0xe8c600, 0xaecc },
++	{ 0xea4600, 0x9e18 },
++	{ 0xed0600, 0xa5f8 },
++	{ 0xeb8600, 0xb9d8 },
++	{ 0xee8600, 0x34b0 },
++	{ 0xef4600, 0xd170 },
++	{ 0xf0c600, 0xd11c },
++	{ 0xf2c600, 0xbb60 },
++	{ 0xf44600, 0xb05c },
++	{ 0xf58600, 0xb590 },
++	{ 0xf6c600, 0xb7d4 },
++	{ 0xf7c600, 0x9e18 },
++	{ 0xf94600, 0xb19c },
++	{ 0xfa8600, 0xb638 },
++	{ 0xfc0600, 0xbc24 },
++	{ 0xfd8600, 0xb4e4 },
++	{ 0xff0600, 0xa478 },
++	{ 0x1008600, 0xc274 },
++	{ 0x1024600, 0xa300 },
++	{ 0x1038600, 0xcf54 },
++	{ 0x1054600, 0xbaf0 },
++	{ 0x1090600, 0xbbec },
++	{ 0x1084600, 0xbee4 },
++	{ 0x106c600, 0xbb30 },
++	{ 0x10a8600, 0xa4dc },
++	{ 0x10bc600, 0x9e8c },
++	{ 0x10ec600, 0xb5ac },
++	{ 0x10d4600, 0x9f18 },
++	{ 0x1104600, 0xbef0 },
++	{ 0x1118600, 0xb580 },
++	{ 0x1164600, 0x20 },
++	{ 0x1168600, 0x1b15 },
++	{ 0x116c600, 0xeae },
++	{ 0x570600, 0x195 },
++	{ 0x6cc4600, 0x2c9 },
++	{ 0x60600, 0x50ccad },
++	{ 0x6150600, 0x134 },
++	{ 0x6154600, 0x1a28 },
++	{ 0x6158600, 0xcd3e6 },
++	{ 0x6228600, 0x1e990 },
++	{ 0x6248600, 0x404 },
++	{ 0x624c600, 0x88 },
++	{ 0x6250600, 0x88 },
++	{ 0x6254600, 0x9ea0 },
++	{ 0x6260600, 0x1b5c },
++	{ 0x6264600, 0x134 },
++	{ 0x6268600, 0x1a28 },
++	{ 0x626c600, 0x11f1e },
++	{ 0x6280600, 0x6550 },
++	{ 0x6288600, 0x7c },
++	{ 0x628c600, 0x88 },
++	{ 0x6290600, 0x88 },
++	{ 0x6294600, 0x128 },
++	{ 0x6298600, 0x1b5c },
++	{ 0x629c600, 0x200 },
++	{ 0x62a0600, 0x1a28 },
++	{ 0x62a4600, 0x221bd },
++	{ 0x62c8600, 0x8ae8 },
++	{ 0x62d4600, 0x128 },
++	{ 0x62d8600, 0x110 },
++	{ 0x62dc600, 0x110 },
++	{ 0x62e0600, 0xc48 },
++	{ 0x62e4600, 0x1c28 },
++	{ 0x62e8600, 0x134 },
++	{ 0x62ec600, 0x1a28 },
++	{ 0x62f0600, 0x3e516 },
++	{ 0x6330600, 0x139e3c },
++	{ 0x646c600, 0x1a8 },
++	{ 0x6470600, 0x88 },
++	{ 0x6474600, 0x88 },
++	{ 0x6478600, 0x1218 },
++	{ 0x647c600, 0x1b5c },
++	{ 0x6480600, 0x200 },
++	{ 0x6484600, 0x1a28 },
++	{ 0x6488600, 0x4be4c },
++	{ 0x64d4600, 0x13b038 },
++	{ 0x6610600, 0x350 },
++	{ 0x6614600, 0x110 },
++	{ 0x6618600, 0x110 },
++	{ 0x661c600, 0x3ae0 },
++	{ 0x6620600, 0x1c28 },
++	{ 0x6624600, 0x200 },
++	{ 0x6628600, 0x1a28 },
++	{ 0x662c600, 0x1d886 },
++	{ 0x664c600, 0x6dc0 },
++	{ 0x6654600, 0x128 },
++	{ 0x6658600, 0x110 },
++	{ 0x665c600, 0x110 },
++	{ 0x6660600, 0xbe8 },
++	{ 0x6664600, 0x1c28 },
++	{ 0x6668600, 0xd4 },
++	{ 0x666c600, 0x19c8 },
++	{ 0x6670600, 0xe2a4c },
++	{ 0x6754600, 0x7310 },
++	{ 0x675c600, 0x20 },
++	{ 0x6760600, 0x1a9c },
++	{ 0x6764600, 0x134 },
++	{ 0x6768600, 0x1a28 },
++	{ 0x676c600, 0x307c4 },
++	{ 0x67a0600, 0x6780 },
++	{ 0x67a8600, 0xd8 },
++	{ 0x67ac600, 0x88 },
++	{ 0x67b0600, 0x88 },
++	{ 0x67b4600, 0x5a0 },
++	{ 0x67b8600, 0x1b5c },
++	{ 0x67bc600, 0x200 },
++	{ 0x67c0600, 0x1a28 },
++	{ 0x67c4600, 0x552ee },
++	{ 0x681c600, 0x9990 },
++	{ 0x6828600, 0x240 },
++	{ 0x682c600, 0x110 },
++	{ 0x6830600, 0x110 },
++	{ 0x6834600, 0x1320 },
++	{ 0x6838600, 0x1c28 },
++	{ 0x6914600, 0x3ae500 },
+ };
+ static const struct { const char *path; uint32_t size; uint16_t ext, next; } fw_all[] = {
+-	{ "image/adsp.b00", 0x4d4, 0, 1 },
+-	{ "image/adsp.b01", 0x2098, 1, 1 },
+-	{ "image/adsp.b02", 0x14ef4, 2, 1 },
+-	{ "image/adsp.b03", 0x5e9c0, 3, 1 },
+-	{ "image/adsp.b04", 0x18f388, 4, 1 },
+-	{ "image/adsp.b05", 0x19f628, 5, 1 },
+-	{ "image/adsp.b06", 0xb60, 6, 1 },
+-	{ "image/adsp.b07", 0x63e4, 7, 1 },
+-	{ "image/adsp.b08", 0x6f6c, 8, 1 },
+-	{ "image/adsp.b09", 0x12dc, 9, 1 },
+-	{ "image/adsp.b10", 0x104, 10, 1 },
+-	{ "image/adsp.b12", 0xf2a0, 11, 1 },
+-	{ "image/adsp.b13", 0x11ae4, 12, 1 },
+-	{ "image/adsp.b14", 0xa4000, 13, 1 },
+-	{ "image/adsp.b15", 0x170484, 14, 1 },
+-	{ "image/adsp.b16", 0x44004, 15, 1 },
+-	{ "image/adsp.b17", 0x2dfb, 16, 1 },
+-	{ "image/adsp.b18", 0x1b60, 17, 1 },
+-	{ "image/adsp.b19", 0x2dc, 18, 1 },
+-	{ "image/adsp.b20", 0x1f60, 19, 1 },
+-	{ "image/adsp.b21", 0x6fec, 20, 1 },
+-	{ "image/adsp.b22", 0x3a56c, 21, 1 },
+-	{ "image/adsp.b23", 0x94000, 22, 1 },
+-	{ "image/adsp.b24", 0x4db23e, 23, 1 },
+-	{ "image/adsp.b25", 0x15dd6a, 24, 1 },
+-	{ "image/adsp.b26", 0x423c, 25, 1 },
+-	{ "image/adsp.b27", 0x51a74, 26, 1 },
+-	{ "image/adsp.b28", 0xb70, 27, 1 },
+-	{ "image/adsp.b29", 0xd1f98, 28, 1 },
+-	{ "image/adsp.b30", 0x50230, 29, 1 },
+-	{ "image/adsp.b31", 0xe00, 30, 1 },
+-	{ "image/adsp.b32", 0x13f0, 31, 1 },
+-	{ "image/adsp.b33", 0x23810, 32, 1 },
+-	{ "image/adsp.b34", 0x116400, 33, 1 },
+-	{ "image/adsp.b35", 0xd4, 34, 1 },
+-	{ "image/adsp.mdt", 0x256c, 35, 1 },
+-	{ "image/adspr.jsn", 0x193, 36, 1 },
+-	{ "image/adsps.jsn", 0x195, 37, 1 },
+-	{ "image/adspua.jsn", 0x22b, 38, 1 },
+-	{ "image/bdm7eu.bin", 0x66d8, 39, 1 },
+-	{ "image/bdm7eut.bin", 0x66d8, 40, 1 },
+-	{ "image/bdm7euu.bin", 0x66d8, 41, 1 },
+-	{ "image/bdm7gl.bin", 0x66d8, 42, 1 },
+-	{ "image/bdm7glt.bin", 0x66d8, 43, 1 },
+-	{ "image/bdm7glu.bin", 0x66d8, 44, 1 },
+-	{ "image/bdm7in.bin", 0x66d8, 45, 1 },
+-	{ "image/bdm7int.bin", 0x66d8, 46, 1 },
+-	{ "image/bdm7inu.bin", 0x66d8, 47, 1 },
+-	{ "image/bdm7mx.bin", 0x66d8, 48, 1 },
+-	{ "image/bdm7mxt.bin", 0x66d8, 49, 1 },
+-	{ "image/bdm7mxu.bin", 0x66d8, 50, 1 },
+-	{ "image/bdwlan.102", 0x66d8, 51, 1 },
+-	{ "image/bdwlan.104", 0x66d8, 52, 1 },
+-	{ "image/bdwlan.105", 0x66d8, 53, 1 },
+-	{ "image/bdwlan.106", 0x66d8, 54, 1 },
+-	{ "image/bdwlan.107", 0x66d8, 55, 1 },
+-	{ "image/bdwlan.108", 0x66d8, 56, 1 },
+-	{ "image/bdwlan.109", 0x66d8, 57, 1 },
+-	{ "image/bdwlan.10e", 0x66d8, 58, 1 },
+-	{ "image/bdwlan.10f", 0x66d8, 59, 1 },
+-	{ "image/bdwlan.111", 0x66d8, 60, 1 },
+-	{ "image/bdwlan.202", 0x66d8, 61, 1 },
+-	{ "image/bdwlan.203", 0x66d8, 62, 1 },
+-	{ "image/bdwlan.204", 0x66d8, 63, 1 },
+-	{ "image/bdwlan.206", 0x66d8, 64, 1 },
+-	{ "image/bdwlan.b04", 0x66d8, 65, 1 },
+-	{ "image/bdwlan.b07", 0x66d8, 66, 1 },
+-	{ "image/bdwlan.b09", 0x66d8, 67, 1 },
+-	{ "image/bdwlan.b0a", 0x66d8, 68, 1 },
+-	{ "image/bdwlan.b0b", 0x66d8, 69, 1 },
+-	{ "image/bdwlan.b0d", 0x66d8, 70, 1 },
+-	{ "image/bdwlan.b0e", 0x66d8, 71, 1 },
+-	{ "image/bdwlan.b0f", 0x66d8, 72, 1 },
+-	{ "image/bdwlan.b14", 0x66d8, 73, 1 },
+-	{ "image/bdwlan.b15", 0x66d8, 74, 1 },
+-	{ "image/bdwlan.b30", 0x66d8, 75, 1 },
+-	{ "image/bdwlan.b31", 0x66d8, 76, 1 },
+-	{ "image/bdwlan.b32", 0x66d8, 77, 1 },
+-	{ "image/bdwlan.b33", 0x66d8, 78, 1 },
+-	{ "image/bdwlan.b34", 0x66d8, 79, 1 },
+-	{ "image/bdwlan.b35", 0x66d8, 80, 1 },
+-	{ "image/bdwlan.b36", 0x66d8, 81, 1 },
+-	{ "image/bdwlan.b37", 0x66d8, 82, 1 },
+-	{ "image/bdwlan.b38", 0x66d8, 83, 1 },
+-	{ "image/bdwlan.bin", 0x66d8, 84, 1 },
+-	{ "image/bdwlans.202", 0x66d8, 85, 1 },
+-	{ "image/bdwlant.202", 0x66d8, 86, 1 },
+-	{ "image/bdwlanu.202", 0x66d8, 87, 1 },
+-	{ "image/bdwlanu.206", 0x66d8, 88, 1 },
+-	{ "image/bdwlanu.206", 0x66d8, 89, 1 },
+-	{ "image/cardapp.b00", 0x134, 90, 1 },
+-	{ "image/cardapp.b01", 0x1b28, 91, 1 },
+-	{ "image/cardapp.b02", 0x97d3, 92, 1 },
+-	{ "image/cardapp.b03", 0x91, 93, 1 },
+-	{ "image/cardapp.b04", 0x2b8, 94, 1 },
+-	{ "image/cardapp.b05", 0x14c, 95, 1 },
+-	{ "image/cardapp.b06", 0x98, 96, 1 },
+-	{ "image/cardapp.b07", 0x1cab, 97, 1 },
+-	{ "image/cardapp.mdt", 0x1c5c, 98, 1 },
+-	{ "image/cdsp.b00", 0x1d4, 99, 1 },
+-	{ "image/cdsp.b01", 0x1c18, 100, 1 },
+-	{ "image/cdsp.b02", 0x39898, 101, 1 },
+-	{ "image/cdsp.b03", 0x1a07c, 102, 1 },
+-	{ "image/cdsp.b04", 0x44c, 103, 1 },
+-	{ "image/cdsp.b05", 0x20db5c, 104, 1 },
+-	{ "image/cdsp.b06", 0x5b60, 105, 1 },
+-	{ "image/cdsp.b08", 0x95378, 106, 1 },
+-	{ "image/cdsp.b09", 0xa20, 107, 1 },
+-	{ "image/cdsp.b11", 0xe614, 108, 1 },
+-	{ "image/cdsp.mdt", 0x1dec, 109, 1 },
+-	{ "image/cdspr.jsn", 0x193, 110, 1 },
+-	{ "image/data.msc", 0x9c2df, 111, 1 },
+-	{ "image/featenab.b00", 0x200, 112, 1 },
+-	{ "image/featenab.b01", 0x4e70, 113, 1 },
+-	{ "image/featenab.b02", 0xa89d, 114, 1 },
+-	{ "image/featenab.b03", 0xc4, 115, 1 },
+-	{ "image/featenab.b04", 0x391, 116, 1 },
+-	{ "image/featenab.b05", 0x1c0, 117, 1 },
+-	{ "image/featenab.b06", 0x130, 118, 1 },
+-	{ "image/featenab.b07", 0x2231, 119, 1 },
+-	{ "image/featenab.mdt", 0x5070, 120, 1 },
+-	{ "image/fpctzapp.b00", 0x200, 121, 1 },
+-	{ "image/fpctzapp.b01", 0x1b28, 122, 1 },
+-	{ "image/fpctzapp.b02", 0x109ed8, 123, 1 },
+-	{ "image/fpctzapp.b03", 0x144, 124, 1 },
+-	{ "image/fpctzapp.b04", 0x103760, 125, 1 },
+-	{ "image/fpctzapp.b05", 0x468, 126, 1 },
+-	{ "image/fpctzapp.b06", 0x130, 127, 1 },
+-	{ "image/fpctzapp.b07", 0x24749, 128, 1 },
+-	{ "image/fpctzapp.mdt", 0x1d28, 129, 1 },
+-	{ "image/goodixfp.b00", 0x134, 130, 1 },
+-	{ "image/goodixfp.b01", 0x1b28, 131, 1 },
+-	{ "image/goodixfp.b02", 0x3b8c68, 132, 1 },
+-	{ "image/goodixfp.b03", 0x9b, 133, 1 },
+-	{ "image/goodixfp.b04", 0x2763a4, 134, 1 },
+-	{ "image/goodixfp.b05", 0x230, 135, 1 },
+-	{ "image/goodixfp.b06", 0xa8, 136, 1 },
+-	{ "image/goodixfp.b07", 0x268d6, 137, 1 },
+-	{ "image/goodixfp.mdt", 0x1c5c, 138, 1 },
+-	{ "image/gptest.b00", 0x134, 139, 1 },
+-	{ "image/gptest.b01", 0x1b28, 140, 1 },
+-	{ "image/gptest.b02", 0x1430b, 141, 1 },
+-	{ "image/gptest.b03", 0xd4, 142, 1 },
+-	{ "image/gptest.b04", 0x6bb4, 143, 1 },
+-	{ "image/gptest.b05", 0x430, 144, 1 },
+-	{ "image/gptest.b06", 0x98, 145, 1 },
+-	{ "image/gptest.b07", 0x6c49, 146, 1 },
+-	{ "image/gptest.mdt", 0x1c5c, 147, 1 },
+-	{ "image/hdcpsrm.b00", 0x200, 148, 1 },
+-	{ "image/hdcpsrm.b01", 0x1b28, 149, 1 },
+-	{ "image/hdcpsrm.b02", 0x541d, 150, 1 },
+-	{ "image/hdcpsrm.b03", 0xc2, 151, 1 },
+-	{ "image/hdcpsrm.b04", 0x388, 152, 1 },
+-	{ "image/hdcpsrm.b05", 0x1c0, 153, 1 },
+-	{ "image/hdcpsrm.b06", 0x130, 154, 1 },
+-	{ "image/hdcpsrm.b07", 0x137d, 155, 1 },
+-	{ "image/hdcpsrm.mdt", 0x1d28, 156, 1 },
+-	{ "image/loadalgo.b00", 0x200, 157, 1 },
+-	{ "image/loadalgo.b01", 0x1b28, 158, 1 },
+-	{ "image/loadalgo.b02", 0xc0f5, 159, 1 },
+-	{ "image/loadalgo.b03", 0xc5, 160, 1 },
+-	{ "image/loadalgo.b04", 0x4c60, 161, 1 },
+-	{ "image/loadalgo.b05", 0x180, 162, 1 },
+-	{ "image/loadalgo.b06", 0x130, 163, 1 },
+-	{ "image/loadalgo.b07", 0x10a9, 164, 1 },
+-	{ "image/loadalgo.mdt", 0x1d28, 165, 1 },
+-	{ "image/mfido.b00", 0x134, 166, 1 },
+-	{ "image/mfido.b01", 0x1b28, 167, 1 },
+-	{ "image/mfido.b02", 0x2bb74, 168, 1 },
+-	{ "image/mfido.b03", 0x89, 169, 1 },
+-	{ "image/mfido.b04", 0xe47c, 170, 1 },
+-	{ "image/mfido.b05", 0x188, 171, 1 },
+-	{ "image/mfido.b06", 0x98, 172, 1 },
+-	{ "image/mfido.b07", 0x68ee, 173, 1 },
+-	{ "image/mfido.mdt", 0x1c5c, 174, 1 },
+-	{ "image/miriskm.b00", 0x200, 175, 1 },
+-	{ "image/miriskm.b01", 0x1b28, 176, 1 },
+-	{ "image/miriskm.b02", 0x1b20a, 177, 1 },
+-	{ "image/miriskm.b03", 0xbe, 178, 1 },
+-	{ "image/miriskm.b04", 0xc7c, 179, 1 },
+-	{ "image/miriskm.b05", 0x298, 180, 1 },
+-	{ "image/miriskm.b06", 0x130, 181, 1 },
+-	{ "image/miriskm.b07", 0x3931, 182, 1 },
+-	{ "image/miriskm.mdt", 0x1d28, 183, 1 },
+-	{ "image/mlipay.b00", 0x134, 184, 1 },
+-	{ "image/mlipay.b01", 0x1b28, 185, 1 },
+-	{ "image/mlipay.b02", 0xaf99, 186, 1 },
+-	{ "image/mlipay.b03", 0x8a, 187, 1 },
+-	{ "image/mlipay.b04", 0xa88, 188, 1 },
+-	{ "image/mlipay.b05", 0x174, 189, 1 },
+-	{ "image/mlipay.b06", 0x98, 190, 1 },
+-	{ "image/mlipay.b07", 0x231b, 191, 1 },
+-	{ "image/mlipay.mdt", 0x1c5c, 192, 1 },
+-	{ "image/modem.b00", 0x414, 193, 1 },
+-	{ "image/modem.b01", 0x1f78, 194, 1 },
+-	{ "image/modem.b02", 0x2930, 195, 1 },
+-	{ "image/modem.b03", 0x2518, 196, 1 },
+-	{ "image/modem.b04", 0x4a3ac, 197, 1 },
+-	{ "image/modem.b05", 0x119d8, 198, 1 },
+-	{ "image/modem.b06", 0x100c, 199, 1 },
+-	{ "image/modem.b07", 0x90b4, 200, 1 },
+-	{ "image/modem.b08", 0x4f054, 201, 1 },
+-	{ "image/modem.b09", 0x143ee8, 202, 1 },
+-	{ "image/modem.b10", 0x40000, 203, 1 },
+-	{ "image/modem.b11", 0x540, 204, 1 },
+-	{ "image/modem.b12", 0xe2210, 205, 1 },
+-	{ "image/modem.b14", 0x2d, 206, 1 },
+-	{ "image/modem.b15", 0x7c, 207, 1 },
+-	{ "image/modem.b16", 0x9c1a0, 208, 1 },
+-	{ "image/modem.b17", 0x61110, 209, 1 },
+-	{ "image/modem.b18", 0x2d29a9, 210, 1 },
+-	{ "image/modem.b19", 0x2d94cc, 211, 1 },
+-	{ "image/modem.b22", 0x10ec0, 212, 1 },
+-	{ "image/modem.b23", 0x1722040, 213, 1 },
+-	{ "image/modem.b24", 0xa07900, 214, 1 },
+-	{ "image/modem.b25", 0x77a45, 215, 1 },
+-	{ "image/modem.b26", 0x15104, 216, 1 },
+-	{ "image/modem.b27", 0x1378, 217, 1 },
+-	{ "image/modem.b28", 0xb0, 218, 1 },
+-	{ "image/modem.b29", 0x7d52c, 219, 1 },
+-	{ "image/modem.mdt", 0x238c, 220, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/divar/cmcc_sub/sr_dsds/mcfg_hw.mbn", 0x588c, 221, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/divar/la/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x4404, 222, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/divar/la/ss/mcfg_hw.mbn", 0x402c, 223, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.dig", 0x20, 224, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt", 0x232, 225, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_hw/oem_hw.txt", 0x1, 226, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/af/cellc/commerci/safrica/mcfg_sw.mbn", 0xb4ac, 227, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/af/kenya/airtel/commerci/mcfg_sw.mbn", 0xb838, 228, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/af/morocco/inwi/commerci/mcfg_sw.mbn", 0xb7d8, 229, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/af/morocco/orange/commerci/mcfg_sw.mbn", 0xbdc8, 230, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/af/moroccot/commerci/ma/mcfg_sw.mbn", 0xb50c, 231, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/airtel/commerci/mcfg_sw.mbn", 0xc048, 232, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/asiacell/commerci/mcfg_sw.mbn", 0xc16c, 233, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/bakcell/commerci/mcfg_sw.mbn", 0xc328, 234, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/beeline/commerci/mcfg_sw.mbn", 0xbf28, 235, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/beeline/uzbe/commerci/mcfg_sw.mbn", 0xc418, 236, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/cellcom/commerci/israel/mcfg_sw.mbn", 0xc2bc, 237, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/dcm/commerci/mcfg_sw.mbn", 0xbb40, 238, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/dialog/commerci/sl/mcfg_sw.mbn", 0xbd1c, 239, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/grameenp/commerci/mcfg_sw.mbn", 0xbc08, 240, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/htmobile/commerci/mcfg_sw.mbn", 0xc464, 241, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/idea/commerci/mcfg_sw.mbn", 0xbc00, 242, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/jazz/commerci/mcfg_sw.mbn", 0xb7cc, 243, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/jtl/commerci/mcfg_sw.mbn", 0xb898, 244, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/kddi/commerci/mcfg_sw.mbn", 0xeb6c, 245, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/kenya/commerci/mcfg_sw.mbn", 0xc05c, 246, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/mobitel/commerci/mcfg_sw.mbn", 0xb964, 247, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/ncell/commerci/nepal/mcfg_sw.mbn", 0xb948, 248, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/ntc/commerci/nepal/mcfg_sw.mbn", 0xbd34, 249, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/ooredoo/commerci/mcfg_sw.mbn", 0xaff0, 250, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/partner/commerci/mcfg_sw.mbn", 0xbedc, 251, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/pelephon/commerci/israel/mcfg_sw.mbn", 0xc240, 252, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/rakuten/commerci/mcfg_sw.mbn", 0xf490, 253, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/reliance/commerci/mcfg_sw.mbn", 0x1011c, 254, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/robi/commerci/mcfg_sw.mbn", 0xb388, 255, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/sbm/commerci/mcfg_sw.mbn", 0xb8b8, 256, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/tele2/commerci/mcfg_sw.mbn", 0xbc40, 257, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/telenor/commerci/mcfg_sw.mbn", 0xb8d8, 258, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/ucell/commerci/mcfg_sw.mbn", 0xb80c, 259, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/ufone/commerci/mcfg_sw.mbn", 0xc2dc, 260, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/uzmobile/commerci/mcfg_sw.mbn", 0xb7dc, 261, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/zain/commerci/mcfg_sw.mbn", 0xb940, 262, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/zong/commerci/mcfg_sw.mbn", 0xbcf4, 263, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/aunz/optus/commerci/au/mcfg_sw.mbn", 0xc4a4, 264, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/aunz/telstra/commerci/mcfg_sw.mbn", 0xc794, 265, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/aunz/vodafone/commerci/mcfg_sw.mbn", 0xc148, 266, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/commerci/volte_cm/mcfg_sw.mbn", 0xd030, 267, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/commerci/volte_op/mcfg_sw.mbn", 0xe098, 268, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/agnss_lo/mcfg_sw.mbn", 0x6c5c, 269, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/conf_vol/mcfg_sw.mbn", 0xcc88, 270, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/eps_only/mcfg_sw.mbn", 0x5eb0, 271, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/lpp_loct/mcfg_sw.mbn", 0x6c64, 272, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/nsiot_4r/mcfg_sw.mbn", 0xc664, 273, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/nsiot_vo/mcfg_sw.mbn", 0xc7e4, 274, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/rrlp_loc/mcfg_sw.mbn", 0x6c64, 275, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/tgl_comb/mcfg_sw.mbn", 0x5b60, 276, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/w_irat_c/mcfg_sw.mbn", 0x5e04, 277, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/commerci/hvolte_o/mcfg_sw.mbn", 0x119bc, 278, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/commerci/openmkt/mcfg_sw.mbn", 0xa698, 279, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/commerci/volte_op/mcfg_sw.mbn", 0x11c50, 280, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/cta/mcfg_sw.mbn", 0x7618, 281, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/eps_only/mcfg_sw.mbn", 0xe4c0, 282, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/noapn_vo/mcfg_sw.mbn", 0xe120, 283, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/test/mcfg_sw.mbn", 0x9fa0, 284, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/test_eps/mcfg_sw.mbn", 0xa060, 285, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/test_no_/mcfg_sw.mbn", 0x9cc4, 286, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/volte_co/mcfg_sw.mbn", 0xe350, 287, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ctm/commerci/mcfg_sw.mbn", 0xbcc0, 288, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cu/commerci/openmkt/mcfg_sw.mbn", 0x690c, 289, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cu/commerci/volte/mcfg_sw.mbn", 0xd604, 290, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cu/lab/test/mcfg_sw.mbn", 0x52f4, 291, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/row/commerci/mcfg_sw.mbn", 0xb7f4, 292, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/test/commerci/mcfg_sw.mbn", 0xc568, 293, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/w_one/commerci/mcfg_sw.mbn", 0xab94, 294, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/1and1/commerci/de/mcfg_sw.mbn", 0xc878, 295, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/2degress/commerci/mcfg_sw.mbn", 0xbbc0, 296, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/4ka/commerci/slovenia/mcfg_sw.mbn", 0xbbf0, 297, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/a1/at_comme/mcfg_sw.mbn", 0xb824, 298, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/a1/bulgaria/mcfg_sw.mbn", 0xb90c, 299, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/a1/commerci/mcfg_sw.mbn", 0xbbfc, 300, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/a1/commerci/slovenia/mcfg_sw.mbn", 0xc304, 301, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/a1/croatia_/mcfg_sw.mbn", 0xbeec, 302, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/a1/macedoni/mcfg_sw.mbn", 0xbe0c, 303, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/a1/serbia_c/mcfg_sw.mbn", 0xb88c, 304, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/bh/commerci/ba/mcfg_sw.mbn", 0xb8f4, 305, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/bite/commerci/latvia/mcfg_sw.mbn", 0xbbe0, 306, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/bite/commerci/lithuani/mcfg_sw.mbn", 0xbbf8, 307, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/bouygues/commerci/france/mcfg_sw.mbn", 0xc734, 308, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/btbd/commerci/mcfg_sw.mbn", 0xb854, 309, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/coop/commerci/italy/mcfg_sw.mbn", 0xc7c4, 310, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/cosmote/commerci/mcfg_sw.mbn", 0xd034, 311, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/digi/commerci/hungary/mcfg_sw.mbn", 0xc4c8, 312, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/digi/commerci/spain/mcfg_sw.mbn", 0xbf00, 313, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/digi/romania_/mcfg_sw.mbn", 0xb448, 314, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/austria/mcfg_sw.mbn", 0xcd68, 315, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/croatia/mcfg_sw.mbn", 0xcac8, 316, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/cz/mcfg_sw.mbn", 0xccfc, 317, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/greece/mcfg_sw.mbn", 0xd02c, 318, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/hungary/mcfg_sw.mbn", 0xd688, 319, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/macedoni/mcfg_sw.mbn", 0xbff8, 320, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/nl/mcfg_sw.mbn", 0xca3c, 321, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/pl/mcfg_sw.mbn", 0xcdc4, 322, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/slovakia/mcfg_sw.mbn", 0xc82c, 323, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/non_volt/commerci/mcfg_sw.mbn", 0x5b58, 324, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/volte/commerci/mcfg_sw.mbn", 0xca60, 325, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/volte/romania_/mcfg_sw.mbn", 0xca98, 326, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/du/commerci/uae/mcfg_sw.mbn", 0xbb48, 327, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/ee/commerci/mcfg_sw.mbn", 0xc688, 328, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/eir/commerci/ireland/mcfg_sw.mbn", 0xb7d8, 329, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/elisa/commerci/estonia/mcfg_sw.mbn", 0xbdf0, 330, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/elisa/commerci/fi/mcfg_sw.mbn", 0xbfe0, 331, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/enetwork/commerci/mcfg_sw.mbn", 0xbc40, 332, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/etisalat/commerci/egypt/mcfg_sw.mbn", 0xb944, 333, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/etisalat/commerci/uae/mcfg_sw.mbn", 0xbecc, 334, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/fastweb/commerci/italy/mcfg_sw.mbn", 0xd440, 335, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/free/volte/france/mcfg_sw.mbn", 0xbac8, 336, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/gibtel/commerci/gibra/mcfg_sw.mbn", 0xba58, 337, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/austria/mcfg_sw.mbn", 0xb954, 338, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/denmark/mcfg_sw.mbn", 0xbf58, 339, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/ireland/mcfg_sw.mbn", 0xbec4, 340, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/italy/mcfg_sw.mbn", 0xd450, 341, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/se/mcfg_sw.mbn", 0xc0d0, 342, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/uk/mcfg_sw.mbn", 0xbba4, 343, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/ice/commerci/norway/mcfg_sw.mbn", 0xc1cc, 344, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/kpn/commerci/mcfg_sw.mbn", 0xc03c, 345, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/kyvistar/volte/ukraine/mcfg_sw.mbn", 0xc018, 346, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/lebara/commerci/france/mcfg_sw.mbn", 0xbce8, 347, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/lifecell/volte/ukraine/mcfg_sw.mbn", 0xc0cc, 348, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/lmt/commerci/latvia/mcfg_sw.mbn", 0xb5e4, 349, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/meo/commerci/mcfg_sw.mbn", 0xc828, 350, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/moldcell/commerci/moldova/mcfg_sw.mbn", 0xb3fc, 351, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/mtel/commerci/ba/mcfg_sw.mbn", 0xb8f4, 352, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/mtn/commerci/ng/mcfg_sw.mbn", 0xc190, 353, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/mtn/commerci/safrica/mcfg_sw.mbn", 0xc94c, 354, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/mts/commerci/armenia/mcfg_sw.mbn", 0xbf18, 355, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/mts/commerci/belarus/mcfg_sw.mbn", 0xbb1c, 356, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/mts/volte/serbia/mcfg_sw.mbn", 0xb95c, 357, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/nos/commerci/mcfg_sw.mbn", 0xbb00, 358, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/nova/commerci/mcfg_sw.mbn", 0xce10, 359, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/o2/commerci/czech/mcfg_sw.mbn", 0xc678, 360, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/o2/commerci/slovakia/mcfg_sw.mbn", 0xc7e4, 361, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/o2/uk_comme/mcfg_sw.mbn", 0xc5dc, 362, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/ora/commerci/france/mcfg_sw.mbn", 0xb8b8, 363, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/belgium/mcfg_sw.mbn", 0xbf04, 364, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/caraibes/mcfg_sw.mbn", 0xb8fc, 365, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/egypt/mcfg_sw.mbn", 0xc1d0, 366, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/france/mcfg_sw.mbn", 0xd5ac, 367, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/group_no/mcfg_sw.mbn", 0x6180, 368, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/luxembou/mcfg_sw.mbn", 0xb84c, 369, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/poland/mcfg_sw.mbn", 0xdc88, 370, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/reunion/mcfg_sw.mbn", 0xb8f8, 371, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/romania/mcfg_sw.mbn", 0xc9c0, 372, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/slovakia/mcfg_sw.mbn", 0xc5d0, 373, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/spain/mcfg_sw.mbn", 0xcbb4, 374, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/moldova_/mcfg_sw.mbn", 0xaf7c, 375, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/play/poland_c/mcfg_sw.mbn", 0xcc50, 376, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/plintron/commerci/italy/mcfg_sw.mbn", 0xb8cc, 377, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/plus/poland_c/mcfg_sw.mbn", 0xcf44, 378, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/post/commerci/luxembou/mcfg_sw.mbn", 0xb9d8, 379, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/proximus/commerci/mcfg_sw.mbn", 0xbc4c, 380, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/proximus/volte/luxembou/mcfg_sw.mbn", 0xb8e8, 381, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/salt/commerci/mcfg_sw.mbn", 0xc568, 382, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/sfr/commerci/altice/mcfg_sw.mbn", 0xbe88, 383, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/sfr/commerci/fr/mcfg_sw.mbn", 0xbd30, 384, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/spark/commerci/mcfg_sw.mbn", 0xc150, 385, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/spusu/commerci/at/mcfg_sw.mbn", 0xbaf8, 386, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/spusu/commerci/it/mcfg_sw.mbn", 0xbcf8, 387, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/spusu/commerci/uk/mcfg_sw.mbn", 0xbde0, 388, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/sunrise/commerci/mcfg_sw.mbn", 0xb8c8, 389, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/swisscom/commerci/swiss/mcfg_sw.mbn", 0xc2d0, 390, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tdc/commerci/denmark/mcfg_sw.mbn", 0xbd74, 391, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tele2/commerci/estonia/mcfg_sw.mbn", 0xc7e0, 392, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tele2/commerci/latvia/mcfg_sw.mbn", 0xc7dc, 393, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tele2/commerci/lithuani/mcfg_sw.mbn", 0xc800, 394, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tele2/commerci/nl/mcfg_sw.mbn", 0xbf6c, 395, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tele2/commerci/sweden/mcfg_sw.mbn", 0xb4b8, 396, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telefoni/commerci/de/mcfg_sw.mbn", 0xbff8, 397, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telefoni/commerci/spain/mcfg_sw.mbn", 0xc9a0, 398, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telefoni/commerci/uk/mcfg_sw.mbn", 0xbd20, 399, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telefoni/non_volt/spain/mcfg_sw.mbn", 0xc8a4, 400, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telekom/commerci/argentin/mcfg_sw.mbn", 0xb288, 401, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telekom/commerci/slovenia/mcfg_sw.mbn", 0xbdb0, 402, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telemach/commerci/mcfg_sw.mbn", 0xb9fc, 403, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telemach/hr_comme/mcfg_sw.mbn", 0xb4a0, 404, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenet/volte/belgium/mcfg_sw.mbn", 0xbb18, 405, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/bulgaria/mcfg_sw.mbn", 0xb6c8, 406, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/denmark/mcfg_sw.mbn", 0xc754, 407, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/finland/mcfg_sw.mbn", 0xb9a8, 408, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/hungary/mcfg_sw.mbn", 0xbda8, 409, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/monteneg/mcfg_sw.mbn", 0xb8b8, 410, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/myanmar/mcfg_sw.mbn", 0xb524, 411, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/norway/mcfg_sw.mbn", 0xbf44, 412, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/serbia/mcfg_sw.mbn", 0xc224, 413, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/sweden/mcfg_sw.mbn", 0xbf18, 414, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/denmark/mcfg_sw.mbn", 0xc478, 415, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/estonia/mcfg_sw.mbn", 0xc2b0, 416, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/finland/mcfg_sw.mbn", 0xc7fc, 417, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/lithuani/mcfg_sw.mbn", 0xc314, 418, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/norway/mcfg_sw.mbn", 0xcb54, 419, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/sweden/mcfg_sw.mbn", 0xca0c, 420, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telkom/commerci/mcfg_sw.mbn", 0xc144, 421, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tim/commerci/italy/mcfg_sw.mbn", 0xc8d4, 422, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tim/commerci/kena/mcfg_sw.mbn", 0xa828, 423, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tim/commerci/welcome/mcfg_sw.mbn", 0xa7a8, 424, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tmo/poland_c/mcfg_sw.mbn", 0xb924, 425, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/turkcell/commerci/mcfg_sw.mbn", 0xbb10, 426, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/turktele/commerci/mcfg_sw.mbn", 0xb9c4, 427, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vee/commerci/mcfg_sw.mbn", 0xc0dc, 428, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vimla/commerci/mcfg_sw.mbn", 0xbf50, 429, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/virgin/commerci/uk/mcfg_sw.mbn", 0xbb34, 430, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vivacom/commerci/mcfg_sw.mbn", 0xc2cc, 431, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/commerci/albania/mcfg_sw.mbn", 0xbf60, 432, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/commerci/hungary/mcfg_sw.mbn", 0xb818, 433, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/commerci/ireland/mcfg_sw.mbn", 0xc6b4, 434, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/india_vo/mcfg_sw.mbn", 0xb91c, 435, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/non_volt/mcfg_sw.mbn", 0x5f6c, 436, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/ctc/mcfg_sw.mbn", 0xc1cc, 437, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/cz/mcfg_sw.mbn", 0xcee0, 438, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/egypt/mcfg_sw.mbn", 0xc6e4, 439, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/germany/mcfg_sw.mbn", 0xce40, 440, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/gr/mcfg_sw.mbn", 0xc720, 441, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/italy/mcfg_sw.mbn", 0xab68, 442, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/netherla/mcfg_sw.mbn", 0xcca4, 443, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/portugal/mcfg_sw.mbn", 0xab60, 444, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/ro/mcfg_sw.mbn", 0xc118, 445, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/safrica/mcfg_sw.mbn", 0xc360, 446, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/spain/mcfg_sw.mbn", 0xcc98, 447, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/turkey/mcfg_sw.mbn", 0xc384, 448, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/uk/mcfg_sw.mbn", 0xcec8, 449, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/we/commerci/egypt/mcfg_sw.mbn", 0xbdbc, 450, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/wind/commerci/mcfg_sw.mbn", 0xc5e0, 451, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/yoigo/commerci/mcfg_sw.mbn", 0xb708, 452, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/zeop/commerci/mcfg_sw.mbn", 0xc064, 453, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/kt/commerci/mcfg_sw.mbn", 0xb368, 454, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.mbn", 0xaee4, 455, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/skt/commerci/mcfg_sw.mbn", 0xa210, 456, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.mbn", 0x9bf4, 457, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/amx/commerci/mx/mcfg_sw.mbn", 0xc238, 458, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/amx/non_volt/mcfg_sw.mbn", 0x393c, 459, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/amx/volte/mcfg_sw.mbn", 0xc638, 460, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/antel/commerci/mcfg_sw.mbn", 0xbd84, 461, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/brisanet/commerci/brazil/mcfg_sw.mbn", 0xbcb4, 462, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/arg/mcfg_sw.mbn", 0xd9f0, 463, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/brazil/mcfg_sw.mbn", 0xda10, 464, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/chile/mcfg_sw.mbn", 0xe430, 465, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/colombia/mcfg_sw.mbn", 0xebf0, 466, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/cri/mcfg_sw.mbn", 0xda28, 467, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/dominica/mcfg_sw.mbn", 0xda40, 468, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/ecuador/mcfg_sw.mbn", 0xdd08, 469, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/guatemal/mcfg_sw.mbn", 0xda34, 470, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/honduras/mcfg_sw.mbn", 0xda2c, 471, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/nicaragu/mcfg_sw.mbn", 0xda30, 472, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/panama/mcfg_sw.mbn", 0xd9d4, 473, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/paraguay/mcfg_sw.mbn", 0xd8b8, 474, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/peru/mcfg_sw.mbn", 0xeba8, 475, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/puerto/mcfg_sw.mbn", 0xd9cc, 476, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/salvador/mcfg_sw.mbn", 0xda2c, 477, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/uruguay/mcfg_sw.mbn", 0xd980, 478, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/entel/commerci/chile/mcfg_sw.mbn", 0xfb3c, 479, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/entel/commerci/peru/mcfg_sw.mbn", 0xefa0, 480, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/liberty/commerci/pa/mcfg_sw.mbn", 0xbc00, 481, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/movistar/argentin/mcfg_sw.mbn", 0xb4b8, 482, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/movistar/chile_co/mcfg_sw.mbn", 0xb7fc, 483, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/movistar/ecuador_/mcfg_sw.mbn", 0xb578, 484, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/movistar/mx_comme/mcfg_sw.mbn", 0xb5fc, 485, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/movistar/panama_c/mcfg_sw.mbn", 0xbd6c, 486, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/movistar/uruguay_/mcfg_sw.mbn", 0xb508, 487, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/mx-att/commerci/mcfg_sw.mbn", 0xe110, 488, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/telefoni/commerci/colombia/mcfg_sw.mbn", 0xbd1c, 489, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/telefoni/commerci/peru/mcfg_sw.mbn", 0xe0c8, 490, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/tigo/commerci/guatemal/mcfg_sw.mbn", 0xbb24, 491, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/tigo/commerci/mcfg_sw.mbn", 0xba68, 492, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/tim/commerci/brazil/mcfg_sw.mbn", 0xa2c0, 493, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/unifique/commerci/brazil/mcfg_sw.mbn", 0xbf00, 494, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/vivo/commerci/brazil/mcfg_sw.mbn", 0xc10c, 495, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/wom/commerci/colombia/mcfg_sw.mbn", 0xc114, 496, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/wom/commerci/mcfg_sw.mbn", 0xb014, 497, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/azerbaij/commerci/mcfg_sw.mbn", 0xc7d0, 498, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/bahrain/bahrain_/mcfg_sw.mbn", 0xb7f0, 499, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/bahrain/betelco_/mcfg_sw.mbn", 0xb7f0, 500, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/bahrain/viva/commerci/mcfg_sw.mbn", 0xb79c, 501, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/bahrain/zain/commerci/mcfg_sw.mbn", 0xb79c, 502, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/cyta/commerci/mcfg_sw.mbn", 0xbab4, 503, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/epic/commerci/mcfg_sw.mbn", 0xb8a0, 504, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/jordan/orange/commerci/mcfg_sw.mbn", 0xb9f0, 505, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/jordan/umniah/commerci/mcfg_sw.mbn", 0xb958, 506, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/kuwait/ooredoo/commerci/mcfg_sw.mbn", 0xbb10, 507, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/kuwait/viva/commerci/mcfg_sw.mbn", 0xbd94, 508, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/kuwait/zain/commerci/mcfg_sw.mbn", 0xbd28, 509, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/oman/omantel/commerci/mcfg_sw.mbn", 0xb798, 510, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/oman/ooredoo/commerci/mcfg_sw.mbn", 0xb8dc, 511, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/oman/vodafone/commerci/mcfg_sw.mbn", 0xc2fc, 512, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/primetel/commerci/mcfg_sw.mbn", 0xb8b0, 513, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/qatar/commerci/mcfg_sw.mbn", 0xb420, 514, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/saudi/mobily/commerci/mcfg_sw.mbn", 0xbc18, 515, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/saudi/salam/commerci/mcfg_sw.mbn", 0xb61c, 516, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/saudi/zain/commerci/mcfg_sw.mbn", 0xb7e4, 517, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/stc/commerci/sa/mcfg_sw.mbn", 0xb8d4, 518, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mexico/altan/commerci/mcfg_sw.mbn", 0xb948, 519, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mexico/axtel/commerci/mcfg_sw.mbn", 0xb928, 520, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/att/american/mcfg_sw.mbn", 0xd5fc, 521, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/att/firstnet/mcfg_sw.mbn", 0xd4a0, 522, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/att/guam_cnm/mcfg_sw.mbn", 0xd5e4, 523, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/att/non_volt/mcfg_sw.mbn", 0x61b8, 524, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/att/volte/mcfg_sw.mbn", 0xd490, 525, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/bell/commerci/ca/mcfg_sw.mbn", 0xc9c8, 526, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/cbrs/commerci/us/mcfg_sw.mbn", 0x5454, 527, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/dish/commerci/us/mcfg_sw.mbn", 0xbb7c, 528, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/rogers/commerci/ca/mcfg_sw.mbn", 0xbff0, 529, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/sprint/commerci/mcfg_sw.mbn", 0xf0dc, 530, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/sprint/vowifi/mcfg_sw.mbn", 0xf0d8, 531, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/telus/commerci/ca/mcfg_sw.mbn", 0xc434, 532, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/tmo/commerci/mcfg_sw.mbn", 0xd210, 533, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/tmo/poland_c/mcfg_sw.mbn", 0xba04, 534, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/uscc/commerci/mcfg_sw.mbn", 0xc850, 535, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/verizon/cdmaless/mcfg_sw.mbn", 0x116e8, 536, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/verizon/hvolte/mcfg_sw.mbn", 0x132dc, 537, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/na/verizon/imsless/mcfg_sw.mbn", 0x93f0, 538, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/beeline/gen_3gpp/mcfg_sw.mbn", 0xcec8, 539, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/megafon/commerci/ru/mcfg_sw.mbn", 0xc97c, 540, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/motiv/commerci/mcfg_sw.mbn", 0xb79c, 541, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/mts/commerci/mcfg_sw.mbn", 0xb8d8, 542, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/mts/commerci/ru/mcfg_sw.mbn", 0xb964, 543, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/sberbank/commerci/mcfg_sw.mbn", 0xbdc8, 544, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/tele2/commerci/mcfg_sw.mbn", 0xc778, 545, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sa/brazil/commerci/mcfg_sw.mbn", 0x32cc, 546, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/3hk/commerci/hk/mcfg_sw.mbn", 0xbed0, 547, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/airtel/commerci/lanka/mcfg_sw.mbn", 0xb904, 548, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/ais/commerci/thailand/mcfg_sw.mbn", 0xb850, 549, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/apt/commerci/mcfg_sw.mbn", 0xbaa4, 550, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/celcom/commerci/mcfg_sw.mbn", 0xbdec, 551, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/chunghwa/commerci/tw/mcfg_sw.mbn", 0xc99c, 552, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/cuhk/commerci/mcfg_sw.mbn", 0xb3dc, 553, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/digi/commerci/mcfg_sw.mbn", 0xca88, 554, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/dito/commerci/ph/mcfg_sw.mbn", 0xc0b0, 555, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/dtac/commerci/th/mcfg_sw.mbn", 0xbdd0, 556, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/dtac/commerci/volte/mcfg_sw.mbn", 0xbdd0, 557, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/fareasto/commerci/mcfg_sw.mbn", 0xbee4, 558, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/globe/commerci/ph/mcfg_sw.mbn", 0xbdc0, 559, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/hkt/commerci/hk/mcfg_sw.mbn", 0xb8f0, 560, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/indosat/commerci/mcfg_sw.mbn", 0xba58, 561, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/m1/commerci/sg/mcfg_sw.mbn", 0xc208, 562, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/maxis/commerci/malaysia/mcfg_sw.mbn", 0xb250, 563, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/metfone/commerci/mcfg_sw.mbn", 0xbba4, 564, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/mobifone/commerci/mcfg_sw.mbn", 0xc720, 565, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/mpt/commerci/myanmar/mcfg_sw.mbn", 0xb428, 566, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/mytel/commerci/myanmar/mcfg_sw.mbn", 0xbbb8, 567, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/nt/commerci/thailand/mcfg_sw.mbn", 0xc364, 568, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/p1/commerci/malaysia/mcfg_sw.mbn", 0xbb8c, 569, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/seatel/commerci/mcfg_sw.mbn", 0xd70c, 570, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/singtel/commerci/singapor/mcfg_sw.mbn", 0xc6e4, 571, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smart/commerci/mcfg_sw.mbn", 0xb950, 572, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smart_ph/commerci/mcfg_sw.mbn", 0xb938, 573, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smartfre/commerci/mcfg_sw.mbn", 0xc2a4, 574, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smartfre/commerci/vowifi/mcfg_sw.mbn", 0xc254, 575, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smartone/commerci/hk/mcfg_sw.mbn", 0xb9a4, 576, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/starhub/commerci/sg/mcfg_sw.mbn", 0xb9c8, 577, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/telkomse/commerci/mcfg_sw.mbn", 0xc388, 578, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/tm/commerci/mcfg_sw.mbn", 0xbd54, 579, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/tpg/commerci/tpg/mcfg_sw.mbn", 0xbcb8, 580, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/tri/commerci/mcfg_sw.mbn", 0xbb04, 581, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/truemove/commerci/thailand/mcfg_sw.mbn", 0xc010, 582, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/truemove/commerci/volte/mcfg_sw.mbn", 0xc030, 583, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/tstar/commerci/tw/mcfg_sw.mbn", 0xa408, 584, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/umobile/commerci/malaysia/mcfg_sw.mbn", 0xc5f0, 585, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/vietnamo/commerci/vietnamo/mcfg_sw.mbn", 0xb8f0, 586, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/viettel/commerci/vietnam/mcfg_sw.mbn", 0xbb30, 587, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/vinaphon/commerci/vietnam/mcfg_sw.mbn", 0xbdbc, 588, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/xl/commerci/mcfg_sw.mbn", 0xb990, 589, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/ytl/commerci/mcfg_sw.mbn", 0xbb84, 590, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/test/er_iot/mcfg_sw.mbn", 0xb7b0, 591, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/test/nk_iot/mcfg_sw.mbn", 0xb744, 592, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig", 0x20, 593, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt", 0x4a2c, 594, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/oem_eea.txt", 0x378d, 595, 1 },
+-	{ "image/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt", 0x3ece, 596, 1 },
+-	{ "image/modemr.jsn", 0x2cf, 597, 1 },
+-	{ "image/modemuw.jsn", 0x2c9, 598, 1 },
+-	{ "image/otrpapp.b00", 0x134, 599, 1 },
+-	{ "image/otrpapp.b01", 0x1b28, 600, 1 },
+-	{ "image/otrpapp.b02", 0x4c0c0, 601, 1 },
+-	{ "image/otrpapp.b03", 0x8f, 602, 1 },
+-	{ "image/otrpapp.b04", 0x3b80, 603, 1 },
+-	{ "image/otrpapp.b05", 0x238, 604, 1 },
+-	{ "image/otrpapp.b06", 0x98, 605, 1 },
+-	{ "image/otrpapp.b07", 0xb3c3, 606, 1 },
+-	{ "image/otrpapp.mdt", 0x1c5c, 607, 1 },
+-	{ "image/qdsp6m.qdb", 0x3df2b6, 608, 1 },
+-	{ "image/rtic.mbn", 0x493ba, 609, 1 },
+-	{ "image/secauth.b00", 0x134, 610, 1 },
+-	{ "image/secauth.b01", 0x1b28, 611, 1 },
+-	{ "image/secauth.b02", 0x55b1, 612, 1 },
+-	{ "image/secauth.b03", 0x98, 613, 1 },
+-	{ "image/secauth.b04", 0x460, 614, 1 },
+-	{ "image/secauth.b05", 0xdc, 615, 1 },
+-	{ "image/secauth.b06", 0x98, 616, 1 },
+-	{ "image/secauth.b07", 0x102c, 617, 1 },
+-	{ "image/secauth.mdt", 0x1c5c, 618, 1 },
+-	{ "image/smplap32.b00", 0x134, 619, 1 },
+-	{ "image/smplap32.b01", 0x1b28, 620, 1 },
+-	{ "image/smplap32.b02", 0x43c7c, 621, 1 },
+-	{ "image/smplap32.b03", 0xcc, 622, 1 },
+-	{ "image/smplap32.b04", 0x1688bc, 623, 1 },
+-	{ "image/smplap32.b05", 0x4c0, 624, 1 },
+-	{ "image/smplap32.b06", 0x98, 625, 1 },
+-	{ "image/smplap32.b07", 0xb1a5, 626, 1 },
+-	{ "image/smplap32.mdt", 0x1c5c, 627, 1 },
+-	{ "image/smplap64.b00", 0x200, 628, 1 },
+-	{ "image/smplap64.b01", 0x1b28, 629, 1 },
+-	{ "image/smplap64.b02", 0x4ff70, 630, 1 },
+-	{ "image/smplap64.b03", 0xf8, 631, 1 },
+-	{ "image/smplap64.b04", 0x16b250, 632, 1 },
+-	{ "image/smplap64.b05", 0x980, 633, 1 },
+-	{ "image/smplap64.b06", 0x130, 634, 1 },
+-	{ "image/smplap64.b07", 0x1452b, 635, 1 },
+-	{ "image/smplap64.mdt", 0x1d28, 636, 1 },
+-	{ "image/soter64.b00", 0x200, 637, 1 },
+-	{ "image/soter64.b01", 0x1b28, 638, 1 },
+-	{ "image/soter64.b02", 0xcecd, 639, 1 },
+-	{ "image/soter64.b03", 0xc2, 640, 1 },
+-	{ "image/soter64.b04", 0x840, 641, 1 },
+-	{ "image/soter64.b05", 0x288, 642, 1 },
+-	{ "image/soter64.b06", 0x130, 643, 1 },
+-	{ "image/soter64.b07", 0x1b48, 644, 1 },
+-	{ "image/soter64.mdt", 0x1d28, 645, 1 },
+-	{ "image/vsimapp.b00", 0x134, 646, 1 },
+-	{ "image/vsimapp.b01", 0x1b28, 647, 1 },
+-	{ "image/vsimapp.b02", 0x7d3b, 648, 1 },
+-	{ "image/vsimapp.b03", 0xbb, 649, 1 },
+-	{ "image/vsimapp.b04", 0x334, 650, 1 },
+-	{ "image/vsimapp.b05", 0x10c, 651, 1 },
+-	{ "image/vsimapp.b06", 0x98, 652, 1 },
+-	{ "image/vsimapp.b07", 0x1510, 653, 1 },
+-	{ "image/vsimapp.mdt", 0x1c5c, 654, 1 },
+-	{ "image/widevine.mbn", 0x2ecfa, 655, 1 },
+-	{ "image/wlanmdsp.mbn", 0x3a39c0, 656, 1 },
++	{ "image/adsp.b00", 0x314, 0, 1 },
++	{ "image/adsp.b01", 0x1c08, 1, 1 },
++	{ "image/adsp.b02", 0x2468, 2, 1 },
++	{ "image/adsp.b03", 0x1c100, 3, 1 },
++	{ "image/adsp.b04", 0x18ed4c, 4, 1 },
++	{ "image/adsp.b05", 0x117bd8, 5, 1 },
++	{ "image/adsp.b06", 0x868, 6, 1 },
++	{ "image/adsp.b07", 0x110eb, 7, 1 },
++	{ "image/adsp.b08", 0x17c10, 8, 1 },
++	{ "image/adsp.b09", 0xa604, 9, 1 },
++	{ "image/adsp.b10", 0x717a0, 10, 1 },
++	{ "image/adsp.b11", 0x11c3a4, 11, 1 },
++	{ "image/adsp.b12", 0x8004, 12, 1 },
++	{ "image/adsp.b13", 0x21e4c, 13, 1 },
++	{ "image/adsp.b14", 0x5888, 14, 1 },
++	{ "image/adsp.b15", 0x25cd8, 15, 1 },
++	{ "image/adsp.b16", 0x2fbd0, 16, 1 },
++	{ "image/adsp.b17", 0x44, 17, 1 },
++	{ "image/adsp.b18", 0x77fcd4, 18, 1 },
++	{ "image/adsp.b19", 0x71bd8, 19, 1 },
++	{ "image/adsp.b20", 0xbb8, 20, 1 },
++	{ "image/adsp.b21", 0x1ef84, 21, 1 },
++	{ "image/adsp.mdt", 0x1f1c, 22, 1 },
++	{ "image/adspr.jsn", 0x193, 23, 1 },
++	{ "image/adsps.jsn", 0x195, 24, 1 },
++	{ "image/adspua.jsn", 0x22b, 25, 1 },
++	{ "image/bdwlan.102", 0x4ad0, 26, 1 },
++	{ "image/bdwlan.104", 0x4ad0, 27, 1 },
++	{ "image/bdwlan.105", 0x4ad0, 28, 1 },
++	{ "image/bdwlan.106", 0x4ad0, 29, 1 },
++	{ "image/bdwlan.107", 0x4ad0, 30, 1 },
++	{ "image/bdwlan.108", 0x4ad0, 31, 1 },
++	{ "image/bdwlan.109", 0x4ad0, 32, 1 },
++	{ "image/bdwlan.b04", 0x4ad0, 33, 1 },
++	{ "image/bdwlan.b07", 0x4ad0, 34, 1 },
++	{ "image/bdwlan.b09", 0x4ad0, 35, 1 },
++	{ "image/bdwlan.b0a", 0x4ad0, 36, 1 },
++	{ "image/bdwlan.b0b", 0x4ad0, 37, 1 },
++	{ "image/bdwlan.b0d", 0x4ad0, 38, 1 },
++	{ "image/bdwlan.b0e", 0x4ad0, 39, 1 },
++	{ "image/bdwlan.b0f", 0x4ad0, 40, 1 },
++	{ "image/bdwlan.b14", 0x4ad0, 41, 1 },
++	{ "image/bdwlan.b30", 0x4ad0, 42, 1 },
++	{ "image/bdwlan.b31", 0x4ad0, 43, 1 },
++	{ "image/bdwlan.b32", 0x4ad0, 44, 1 },
++	{ "image/bdwlan.b33", 0x4ad0, 45, 1 },
++	{ "image/bdwlan.b34", 0x4ad0, 46, 1 },
++	{ "image/bdwlan.b35", 0x4ad0, 47, 1 },
++	{ "image/bdwlan.b36", 0x4ad0, 48, 1 },
++	{ "image/bdwlan.b37", 0x4ad0, 49, 1 },
++	{ "image/bdwlan.bin", 0x4ad0, 50, 1 },
++	{ "image/cardapp.b00", 0x134, 51, 1 },
++	{ "image/cardapp.b01", 0x1a28, 52, 1 },
++	{ "image/cardapp.b02", 0x1489f, 53, 1 },
++	{ "image/cardapp.b03", 0x63b0, 54, 1 },
++	{ "image/cardapp.b04", 0x7c, 55, 1 },
++	{ "image/cardapp.b05", 0x88, 56, 1 },
++	{ "image/cardapp.b06", 0x88, 57, 1 },
++	{ "image/cardapp.b07", 0x110, 58, 1 },
++	{ "image/cardapp.mdt", 0x1b5c, 59, 1 },
++	{ "image/cdsp.b00", 0x154, 60, 1 },
++	{ "image/cdsp.b01", 0x1a48, 61, 1 },
++	{ "image/cdsp.b02", 0x19c0, 62, 1 },
++	{ "image/cdsp.b03", 0x29bcc, 63, 1 },
++	{ "image/cdsp.b04", 0x140b5c, 64, 1 },
++	{ "image/cdsp.b05", 0xa483c, 65, 1 },
++	{ "image/cdsp.b06", 0x810, 66, 1 },
++	{ "image/cdsp.b07", 0xd553, 67, 1 },
++	{ "image/cdsp.mdt", 0x1b9c, 68, 1 },
++	{ "image/cdspr.jsn", 0x193, 69, 1 },
++	{ "image/cmnlib.b00", 0x114, 70, 1 },
++	{ "image/cmnlib.b01", 0x1a08, 71, 1 },
++	{ "image/cmnlib.b02", 0x305d8, 72, 1 },
++	{ "image/cmnlib.b03", 0x308, 73, 1 },
++	{ "image/cmnlib.b04", 0x80, 74, 1 },
++	{ "image/cmnlib.b05", 0x80, 75, 1 },
++	{ "image/cmnlib.b06", 0x4f0, 76, 1 },
++	{ "image/cmnlib.mdt", 0x1b1c, 77, 1 },
++	{ "image/cmnlib64.b00", 0x1c8, 78, 1 },
++	{ "image/cmnlib64.b01", 0x1a08, 79, 1 },
++	{ "image/cmnlib64.b02", 0x3c418, 80, 1 },
++	{ "image/cmnlib64.b03", 0x5e0, 81, 1 },
++	{ "image/cmnlib64.b04", 0x100, 82, 1 },
++	{ "image/cmnlib64.b05", 0x100, 83, 1 },
++	{ "image/cmnlib64.b06", 0xed0, 84, 1 },
++	{ "image/cmnlib64.mdt", 0x1bd0, 85, 1 },
++	{ "image/cpe_9335.b08", 0x16c, 86, 1 },
++	{ "image/cpe_9335.b09", 0x4fa4, 87, 1 },
++	{ "image/cpe_9335.b11", 0x14, 88, 1 },
++	{ "image/cpe_9335.b14", 0x7a, 89, 1 },
++	{ "image/cpe_9335.b16", 0x16a, 90, 1 },
++	{ "image/cpe_9335.b18", 0xc, 91, 1 },
++	{ "image/cpe_9335.b19", 0x4, 92, 1 },
++	{ "image/cpe_9335.b20", 0x17, 93, 1 },
++	{ "image/cpe_9335.b22", 0x6, 94, 1 },
++	{ "image/cpe_9335.b24", 0x6, 95, 1 },
++	{ "image/cpe_9335.b26", 0x6, 96, 1 },
++	{ "image/cpe_9335.b28", 0x6, 97, 1 },
++	{ "image/cpe_9335.b29", 0xcc7c, 98, 1 },
++	{ "image/cpe_9335.mdt", 0x3f4, 99, 1 },
++	{ "image/cpe_9340.b01", 0xf0, 100, 1 },
++	{ "image/cpe_9340.b03", 0x170, 101, 1 },
++	{ "image/cpe_9340.b05", 0x14, 102, 1 },
++	{ "image/cpe_9340.b06", 0x4, 103, 1 },
++	{ "image/cpe_9340.b07", 0x18, 104, 1 },
++	{ "image/cpe_9340.b09", 0x14, 105, 1 },
++	{ "image/cpe_9340.b11", 0x8, 106, 1 },
++	{ "image/cpe_9340.b13", 0x8, 107, 1 },
++	{ "image/cpe_9340.b15", 0x8, 108, 1 },
++	{ "image/cpe_9340.b16", 0x219a0, 109, 1 },
++	{ "image/cpe_9340.b18", 0x18410, 110, 1 },
++	{ "image/cpe_9340.b20", 0x4880, 111, 1 },
++	{ "image/cpe_9340.mdt", 0x2d4, 112, 1 },
++	{ "image/cppf.b00", 0x200, 113, 1 },
++	{ "image/cppf.b01", 0x1a28, 114, 1 },
++	{ "image/cppf.b02", 0x3cc5, 115, 1 },
++	{ "image/cppf.b03", 0x1890, 116, 1 },
++	{ "image/cppf.b04", 0x108, 117, 1 },
++	{ "image/cppf.b05", 0x110, 118, 1 },
++	{ "image/cppf.b06", 0x110, 119, 1 },
++	{ "image/cppf.b07", 0x870, 120, 1 },
++	{ "image/cppf.mdt", 0x1c28, 121, 1 },
++	{ "image/data.msc", 0x6442b, 122, 1 },
++	{ "image/dhsecapp.b00", 0x200, 123, 1 },
++	{ "image/dhsecapp.b01", 0x1a28, 124, 1 },
++	{ "image/dhsecapp.b02", 0x193a8, 125, 1 },
++	{ "image/dhsecapp.b03", 0x6ab0, 126, 1 },
++	{ "image/dhsecapp.b04", 0x130, 127, 1 },
++	{ "image/dhsecapp.b05", 0x110, 128, 1 },
++	{ "image/dhsecapp.b06", 0x110, 129, 1 },
++	{ "image/dhsecapp.b07", 0x990, 130, 1 },
++	{ "image/dhsecapp.mdt", 0x1c28, 131, 1 },
++	{ "image/fpctzapp.b00", 0x134, 132, 1 },
++	{ "image/fpctzapp.b01", 0x1a28, 133, 1 },
++	{ "image/fpctzapp.b02", 0x110d5c, 134, 1 },
++	{ "image/fpctzapp.b03", 0x15fcc8, 135, 1 },
++	{ "image/fpctzapp.b04", 0x340, 136, 1 },
++	{ "image/fpctzapp.b05", 0x88, 137, 1 },
++	{ "image/fpctzapp.b06", 0x88, 138, 1 },
++	{ "image/fpctzapp.b07", 0x1f30, 139, 1 },
++	{ "image/fpctzapp.mdt", 0x1b5c, 140, 1 },
++	{ "image/gptauuid.xml", 0x1e4, 141, 1 },
++	{ "image/gptest.b00", 0x134, 142, 1 },
++	{ "image/gptest.b01", 0x1a28, 143, 1 },
++	{ "image/gptest.b02", 0x47052, 144, 1 },
++	{ "image/gptest.b03", 0xf618, 145, 1 },
++	{ "image/gptest.b04", 0x344, 146, 1 },
++	{ "image/gptest.b05", 0x88, 147, 1 },
++	{ "image/gptest.b06", 0x88, 148, 1 },
++	{ "image/gptest.b07", 0x1378, 149, 1 },
++	{ "image/gptest.mdt", 0x1b5c, 150, 1 },
++	{ "image/haventkn.b00", 0x200, 151, 1 },
++	{ "image/haventkn.b01", 0x1a28, 152, 1 },
++	{ "image/haventkn.b02", 0x1992c, 153, 1 },
++	{ "image/haventkn.b03", 0x81b0, 154, 1 },
++	{ "image/haventkn.b04", 0x108, 155, 1 },
++	{ "image/haventkn.b05", 0x110, 156, 1 },
++	{ "image/haventkn.b06", 0x110, 157, 1 },
++	{ "image/haventkn.b07", 0xf78, 158, 1 },
++	{ "image/haventkn.mdt", 0x1c28, 159, 1 },
++	{ "image/iris.b00", 0x134, 160, 1 },
++	{ "image/iris.b01", 0x1a28, 161, 1 },
++	{ "image/iris.b02", 0x29cd09, 162, 1 },
++	{ "image/iris.b03", 0xd290, 163, 1 },
++	{ "image/iris.b04", 0x314, 164, 1 },
++	{ "image/iris.b05", 0x88, 165, 1 },
++	{ "image/iris.b06", 0x88, 166, 1 },
++	{ "image/iris.b07", 0x678, 167, 1 },
++	{ "image/iris.mdt", 0x1b5c, 168, 1 },
++	{ "image/isdbtmm.b00", 0x134, 169, 1 },
++	{ "image/isdbtmm.b01", 0x1a28, 170, 1 },
++	{ "image/isdbtmm.b02", 0x11de8, 171, 1 },
++	{ "image/isdbtmm.b03", 0x7d80, 172, 1 },
++	{ "image/isdbtmm.b04", 0xcc, 173, 1 },
++	{ "image/isdbtmm.b05", 0x88, 174, 1 },
++	{ "image/isdbtmm.b06", 0x88, 175, 1 },
++	{ "image/isdbtmm.b07", 0x1b0, 176, 1 },
++	{ "image/isdbtmm.mdt", 0x1b5c, 177, 1 },
++	{ "image/mba.mbn", 0x3a2b0, 178, 1 },
++	{ "image/mdtpseca.b00", 0x134, 179, 1 },
++	{ "image/mdtpseca.b01", 0x1a28, 180, 1 },
++	{ "image/mdtpseca.b02", 0xd6e3f, 181, 1 },
++	{ "image/mdtpseca.b03", 0x204a8, 182, 1 },
++	{ "image/mdtpseca.b04", 0x400, 183, 1 },
++	{ "image/mdtpseca.b05", 0x88, 184, 1 },
++	{ "image/mdtpseca.b06", 0x88, 185, 1 },
++	{ "image/mdtpseca.b07", 0xb748, 186, 1 },
++	{ "image/mdtpseca.mdt", 0x1b5c, 187, 1 },
++	{ "image/mfido.b00", 0x134, 188, 1 },
++	{ "image/mfido.b01", 0x1a28, 189, 1 },
++	{ "image/mfido.b02", 0x3874f, 190, 1 },
++	{ "image/mfido.b03", 0x144f8, 191, 1 },
++	{ "image/mfido.b04", 0xec, 192, 1 },
++	{ "image/mfido.b05", 0x88, 193, 1 },
++	{ "image/mfido.b06", 0x88, 194, 1 },
++	{ "image/mfido.b07", 0x838, 195, 1 },
++	{ "image/mfido.mdt", 0x1b5c, 196, 1 },
++	{ "image/mlipay.b00", 0x134, 197, 1 },
++	{ "image/mlipay.b01", 0x1a28, 198, 1 },
++	{ "image/mlipay.b02", 0x11740, 199, 1 },
++	{ "image/mlipay.b03", 0x2080, 200, 1 },
++	{ "image/mlipay.b04", 0xac, 201, 1 },
++	{ "image/mlipay.b05", 0x88, 202, 1 },
++	{ "image/mlipay.b06", 0x88, 203, 1 },
++	{ "image/mlipay.b07", 0x188, 204, 1 },
++	{ "image/mlipay.mdt", 0x1b5c, 205, 1 },
++	{ "image/modem.b00", 0x3f4, 206, 1 },
++	{ "image/modem.b01", 0x1ce8, 207, 1 },
++	{ "image/modem.b02", 0xb030, 208, 1 },
++	{ "image/modem.b03", 0x2238, 209, 1 },
++	{ "image/modem.b04", 0x359c0, 210, 1 },
++	{ "image/modem.b05", 0x4a1d3, 211, 1 },
++	{ "image/modem.b06", 0xc8b8, 212, 1 },
++	{ "image/modem.b07", 0x2078c, 213, 1 },
++	{ "image/modem.b08", 0x57054, 214, 1 },
++	{ "image/modem.b09", 0x494, 215, 1 },
++	{ "image/modem.b10", 0x2701dc, 216, 1 },
++	{ "image/modem.b11", 0x133000, 217, 1 },
++	{ "image/modem.b12", 0x1495390, 218, 1 },
++	{ "image/modem.b13", 0x4a530, 219, 1 },
++	{ "image/modem.b14", 0x2d, 220, 1 },
++	{ "image/modem.b16", 0x7a590, 221, 1 },
++	{ "image/modem.b17", 0xd13611, 222, 1 },
++	{ "image/modem.b18", 0x2eea50, 223, 1 },
++	{ "image/modem.b20", 0x11340, 224, 1 },
++	{ "image/modem.b21", 0xa6be6, 225, 1 },
++	{ "image/modem.b22", 0xa16000, 226, 1 },
++	{ "image/modem.b23", 0x10000, 227, 1 },
++	{ "image/modem.b24", 0x100000, 228, 1 },
++	{ "image/modem.b25", 0x13e44, 229, 1 },
++	{ "image/modem.b26", 0x1308, 230, 1 },
++	{ "image/modem.b27", 0xe0, 231, 1 },
++	{ "image/modem.b28", 0x69fe0, 232, 1 },
++	{ "image/modem.mdt", 0x20dc, 233, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/mdm9x55/7+7_mode/dr_dsds/mcfg_hw.mbn", 0x3004, 234, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/mdm9x55/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x3004, 235, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/mdm9x55/ss/mcfg_hw.mbn", 0x2d5c, 236, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/mdm9x55_/7+7_mode/dr_dsds/mcfg_hw.mbn", 0x2fa4, 237, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/mdm9x55_/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x2fa4, 238, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/mdm9x55_/ss/mcfg_hw.mbn", 0x2cd8, 239, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/cmcc_sub/sr_dsds/mcfg_hw.mbn", 0x45f0, 240, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/la/7+7_mode/dr_dsds/mcfg_hw.mbn", 0x2eb4, 241, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/la/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x2eb4, 242, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/la/ss/mcfg_hw.mbn", 0x2dc8, 243, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/wd/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x3770, 244, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/wd/ss/mcfg_hw.mbn", 0x34d8, 245, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/wp8/7+7_mode/dr_dsds/mcfg_hw.mbn", 0x2e94, 246, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/wp8/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x2e94, 247, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/msm8998/wp8/ss/mcfg_hw.mbn", 0x2c64, 248, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm660/cmcc_sub/sr_dsds/mcfg_hw.mbn", 0x45f0, 249, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm660/la/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x2eb4, 250, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm660/la/ss/mcfg_hw.mbn", 0x2dc8, 251, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm845/cmcc_sub/sr_dsds/mcfg_hw.mbn", 0x45f0, 252, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm845/la/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x2eb4, 253, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm845/la/ss/mcfg_hw.mbn", 0x2dc8, 254, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm845/wp8/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x2e94, 255, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdm845/wp8/ss/mcfg_hw.mbn", 0x2c64, 256, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdx20/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x3000, 257, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdx20/ss/mcfg_hw.mbn", 0x2d58, 258, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdx20m_f/7+7_mode/dr_dsds/mcfg_hw.mbn", 0x2fa8, 259, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdx20m_f/7+7_mode/sr_dsds/mcfg_hw.mbn", 0x2fa8, 260, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/sdx20m_f/ss/mcfg_hw.mbn", 0x2ce0, 261, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.dig", 0x20, 262, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt", 0x647, 263, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/oem_hw.txt", 0x0, 264, 0 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/af/cellc/commerci/safrica/mcfg_sw.mbn", 0xb558, 264, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/af/moroccot/commerci/ma/mcfg_sw.mbn", 0xaee0, 265, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/airtel/commerci/mcfg_sw.mbn", 0xb1bc, 266, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/dcm/commerci/mcfg_sw.mbn", 0xa2f8, 267, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/idea/commerci/mcfg_sw.mbn", 0xbd28, 268, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/kddi/commerci/mcfg_sw.mbn", 0xe4c8, 269, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/mobitel/commerci/mcfg_sw.mbn", 0xb9ec, 270, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/reliance/commerci/mcfg_sw.mbn", 0xee3c, 271, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/apac/sbm/commerci/mcfg_sw.mbn", 0xabb8, 272, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/commerci/volte_cm/mcfg_sw.mbn", 0xca18, 273, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/commerci/volte_op/mcfg_sw.mbn", 0xca6c, 274, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/agnss_lo/mcfg_sw.mbn", 0x6224, 275, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/conf_vol/mcfg_sw.mbn", 0xb3b0, 276, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/eps_only/mcfg_sw.mbn", 0x5184, 277, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/lpp_loct/mcfg_sw.mbn", 0x622c, 278, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/nsiot_vo/mcfg_sw.mbn", 0xafa0, 279, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/rrlp_loc/mcfg_sw.mbn", 0x6224, 280, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/tgl_comb/mcfg_sw.mbn", 0x51d4, 281, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cmcc/lab/w_irat_c/mcfg_sw.mbn", 0x50d0, 282, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/commerci/hvolte_o/mcfg_sw.mbn", 0x10640, 283, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/commerci/openmkt/mcfg_sw.mbn", 0x9a74, 284, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/commerci/volte_op/mcfg_sw.mbn", 0x10d70, 285, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/cta/mcfg_sw.mbn", 0x95f4, 286, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/test/mcfg_sw.mbn", 0x96b8, 287, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/test_eps/mcfg_sw.mbn", 0x9738, 288, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/test_no_/mcfg_sw.mbn", 0x94f4, 289, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/ct/lab/volte_co/mcfg_sw.mbn", 0xd568, 290, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cu/commerci/openmkt/mcfg_sw.mbn", 0x5c70, 291, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cu/commerci/volte/mcfg_sw.mbn", 0xc564, 292, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/china/cu/lab/test/mcfg_sw.mbn", 0x4978, 293, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/row/commerci/mcfg_sw.mbn", 0xb824, 294, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/test/commerci/mcfg_sw.mbn", 0xba08, 295, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/w_one/commerci/mcfg_sw.mbn", 0xa3a4, 296, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/bouygues/commerci/france/mcfg_sw.mbn", 0xa32c, 297, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/cosmote/commerci/mcfg_sw.mbn", 0xbd78, 298, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/digi/romania_/mcfg_sw.mbn", 0xba00, 299, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/croatia/mcfg_sw.mbn", 0x9ee8, 300, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/cz/mcfg_sw.mbn", 0xbb88, 301, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/greece/mcfg_sw.mbn", 0xbc18, 302, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/hungary/mcfg_sw.mbn", 0x9e78, 303, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/pl/mcfg_sw.mbn", 0xc330, 304, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/commerci/slovakia/mcfg_sw.mbn", 0x9d0c, 305, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/non_volt/commerci/mcfg_sw.mbn", 0x5510, 306, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/dt/volte/commerci/mcfg_sw.mbn", 0xb998, 307, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/ee/commerci/mcfg_sw.mbn", 0xc160, 308, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/elisa/commerci/fi/mcfg_sw.mbn", 0xbe64, 309, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/denmark/mcfg_sw.mbn", 0xb418, 310, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/italy/mcfg_sw.mbn", 0x391c, 311, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/se/mcfg_sw.mbn", 0xbc0c, 312, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/h3g/commerci/uk/mcfg_sw.mbn", 0xbccc, 313, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/o2/uk_comme/mcfg_sw.mbn", 0xb954, 314, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/france/mcfg_sw.mbn", 0xbf3c, 315, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/group_no/mcfg_sw.mbn", 0x55a4, 316, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/poland/mcfg_sw.mbn", 0xc270, 317, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/romania/mcfg_sw.mbn", 0xb9e0, 318, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/orange/commerci/spain/mcfg_sw.mbn", 0xbc70, 319, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/play/poland_c/mcfg_sw.mbn", 0xb9f8, 320, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/plus/poland_c/mcfg_sw.mbn", 0xb830, 321, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/sfr/commerci/fr/mcfg_sw.mbn", 0xb330, 322, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/swisscom/commerci/swiss/mcfg_sw.mbn", 0xb6e8, 323, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tdc/commerci/denmark/mcfg_sw.mbn", 0xb6d0, 324, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tele2/commerci/nl/mcfg_sw.mbn", 0xb700, 325, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tele2/commerci/sweden/mcfg_sw.mbn", 0x9d4c, 326, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telefoni/commerci/de/mcfg_sw.mbn", 0xb80c, 327, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telefoni/commerci/uk/mcfg_sw.mbn", 0xb490, 328, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telefoni/non_volt/spain/mcfg_sw.mbn", 0x3a80, 329, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/bulgaria/mcfg_sw.mbn", 0xb9c8, 330, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/denmark/mcfg_sw.mbn", 0xb8e0, 331, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/myanmar/mcfg_sw.mbn", 0xb5b0, 332, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telenor/commerci/norway/mcfg_sw.mbn", 0xb8d0, 333, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/estonia/mcfg_sw.mbn", 0xbc48, 334, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/lithuani/mcfg_sw.mbn", 0xbbc4, 335, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/norway/mcfg_sw.mbn", 0xba24, 336, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/telia/commerci/sweden/mcfg_sw.mbn", 0xb648, 337, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tim/commerci/italy/mcfg_sw.mbn", 0x9cf8, 338, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/tmo/poland_c/mcfg_sw.mbn", 0xb960, 339, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/turktele/commerci/mcfg_sw.mbn", 0xbff4, 340, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/india_vo/mcfg_sw.mbn", 0xbb14, 341, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/non_volt/mcfg_sw.mbn", 0x564c, 342, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/cz/mcfg_sw.mbn", 0xb384, 343, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/germany/mcfg_sw.mbn", 0xba3c, 344, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/gr/mcfg_sw.mbn", 0xc0b4, 345, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/italy/mcfg_sw.mbn", 0x9f38, 346, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/netherla/mcfg_sw.mbn", 0xb6ac, 347, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/portugal/mcfg_sw.mbn", 0x9de8, 348, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/safrica/mcfg_sw.mbn", 0xb2ac, 349, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/spain/mcfg_sw.mbn", 0xa018, 350, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/turkey/mcfg_sw.mbn", 0xb43c, 351, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/vodafone/volte/uk/mcfg_sw.mbn", 0xba6c, 352, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/eu/wind/commerci/mcfg_sw.mbn", 0xbe4c, 353, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/kt/commerci/mcfg_sw.mbn", 0x93cc, 354, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.mbn", 0x999c, 355, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/skt/commerci/mcfg_sw.mbn", 0x9890, 356, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.mbn", 0x92c8, 357, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/amx/commerci/mx/mcfg_sw.mbn", 0xc108, 358, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/amx/non_volt/mcfg_sw.mbn", 0x3820, 359, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/amx/volte/mcfg_sw.mbn", 0xbcf8, 360, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/att/commerci/mcfg_sw.mbn", 0xb830, 361, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/chile/mcfg_sw.mbn", 0xd5fc, 362, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/colombia/mcfg_sw.mbn", 0xbf84, 363, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/claro/commerci/peru/mcfg_sw.mbn", 0xd1f0, 364, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/telefoni/commerci/colombia/mcfg_sw.mbn", 0x9d10, 365, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/telefoni/commerci/peru/mcfg_sw.mbn", 0xaee8, 366, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/latam/wom/commerci/mcfg_sw.mbn", 0xb790, 367, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/mea/stc/commerci/sa/mcfg_sw.mbn", 0xaecc, 368, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/beeline/gen_3gpp/mcfg_sw.mbn", 0x9e18, 369, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/megafon/commerci/ru/mcfg_sw.mbn", 0xa5f8, 370, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/russia/mts/commerci/mcfg_sw.mbn", 0xb9d8, 371, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sa/brazil/commerci/mcfg_sw.mbn", 0x34b0, 372, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sa/chile/commerci/mcfg_sw.mbn", 0xd170, 373, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sa/peru/commerci/mcfg_sw.mbn", 0xd11c, 374, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/3hk/commerci/hk/mcfg_sw.mbn", 0xbb60, 375, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/ais/commerci/thailand/mcfg_sw.mbn", 0xb05c, 376, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/apt/commerci/mcfg_sw.mbn", 0xb590, 377, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/chunghwa/commerci/mcfg_sw.mbn", 0xb7d4, 378, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/chunghwa/commerci/tw/mcfg_sw.mbn", 0x9e18, 379, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/dtac/commerci/volte/mcfg_sw.mbn", 0xb19c, 380, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/fareasto/commerci/mcfg_sw.mbn", 0xb638, 381, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/globe/commerci/ph/mcfg_sw.mbn", 0xbc24, 382, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/hkt/commerci/hk/mcfg_sw.mbn", 0xb4e4, 383, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/m1/commerci/sg/mcfg_sw.mbn", 0xa478, 384, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/mytel/commerci/myanmar/mcfg_sw.mbn", 0xc274, 385, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/p1/commerci/malaysia/mcfg_sw.mbn", 0xa300, 386, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/seatel/commerci/mcfg_sw.mbn", 0xcf54, 387, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/singtel/commerci/singapor/mcfg_sw.mbn", 0xbaf0, 388, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smartfre/commerci/mcfg_sw.mbn", 0xbbec, 389, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smartfre/commerci/vowifi/mcfg_sw.mbn", 0xbee4, 390, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/smartone/commerci/hk/mcfg_sw.mbn", 0xbb30, 391, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/starhub/commerci/sg/mcfg_sw.mbn", 0xa4dc, 392, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/tm/commerci/mcfg_sw.mbn", 0x9e8c, 393, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/truemove/commerci/volte/mcfg_sw.mbn", 0xb5ac, 394, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/tstar/commerci/tw/mcfg_sw.mbn", 0x9f18, 395, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/umobile/commerci/malaysia/mcfg_sw.mbn", 0xbef0, 396, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/sea/ytl/commerci/mcfg_sw.mbn", 0xb580, 397, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig", 0x20, 398, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt", 0x1b15, 399, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt", 0xeae, 400, 1 },
++	{ "image/modemr.jsn", 0x195, 401, 1 },
++	{ "image/modemuw.jsn", 0x2c9, 402, 1 },
++	{ "image/qdsp6m.qdb", 0x50ccad, 403, 1 },
++	{ "image/qmpsecap.b00", 0x134, 404, 1 },
++	{ "image/qmpsecap.b01", 0x1a28, 405, 1 },
++	{ "image/qmpsecap.b02", 0xcd3e6, 406, 1 },
++	{ "image/qmpsecap.b03", 0x1e990, 407, 1 },
++	{ "image/qmpsecap.b04", 0x404, 408, 1 },
++	{ "image/qmpsecap.b05", 0x88, 409, 1 },
++	{ "image/qmpsecap.b06", 0x88, 410, 1 },
++	{ "image/qmpsecap.b07", 0x9ea0, 411, 1 },
++	{ "image/qmpsecap.mdt", 0x1b5c, 412, 1 },
++	{ "image/secauth.b00", 0x134, 413, 1 },
++	{ "image/secauth.b01", 0x1a28, 414, 1 },
++	{ "image/secauth.b02", 0x11f1e, 415, 1 },
++	{ "image/secauth.b03", 0x6550, 416, 1 },
++	{ "image/secauth.b04", 0x7c, 417, 1 },
++	{ "image/secauth.b05", 0x88, 418, 1 },
++	{ "image/secauth.b06", 0x88, 419, 1 },
++	{ "image/secauth.b07", 0x128, 420, 1 },
++	{ "image/secauth.mdt", 0x1b5c, 421, 1 },
++	{ "image/securemm.b00", 0x200, 422, 1 },
++	{ "image/securemm.b01", 0x1a28, 423, 1 },
++	{ "image/securemm.b02", 0x221bd, 424, 1 },
++	{ "image/securemm.b03", 0x8ae8, 425, 1 },
++	{ "image/securemm.b04", 0x128, 426, 1 },
++	{ "image/securemm.b05", 0x110, 427, 1 },
++	{ "image/securemm.b06", 0x110, 428, 1 },
++	{ "image/securemm.b07", 0xc48, 429, 1 },
++	{ "image/securemm.mdt", 0x1c28, 430, 1 },
++	{ "image/smplap32.b00", 0x134, 431, 1 },
++	{ "image/smplap32.b01", 0x1a28, 432, 1 },
++	{ "image/smplap32.b02", 0x3e516, 433, 1 },
++	{ "image/smplap32.b03", 0x139e3c, 434, 1 },
++	{ "image/smplap32.b04", 0x1a8, 435, 1 },
++	{ "image/smplap32.b05", 0x88, 436, 1 },
++	{ "image/smplap32.b06", 0x88, 437, 1 },
++	{ "image/smplap32.b07", 0x1218, 438, 1 },
++	{ "image/smplap32.mdt", 0x1b5c, 439, 1 },
++	{ "image/smplap64.b00", 0x200, 440, 1 },
++	{ "image/smplap64.b01", 0x1a28, 441, 1 },
++	{ "image/smplap64.b02", 0x4be4c, 442, 1 },
++	{ "image/smplap64.b03", 0x13b038, 443, 1 },
++	{ "image/smplap64.b04", 0x350, 444, 1 },
++	{ "image/smplap64.b05", 0x110, 445, 1 },
++	{ "image/smplap64.b06", 0x110, 446, 1 },
++	{ "image/smplap64.b07", 0x3ae0, 447, 1 },
++	{ "image/smplap64.mdt", 0x1c28, 448, 1 },
++	{ "image/soter64.b00", 0x200, 449, 1 },
++	{ "image/soter64.b01", 0x1a28, 450, 1 },
++	{ "image/soter64.b02", 0x1d886, 451, 1 },
++	{ "image/soter64.b03", 0x6dc0, 452, 1 },
++	{ "image/soter64.b04", 0x128, 453, 1 },
++	{ "image/soter64.b05", 0x110, 454, 1 },
++	{ "image/soter64.b06", 0x110, 455, 1 },
++	{ "image/soter64.b07", 0xbe8, 456, 1 },
++	{ "image/soter64.mdt", 0x1c28, 457, 1 },
++	{ "image/venus.b00", 0xd4, 458, 1 },
++	{ "image/venus.b01", 0x19c8, 459, 1 },
++	{ "image/venus.b02", 0xe2a4c, 460, 1 },
++	{ "image/venus.b03", 0x7310, 461, 1 },
++	{ "image/venus.b04", 0x20, 462, 1 },
++	{ "image/venus.mdt", 0x1a9c, 463, 1 },
++	{ "image/vsimapp.b00", 0x134, 464, 1 },
++	{ "image/vsimapp.b01", 0x1a28, 465, 1 },
++	{ "image/vsimapp.b02", 0x307c4, 466, 1 },
++	{ "image/vsimapp.b03", 0x6780, 467, 1 },
++	{ "image/vsimapp.b04", 0xd8, 468, 1 },
++	{ "image/vsimapp.b05", 0x88, 469, 1 },
++	{ "image/vsimapp.b06", 0x88, 470, 1 },
++	{ "image/vsimapp.b07", 0x5a0, 471, 1 },
++	{ "image/vsimapp.mdt", 0x1b5c, 472, 1 },
++	{ "image/widevine.b00", 0x200, 473, 1 },
++	{ "image/widevine.b01", 0x1a28, 474, 1 },
++	{ "image/widevine.b02", 0x552ee, 475, 1 },
++	{ "image/widevine.b03", 0x9990, 476, 1 },
++	{ "image/widevine.b04", 0x240, 477, 1 },
++	{ "image/widevine.b05", 0x110, 478, 1 },
++	{ "image/widevine.b06", 0x110, 479, 1 },
++	{ "image/widevine.b07", 0x1320, 480, 1 },
++	{ "image/widevine.mdt", 0x1c28, 481, 1 },
++	{ "image/wlanmdsp.mbn", 0x3ae500, 482, 1 },
+ };
+ 
+ static int
+@@ -2869,7 +2536,8 @@ tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
+ }
+ 
+ /* rmtfs */
+-#define RMTFS_BUF_SIZE      0x300000            /* qcom,rmtfs_sharedmem size */
++#define RMTFS_BUF_SIZE      0x200000            /* lavender qcom,rmtfs_sharedmem@85e00000 size (topaz 0x300000) */
++#define RMTFS_BUF_PA        0x85E00000ull
+ #define VMID_HLOS           3
+ #define VMID_MSS_MSA        15
+ #define VMID_NAV            0x2B
+@@ -2990,7 +2658,10 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+ 	}
+ 	case 4: {                                   /* ALLOC_BUFF */
+ 		if (rmtfs_pa == 0) {
+-			rmtfs_va = (uint8_t *)pool_alloc(RMTFS_BUF_SIZE, &rmtfs_pa);   /* the modem owns it from now on */
++			/* lavender: the DT rmtfs region, not the pool */
++			IOMemoryMap *rm = map_phys(RMTFS_BUF_PA, RMTFS_BUF_SIZE, true);
++			rmtfs_va = rm ? (uint8_t *)rm->getVirtualAddress() : NULL;
++			rmtfs_pa = rm ? RMTFS_BUF_PA : 0;
+ 			if (rmtfs_va == NULL) {
+ 				rmtfs_pa = 0;
+ 			} else {
+@@ -3043,7 +2714,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+ #define WLFW_MSA_INFO       0x2D
+ #define WLFW_MSA_READY      0x2E
+ #define WLFW_HOST_CAP       0x34
+-#define WLFW_MSA_BASE       0x51900000u         /* DTB wlan_msa_region, inside "PIL Reserved" */
++#define WLFW_MSA_BASE       0x85700000u         /* lavender DT wlan_msa_mem@85700000 (topaz 0x51900000) */
+ #define WLFW_MSA_SIZE       0x00100000u
+ #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
+ #define WLFW_SEG            6144                /* QMI_WLFW_MAX_DATA_SIZE_V01 */
+@@ -3456,9 +3127,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+  *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
+  *    each BSS seen is logged once, its BSSID masked.
+  */
+-#define SMMU_PA             0x0C600000ull
+-#define SMMU_SIZE           0x00080000u
+-#define WLAN_SID            0x1A0
++#define SMMU_PA             0x016C0000ull       /* lavender arm,smmu-anoc2@16c0000, WLAN iommus 0x1a00/0x1a01 (topaz apps SMMU 0x0C600000) */
++#define SMMU_SIZE           0x00040000u
++#define WLAN_SID            0x1A00
+ #define WLAN_SID_MASK       0x1
+ #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
+ #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
+@@ -3551,9 +3222,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ 
+ /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
+ 
+-#define CE_PA               (0x0C800000ull + 0x240000)
++#define WLAN_MEMBASE        0x18800000ull       /* lavender DT qcom,icnss@18800000 membase (topaz 0x0C800000) */
++#define CE_PA               (WLAN_MEMBASE + 0x240000)
+ #define CE_COUNT            12
+-#define SHADOW_PA           (0x0C800000ull + 0x32000)
++#define SHADOW_PA           (WLAN_MEMBASE + 0x32000)
+ #define SR_BASE_LO          0x00
+ #define SR_BASE_HI          0x04
+ #define SR_SIZE             0x08
+@@ -6080,7 +5752,233 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+ 	}
+ }
+ 
+-/* ---------------------------------------------------------------- PAS boot */
++/* ---------------------------------------------------------------- MBA self-auth boot (lavender) */
++/*
++ * lavender's modem is not a PAS peripheral (DT qcom,mss@4080000: qcom,pil-q6v55-mss,
++ * qcom,pil-self-auth, qcom,qdsp6v62-1-5): the apps processor powers up the Q6 itself and
++ * the modem boot authenticator (mba.mbn) checks modem.mdt and the segments. Port of Linux
++ * pil-msa.c / pil-q6v5.c (LineageOS android_kernel_xiaomi_sdm660 lineage-20):
++ *   pil_mss_reset_load_mba -> pil_msa_auth_modem_mdt -> assign the carveout to
++ *   HLOS+MSA -> load segments (verify_blob each) -> reclaim to MSA -> pil_msa_mba_auth.
++ * No pil-mss-memsetup in the DT: no PAS mem_setup. The MBA region is fixed
++ * (qcom,pil-mba-mem: pil_mba_region), so like Linux it is not reclaimed afterwards.
++ * Proxy votes (vdd_cx/vdd_mx RPM corners, XO, QDSS) are not made: ABL leaves CX/MX up.
++ * UNTESTED: written without the phone (2026-12-17).
++ */
++#define QDSP6_PA            0x04080000ull       /* qdsp6_base */
++#define RMB_PA              0x04180000ull       /* rmb_base */
++#define HALT_Q6_PA          0x01F63000ull
++#define HALT_MODEM_PA       0x01F65000ull
++#define HALT_NC_PA          0x01F64000ull
++#define GCC_PA              0x00100000ull
++#define GCC_MSS_RESTART     0x79000             /* restart_reg 0x179000 */
++#define MBA_PA              0x94800000ull       /* pil_mba_region */
++#define MBA_SIZE            0x00200000ull
++#define MBA_META_OFF        0x00100000ull       /* metadata in the region's second MB */
++#define MODEM_FW_PA         0x8AC00000ull       /* modem_fw_region */
++#define MODEM_FW_SIZE       0x07E00000ull
++#define VMID_HLOS_PERM      7                   /* RWX */
++
++/* QDSP6SS registers (pil-q6v5.c) */
++#define QDSP6SS_RESET       0x014
++#define QDSP6SS_DBG_CFG     0x018
++#define QDSP6SS_GFMUX_CTL   0x020
++#define QDSP6SS_PWR_CTL     0x030
++#define QDSP6SS_MEM_PWR_CTL 0x034
++#define QDSP6SS_XO_CBCR     0x038
++#define QDSP6V62SS_BHS_STAT 0x0C4
++/* RMB registers (pil-msa.c) */
++#define RMB_MBA_IMAGE       0x00
++#define RMB_PBL_STATUS      0x04
++#define RMB_MBA_COMMAND     0x08
++#define RMB_MBA_STATUS      0x0C
++#define RMB_PMI_META_DATA   0x10
++#define RMB_PMI_CODE_START  0x14
++#define RMB_PMI_CODE_LENGTH 0x18
++#define CMD_META_DATA_READY 1
++#define CMD_LOAD_READY      2
++#define STATUS_META_OK      3
++#define STATUS_AUTH_DONE    4
++
++static volatile uint8_t *q6, *rmb;
++
++/* MSS clocks (DT clock-names iface, bus, mem, gpll0_mss, snoc_axi, mnoc_axi; gcc-sdm660.c) */
++static const struct { const char *name; uint32_t en, bit, halt; bool voted; } mss_clks[] = {
++	{ "mss_cfg_ahb",       0x8a000, 0,  0x8a000, false },
++	{ "bimc_mss_q6_axi",   0x4401c, 0,  0x4401c, false },
++	{ "boot_rom_ahb",      0x52004, 10, 0x38004, true },
++	{ "gpll0_out_msscc",   0x5200c, 2,  0,       true },    /* BRANCH_HALT_DELAY */
++	{ "mss_snoc_axi",      0x8a03c, 0,  0x8a03c, false },
++	{ "mss_mnoc_bimc_axi", 0x8a004, 0,  0x8a004, true },
++};
++
++static volatile uint8_t *
++gcc_page(uint32_t off)
++{
++	static volatile uint8_t *pages[0x94];
++	uint32_t i = off >> 12;
++	if (i >= 0x94) {
++		return NULL;
++	}
++	if (pages[i] == NULL) {
++		pages[i] = (volatile uint8_t *)ml_io_map(GCC_PA + ((uint64_t)i << 12), 0x1000);
++	}
++	return pages[i] ? pages[i] + (off & 0xfff) : NULL;
++}
++
++static bool
++poll32(volatile uint8_t *base, uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t n = 0; n <= us; n++) {
++		if ((r32(base, off) & mask) == want) {
++			return true;
++		}
++		IODelay(1);
++	}
++	return false;
++}
++
++static bool
++mss_clocks_on(void)
++{
++	bool ok = true;
++	for (unsigned i = 0; i < sizeof(mss_clks) / sizeof(mss_clks[0]); i++) {
++		volatile uint8_t *en = gcc_page(mss_clks[i].en);
++		volatile uint8_t *ht = mss_clks[i].halt ? gcc_page(mss_clks[i].halt) : NULL;
++		if (en == NULL) {
++			return false;
++		}
++		w32(en, 0, r32(en, 0) | (1u << mss_clks[i].bit));
++		IODelay(10);
++		uint32_t h = ht ? r32(ht, 0) : 0;
++		if (ht != NULL && !mss_clks[i].voted && !poll32(ht, 0, 1u << 31, 0, 200)) {
++			ok = false;
++		}
++		LOG("clock %s: en %08x cbcr %08x", mss_clks[i].name, r32(en, 0), ht ? r32(ht, 0) : h);
++	}
++	return ok;
++}
++
++/* hyp_assign_phys with explicit source VMIDs (scm_assign is HLOS-only) */
++static uint64_t
++scm_assign_from(uint64_t addr, uint64_t size, const uint32_t *src, unsigned nsrc,
++    const uint32_t *dst, const uint32_t *perm, unsigned ndst)
++{
++	static uint64_t *p;
++	static uint64_t pa;
++	if (p == NULL && (p = (uint64_t *)pool_alloc(0x1000, &pa)) == NULL) {
++		return ~0ull;
++	}
++	bzero(p, 0x1000);
++	p[0] = addr;
++	p[1] = size;
++	uint32_t *s = (uint32_t *)(p + 8);
++	for (unsigned i = 0; i < nsrc && i < 8; i++) {
++		s[i] = src[i];
++	}
++	uint32_t *d = (uint32_t *)(p + 16);
++	for (unsigned i = 0; i < ndst && i < 8; i++) {
++		d[6 * i] = dst[i];
++		d[6 * i + 1] = perm[i];
++	}
++	p[32] = 4 * nsrc;
++	p[33] = pa + 0x80;
++	p[34] = 24 * ndst;
++	p[35] = 0;
++	mb();
++	/* seven args: x2..x4 direct, the rest (src size, dst list, dst size, 0) at pa+0x100 in x5 */
++	uint64_t args[8] = { SCM_FN(0x0C, 0x16), 7 | (1 << 4) | (1 << 8) | (1 << 12), pa, 16, pa + 0x40, pa + 0x100, 0, 0 };
++	smc(args);
++	for (unsigned n = 0; args[0] == 1 && n < 100000; n++) {
++		uint64_t again[8] = { 1, 7 | (1 << 4) | (1 << 8) | (1 << 12), pa, 16, pa + 0x40, pa + 0x100, args[6], 0 };
++		memcpy(args, again, sizeof(args));
++		smc(args);
++	}
++	LOG("SCM assign %llx+%llx %u->%u vmids: ret=%llx res=%llx", addr, size, nsrc, ndst, args[0], args[1]);
++	return args[0] != 0 ? args[0] : args[1];
++}
++
++/* __pil_q6v55_reset, qdsp6v62_1_5 branch */
++static bool
++q6v55_power_up(void)
++{
++	uint32_t v;
++	w32(q6, QDSP6SS_RESET, r32(q6, QDSP6SS_RESET) | 0x7);           /* STOP_CORE | CORE_ARES | BUS_ARES_ENA */
++	w32(q6, QDSP6SS_XO_CBCR, r32(q6, QDSP6SS_XO_CBCR) | 1);
++	if (!poll32(q6, QDSP6SS_XO_CBCR, 1u << 31, 0, 200)) {
++		LOG("q6: XO branch stays off (%08x)", r32(q6, QDSP6SS_XO_CBCR));
++		return false;
++	}
++	w32(q6, QDSP6SS_PWR_CTL, r32(q6, QDSP6SS_PWR_CTL) | (1u << 24));  /* BHS_ON */
++	IODelay(1);
++	if (!poll32(q6, QDSP6V62SS_BHS_STAT, 1, 1, 200)) {
++		LOG("q6: BHS not on (%08x)", r32(q6, QDSP6V62SS_BHS_STAT));
++		return false;
++	}
++	w32(q6, QDSP6SS_PWR_CTL, r32(q6, QDSP6SS_PWR_CTL) | (1u << 25));  /* LDO_BYP */
++	v = r32(q6, QDSP6SS_PWR_CTL);
++	v &= ~(1u << 22);                                                  /* CLAMP_QMC_MEM off */
++	v |= (1u << 18) | (1u << 19);                                      /* L2DATA_STBY_N, SLP_RET_N */
++	w32(q6, QDSP6SS_PWR_CTL, v);
++	v = r32(q6, QDSP6SS_MEM_PWR_CTL);
++	for (int i = 29; i >= 0; i--) {                                    /* memories one by one */
++		v |= 1u << i;
++		w32(q6, QDSP6SS_MEM_PWR_CTL, v);
++		(void)r32(q6, QDSP6SS_MEM_PWR_CTL);
++		IODelay(1);
++	}
++	w32(q6, QDSP6SS_PWR_CTL, r32(q6, QDSP6SS_PWR_CTL) & ~(1u << 21));  /* CLAMP_WL off */
++	w32(q6, QDSP6SS_PWR_CTL, r32(q6, QDSP6SS_PWR_CTL) & ~(1u << 20));  /* CLAMP_IO off */
++	w32(q6, QDSP6SS_RESET, r32(q6, QDSP6SS_RESET) & ~0x3u);           /* out of reset, core runs */
++	w32(q6, QDSP6SS_GFMUX_CTL, r32(q6, QDSP6SS_GFMUX_CTL) | (1u << 1)); /* CLK_ENA */
++	return true;
++}
++
++/* pil_mss_shutdown, enough to leave the modem quiet after a failed boot */
++static void
++mss_halt(void)
++{
++	static const uint64_t ports[] = { HALT_Q6_PA, HALT_MODEM_PA, HALT_NC_PA };
++	for (unsigned i = 0; i < 3; i++) {
++		volatile uint8_t *h = (volatile uint8_t *)ml_io_map(ports[i], 0x1000);
++		if (h == NULL) {
++			continue;
++		}
++		w32(h, 0x0, 1);                                                 /* AXI_HALTREQ */
++		(void)poll32(h, 0x4, 1, 1, 50000);                              /* AXI_HALTACK */
++		LOG("halt %llx: ack %u idle %u", ports[i], r32(h, 0x4) & 1, r32(h, 0x8) & 1);
++		w32(h, 0x0, 0);
++	}
++	volatile uint8_t *rst = gcc_page(GCC_MSS_RESTART);
++	if (rst != NULL) {
++		w32(rst, 0, 1);                                                 /* hold the MSS in reset */
++	}
++}
++
++static void
++rmb_log(const char *when)
++{
++	LOG("%s: RMB pbl %08x mba %08x cmd %08x meta %08x start %08x len %08x", when, r32(rmb, RMB_PBL_STATUS),
++	    r32(rmb, RMB_MBA_STATUS), r32(rmb, RMB_MBA_COMMAND), r32(rmb, RMB_PMI_META_DATA),
++	    r32(rmb, RMB_PMI_CODE_START), r32(rmb, RMB_PMI_CODE_LENGTH));
++}
++
++/* RMB status registers are signed: negative = error code from PBL/MBA */
++static bool
++rmb_wait(uint32_t off, uint32_t ms, bool (*done)(int32_t), int32_t *out)
++{
++	for (uint32_t n = 0; n <= ms * 20; n++) {
++		*out = (int32_t)r32(rmb, off);
++		if (done(*out) || *out < 0) {
++			return *out >= 0 && done(*out);
++		}
++		IODelay(50);
++	}
++	return false;
++}
++static bool st_nonzero(int32_t s) { return s != 0; }
++static bool st_meta(int32_t s) { return s == STATUS_META_OK; }
++static bool st_auth(int32_t s) { return s == STATUS_AUTH_DONE; }
+ 
+ static bool
+ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +5989,17 @@ loadable(const struct elf32_phdr *p)
+ static bool
+ modem_boot(void)
+ {
+-	uint8_t *mdt = NULL, *meta;
+-	int64_t mdt_size;
+-	uint64_t meta_pa = 0, res = 0, st;
+-	uint32_t min_a = ~0u, max_a = 0, hash = ~0u;
+-	bool relocate = false, ok = false;
+-
++	uint8_t *mdt = NULL;
++	int64_t mdt_size, mba_size;
++	uint32_t min_a = ~0u, max_a = 0, dbg;
++	int32_t st;
++	bool ok = false, assigned = false;
++	IOMemoryMap *mm = NULL;
+ 	struct smem_part_hdr *part = smem_partition(0, 1);
++	static const uint32_t hlos[] = { VMID_HLOS }, msa[] = { VMID_MSS_MSA };
++	static const uint32_t both[] = { VMID_HLOS, VMID_MSS_MSA };
++	static const uint32_t rw[] = { PERM_RW }, both_perm[] = { VMID_HLOS_PERM, PERM_RW };
++
+ 	LOG("SMEM apps<->modem partition %p", part);
+ 	if (part == NULL) {
+ 		return false;
+@@ -6106,19 +6008,39 @@ modem_boot(void)
+ 		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
+ 		return false;
+ 	}
+-	st = scm(SCM_FN(SCM_SVC_PIL, PIL_IS_SUPPORTED), 1, PAS_ID_MODEM, 0, 0, &res);
+-	LOG("PAS id %u supported: ret=%llx res=%llx", PAS_ID_MODEM, st, res);
+-	/* informational only: on topaz TZ answers res=0 here, init_image decides */
++	q6 = (volatile uint8_t *)ml_io_map(QDSP6_PA, 0x1000);
++	rmb = (volatile uint8_t *)ml_io_map(RMB_PA, 0x1000);
++	volatile uint8_t *rst = gcc_page(GCC_MSS_RESTART);
++	if (q6 == NULL || rmb == NULL || rst == NULL) {
++		LOG("mba: register mappings failed");
++		return false;
++	}
++	LOG("mba: before: restart %08x q6 reset %08x pwr %08x", r32(rst, 0), r32(q6, QDSP6SS_RESET), r32(q6, QDSP6SS_PWR_CTL));
++	rmb_log("before");
+ 
++	/* 1. MBA (first MB) and metadata (second MB) into pil_mba_region */
++	mba_size = fw_size("mba.mbn");
+ 	mdt_size = fw_size("modem.mdt");
+-	if (mdt_size <= (int64_t)sizeof(struct elf32_ehdr) || mdt_size > 0x100000) {
+-		LOG("modem.mdt: size %lld", mdt_size);
++	if (mba_size <= 0 || mba_size > (int64_t)MBA_META_OFF ||
++	    mdt_size <= (int64_t)sizeof(struct elf32_ehdr) || mdt_size > (int64_t)(MBA_SIZE - MBA_META_OFF)) {
++		LOG("mba.mbn %lld / modem.mdt %lld bytes: unexpected", mba_size, mdt_size);
+ 		return false;
+ 	}
+ 	mdt = (uint8_t *)IOMalloc(mdt_size);
+-	if (mdt == NULL || fw_read("modem.mdt", mdt, mdt_size) != mdt_size) {
++	mm = map_phys(MBA_PA, MBA_SIZE, true);
++	if (mdt == NULL || mm == NULL) {
+ 		goto out;
+ 	}
++	{
++		uint8_t *mv = (uint8_t *)mm->getVirtualAddress();
++		if (fw_read("mba.mbn", mv, mba_size) != mba_size || fw_read("modem.mdt", mdt, mdt_size) != mdt_size) {
++			goto out;
++		}
++		memcpy(mv + MBA_META_OFF, mdt, mdt_size);      /* the whole .mdt: headers + hash segment */
++		mb();
++		mm->release();
++		mm = NULL;
++	}
+ 	{
+ 		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
+ 		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
+@@ -6128,73 +6050,80 @@ modem_boot(void)
+ 		}
+ 		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
+ 		for (uint32_t i = 0; i < eh->e_phnum; i++) {
+-			if ((ph[i].p_flags & MDT_TYPE_MASK) == MDT_TYPE_HASH) {
+-				hash = i;
++			if (loadable(&ph[i])) {
++				min_a = MIN(min_a, ph[i].p_paddr);
++				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
+ 			}
+-			if (!loadable(&ph[i])) {
+-				continue;
+-			}
+-			if (ph[i].p_flags & MDT_RELOCATABLE) {
+-				relocate = true;
+-			}
+-			min_a = MIN(min_a, ph[i].p_paddr);
+-			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
+ 		}
+-		LOG("phdrs=%u hash=%u region %08x..%08x relocate=%u", eh->e_phnum, hash, min_a, max_a, relocate);
+-		if (hash == ~0u || min_a < 0x4AB00000u || max_a > 0x4AB00000u + 0x6900000u) {
+-			LOG("unexpected layout (carveout is 0x4ab00000+0x6900000)");
++		/* boot 0 check (offline, this phone's modem.mdt): 30 phdrs, 8ac00000..92200000 */
++		LOG("phdrs=%u region %08x..%08x", eh->e_phnum, min_a, max_a);
++		if (min_a < MODEM_FW_PA || max_a > MODEM_FW_PA + MODEM_FW_SIZE) {
++			LOG("unexpected layout (carveout is 0x8ac00000+0x7e00000)");
+ 			goto out;
+ 		}
++		uint64_t region = ((uint64_t)(max_a - min_a) + 0xfff) & ~0xfffull;
+ 
+-		/* metadata = ELF header + phdrs + hash segment, contiguous, below 0xF0000000 */
+-		uint64_t hdr = eh->e_phoff + eh->e_phnum * sizeof(struct elf32_phdr);
+-		uint64_t meta_size = hdr + ph[hash].p_filesz;
+-		meta = (uint8_t *)pool_alloc(meta_size, &meta_pa);
+-		if (meta == NULL) {
+-			LOG("metadata: pool allocation of %llu bytes failed", meta_size);
++		if (scm_assign_from(MBA_PA, MBA_SIZE, hlos, 1, msa, rw, 1) != 0) {
+ 			goto out;
+ 		}
+-		memcpy(meta, mdt, hdr);
+-		if (ph[hash].p_offset + ph[hash].p_filesz <= (uint64_t)mdt_size) {
+-			memcpy(meta + hdr, mdt + ph[hash].p_offset, ph[hash].p_filesz);
+-		} else {
+-			/* split firmware: the hash segment is its own .bNN file (qcom_mdt_read_metadata) */
+-			char hname[16];
+-			snprintf(hname, sizeof(hname), "modem.b%02u", hash);
+-			int64_t got = fw_read(hname, meta + hdr, ph[hash].p_filesz);
+-			LOG("hash from %s: %lld of %u bytes", hname, got, ph[hash].p_filesz);
+-			if (got != (int64_t)ph[hash].p_filesz) {
+-				goto out;
+-			}
+-		}
+-		mb();
+ 
+-		st = scm(SCM_FN(SCM_SVC_PIL, PIL_INIT_IMAGE), 2 | (SCM_ARG_RW << 6), PAS_ID_MODEM, meta_pa, 0, &res);
+-		LOG("init_image: ret=%llx res=%llx resumes=%u (meta %llu bytes @%llx)", st, res, scm_resumes, meta_size, meta_pa);
+-		if (st != 0 || res != 0) {
+-			goto out;
++		/* 2. pil_mss_reset: clocks, restart pulse, image address, Q6 power-up */
++		if (!mss_clocks_on()) {
++			LOG("mba: an MSS clock did not come on");
++			goto halt;
++		}
++		dbg = r32(q6, QDSP6SS_DBG_CFG);
++		w32(rst, 0, 1);
++		IODelay(200);
++		w32(rst, 0, 0);
++		IODelay(200);
++		w32(q6, QDSP6SS_DBG_CFG, dbg);
++		w32(rmb, RMB_MBA_IMAGE, (uint32_t)MBA_PA);
++		w32(rmb, RMB_PMI_CODE_START, 0);
++		w32(rmb, RMB_PMI_CODE_LENGTH, 0);
++		mb();
++		if (!q6v55_power_up()) {
++			goto halt;
+ 		}
+-		if (relocate) {
+-			st = scm(SCM_FN(SCM_SVC_PIL, PIL_MEM_SETUP), 3, PAS_ID_MODEM, min_a,
+-			    ((uint64_t)(max_a - min_a) + 0xfff) & ~0xfffull, &res);
+-			LOG("mem_setup: ret=%llx res=%llx", st, res);
+-			if (st != 0 || res != 0) {
+-				goto shutdown;
+-			}
++		if (!rmb_wait(RMB_PBL_STATUS, 3000, st_nonzero, &st) || st != 1) {
++			LOG("mba: PBL status %d", st);
++			rmb_log("pbl");
++			goto halt;
++		}
++		if (!rmb_wait(RMB_MBA_STATUS, 3000, st_nonzero, &st) || (st != 1 && st != 2)) {
++			LOG("mba: MBA status %d", st);
++			rmb_log("mba");
++			goto halt;
++		}
++		LOG("mba: running (PBL 1, MBA %d)", st);
++
++		/* 3. pil_msa_auth_modem_mdt */
++		w32(rmb, RMB_PMI_CODE_LENGTH, 0);
++		w32(rmb, RMB_PMI_META_DATA, (uint32_t)(MBA_PA + MBA_META_OFF));
++		w32(rmb, RMB_MBA_COMMAND, CMD_META_DATA_READY);
++		if (!rmb_wait(RMB_MBA_STATUS, 10000, st_meta, &st)) {
++			LOG("mba: metadata not accepted, status %d", st);
++			rmb_log("meta");
++			goto halt;
+ 		}
++		LOG("mba: metadata authenticated");
+ 
++		/* 4. pil_boot: carveout to HLOS+MSA, segments with verify_blob, reclaim to MSA */
++		if (scm_assign_from(min_a, region, hlos, 1, both, both_perm, 2) != 0) {
++			goto halt;
++		}
++		assigned = true;
+ 		for (uint32_t i = 0; i < eh->e_phnum; i++) {
+ 			char name[16];
+ 			if (!loadable(&ph[i])) {
+ 				continue;
+ 			}
+-			/* map only while copying: TZ locks the carveout at auth_and_reset */
+ 			uint64_t pa = ph[i].p_paddr & ~0x3fffull, off = ph[i].p_paddr - pa;
+ 			uint64_t len = (off + ph[i].p_memsz + 0x3fff) & ~0x3fffull;
+ 			IOMemoryMap *m = map_phys(pa, len, true);
+ 			if (m == NULL) {
+ 				LOG("segment %u: cannot map %08x+%x", i, ph[i].p_paddr, ph[i].p_memsz);
+-				goto shutdown;
++				goto halt;
+ 			}
+ 			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
+ 			int64_t got = 0;
+@@ -6204,7 +6133,7 @@ modem_boot(void)
+ 				if (got != (int64_t)ph[i].p_filesz) {
+ 					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
+ 					m->release();
+-					goto shutdown;
++					goto halt;
+ 				}
+ 			}
+ 			if (ph[i].p_memsz > got) {
+@@ -6212,21 +6141,46 @@ modem_boot(void)
+ 			}
+ 			mb();
+ 			m->release();
++			uint32_t img = r32(rmb, RMB_PMI_CODE_LENGTH);
++			if (img == 0) {
++				w32(rmb, RMB_PMI_CODE_START, ph[i].p_paddr);
++				w32(rmb, RMB_MBA_COMMAND, CMD_LOAD_READY);
++			}
++			w32(rmb, RMB_PMI_CODE_LENGTH, img + ph[i].p_memsz);
++			st = (int32_t)r32(rmb, RMB_MBA_STATUS);
++			if (st < 0) {
++				LOG("segment %u: MBA status %d", i, st);
++				rmb_log("verify");
++				goto halt;
++			}
+ 		}
+ 		LOG("segments loaded");
++		if (scm_assign_from(min_a, region, both, 2, msa, rw, 1) != 0) {
++			goto halt;
++		}
++		assigned = false;
+ 
+-		st = scm(SCM_FN(SCM_SVC_PIL, PIL_AUTH_RESET), 1, PAS_ID_MODEM, 0, 0, &res);
+-		LOG("auth_and_reset: ret=%llx res=%llx resumes=%u", st, res, scm_resumes);
+-		if (st != 0 || res != 0) {
+-			goto shutdown;
++		/* 5. pil_msa_mba_auth */
++		if (!rmb_wait(RMB_MBA_STATUS, 10000, st_auth, &st)) {
++			LOG("mba: modem not authenticated, status %d", st);
++			rmb_log("auth");
++			goto halt;
+ 		}
++		LOG("mba: modem authenticated and running");
+ 		ok = true;
+ 		goto out;
+ 	}
+-shutdown:
+-	st = scm(SCM_FN(SCM_SVC_PIL, PIL_SHUTDOWN), 1, PAS_ID_MODEM, 0, 0, &res);
+-	LOG("shutdown after failure: ret=%llx res=%llx", st, res);
++halt:
++	mss_halt();
++	rmb_log("after failure");
++	if (assigned) {
++		static const uint32_t rwx[] = { VMID_HLOS_PERM };
++		(void)scm_assign_from(min_a, ((uint64_t)(max_a - min_a) + 0xfff) & ~0xfffull, both, 2, hlos, rwx, 1);
++	}
+ out:
++	if (mm != NULL) {
++		mm->release();
++	}
+ 	if (mdt != NULL) {
+ 		IOFree(mdt, mdt_size);
+ 	}
