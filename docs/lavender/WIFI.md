@@ -219,6 +219,17 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Next (boot 87): RPM votes pm660 l5 848 mV, l9 1.75 V, l6 1.2 V, l19 3.2 V
   (ldoa swen+uv) and RF_CLK1 (clka 4, pccb + swen) before the modem boots.
 
+## Boot 87 (2026-12-18, WCN3990 power, CI 50174924078)
+
+- RPM accepted all votes: l5 848 mV, l9 1.75 V, l6 1.2 V, l19 3.2 V, RF_CLK1
+  pin-ctrl and sw enable. Modem fine, WLFW same as before, still no indication.
+- Android dmesg (capture 1): `icnss: QMI Server Connected` 12.30 s,
+  `starting service 'cnss-daemon'` 14.54 s, `icnss: WLAN FW is ready` 16.62 s.
+  On these platforms cnss-daemon (userspace) does the board data download over
+  QMI; the kernel icnss does not wait for MSA_READY. bdwlan.bin (and .bNN/.1NN)
+  are in the modem partition's image/ dir; board_id ff -> bdwlan.bin.
+- Next (boot 88): board data right after cap, without waiting for MSA_READY ind.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
