@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..980643b 100644
+index 821c3a5..e77a3fa 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -260,7 +260,110 @@ index 821c3a5..980643b 100644
  };
  
  static int
-@@ -428,7 +442,7 @@ extern "C" void read_random(void *buffer, unsigned int numBytes);
+@@ -260,6 +274,89 @@ smem_partition(uint16_t a, uint16_t b)
+ 	return NULL;
+ }
+ 
++/* the TOC cacheline of partition p (qcom_smem: cached entries are cacheline aligned) */
++static uint32_t
++smem_cacheline(struct smem_part_hdr *p)
++{
++	struct smem_pt *pt = (struct smem_pt *)(smem + SMEM_SIZE - 0x1000);
++	struct smem_pt_entry *e = (struct smem_pt_entry *)(pt + 1);
++	for (uint32_t i = 0; i < pt->num_entries && i < 64; i++) {
++		if (smem + e[i].offset == (uint8_t *)p) {
++			return e[i].cacheline;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Boot 78: the modem made the GLINK descriptor (478) but its FIFO (480) was never found:
++ * topaz searched only the uncached list. Linux qcom_smem_get_private() also searches the
++ * cached list, which grows down from the end of the partition: first header at
++ * end - cacheline, data = header - size, next = header - size - ALIGN(16, cacheline).
++ */
++static void *
++smem_get_cached(struct smem_part_hdr *p, uint16_t item, uint32_t *size)
++{
++	uint32_t cl = smem_cacheline(p);
++	if (cl == 0 || cl > 0x1000 || p->free_cached > p->size || p->free_cached < sizeof(*p)) {
++		return NULL;
++	}
++	uint32_t step = ((uint32_t)sizeof(struct smem_priv_entry) + cl - 1) / cl * cl;
++	uint8_t *e = (uint8_t *)p + p->size - cl, *end = (uint8_t *)p + p->free_cached;
++	for (int k = 0; e > end && k < 256; k++) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
++		if (h->canary != 0xA5A5 || h->size > p->size) {
++			return NULL;
++		}
++		if (h->item == item) {
++			if (size != NULL) {
++				*size = h->size - h->pad_data;
++			}
++			return e - h->size;
++		}
++		e -= h->size + step;
++	}
++	return NULL;
++}
++
++/* "u<item>:<size>" / "c<item>:<size>" for every entry of p, to the log */
++static void
++smem_list(struct smem_part_hdr *p, const char *tag)
++{
++	char out[600];
++	uint32_t len = 0, cl = smem_cacheline(p);
++	out[0] = 0;
++	if (p == NULL || memcmp(p->magic, "$PRT", 4) != 0) {
++		LOG("%s: no partition", tag);
++		return;
++	}
++	uint8_t *e = (uint8_t *)p + sizeof(*p), *end = (uint8_t *)p + MIN(p->free_uncached, p->size);
++	for (int k = 0; e + sizeof(struct smem_priv_entry) <= end && k < 64; k++) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
++		if (h->canary != 0xA5A5) {
++			len += snprintf(out + len, len < sizeof(out) ? sizeof(out) - len : 0, " u?");
++			break;
++		}
++		len += snprintf(out + len, len < sizeof(out) ? sizeof(out) - len : 0, " u%u:%u", h->item, h->size);
++		e += sizeof(*h) + h->pad_hdr + h->size;
++	}
++	if (cl != 0 && cl <= 0x1000 && p->free_cached <= p->size) {
++		uint32_t step = ((uint32_t)sizeof(struct smem_priv_entry) + cl - 1) / cl * cl;
++		uint8_t *c = (uint8_t *)p + p->size - cl, *cend = (uint8_t *)p + p->free_cached;
++		for (int k = 0; c > cend && k < 64; k++) {
++			struct smem_priv_entry *h = (struct smem_priv_entry *)c;
++			if (h->canary != 0xA5A5 || h->size > p->size) {
++				len += snprintf(out + len, len < sizeof(out) ? sizeof(out) - len : 0, " c?");
++				break;
++			}
++			len += snprintf(out + len, len < sizeof(out) ? sizeof(out) - len : 0, " c%u:%u", h->item, h->size);
++			c -= h->size + step;
++		}
++	}
++	LOG("%s: hosts %u/%u size 0x%x free_unc 0x%x free_c 0x%x cacheline %u:%s", tag, p->host0, p->host1, p->size,
++	    p->free_uncached, p->free_cached, cl, out);
++}
++
+ static void *
+ smem_get(struct smem_part_hdr *p, uint16_t item, uint32_t *size)
+ {
+@@ -268,6 +365,12 @@ smem_get(struct smem_part_hdr *p, uint16_t item, uint32_t *size)
+ 	if (p == NULL || memcmp(p->magic, "$PRT", 4) != 0 || p->free_uncached > p->size) {
+ 		return NULL;
+ 	}
++	{
++		void *c = smem_get_cached(p, item, size);
++		if (c != NULL) {
++			return c;
++		}
++	}
+ 	e = (uint8_t *)p + sizeof(*p);
+ 	end = (uint8_t *)p + p->free_uncached;
+ 	while (e + sizeof(struct smem_priv_entry) <= end) {
+@@ -428,7 +531,7 @@ extern "C" void read_random(void *buffer, unsigned int numBytes);
  #define SMEM_GLINK_FIFO_TX  479
  #define SMEM_GLINK_FIFO_RX  480
  #define GLINK_TX_SIZE       0x4000u
@@ -269,7 +372,17 @@ index 821c3a5..980643b 100644
  #define GLINK_FEATURES      1                   /* INTENT_REUSE */
  
  #define CMD_VERSION         0
-@@ -1022,1324 +1036,977 @@ glink_summary(void)
+@@ -985,6 +1088,9 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ 			q_announced = true;
+ 		}
+ 	}
++	if (ms == 3000 && g_rx == NULL) {
++		smem_list(part, "t=3000 ms, no modem RX FIFO: apps<->modem SMEM");
++	}
+ 	/* nobody opened IPCRTR after 2 s: open it from our side */
+ 	if (ms >= 2000 && !g_open_sent && g_rx != NULL) {
+ 		LOG("t=%u ms: modem did not open IPCRTR, opening it", ms);
+@@ -1022,1324 +1128,977 @@ glink_summary(void)
  #define QMI_REQ             0
  #define QMI_RESP            2
  
@@ -2562,7 +2675,7 @@ index 821c3a5..980643b 100644
  };
  
  static int
-@@ -2869,7 +2536,8 @@ tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
+@@ -2869,7 +2628,8 @@ tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
  }
  
  /* rmtfs */
@@ -2572,7 +2685,7 @@ index 821c3a5..980643b 100644
  #define VMID_HLOS           3
  #define VMID_MSS_MSA        15
  #define VMID_NAV            0x2B
-@@ -2990,7 +2658,10 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -2990,7 +2750,10 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  	}
  	case 4: {                                   /* ALLOC_BUFF */
  		if (rmtfs_pa == 0) {
@@ -2584,7 +2697,7 @@ index 821c3a5..980643b 100644
  			if (rmtfs_va == NULL) {
  				rmtfs_pa = 0;
  			} else {
-@@ -3043,7 +2714,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -3043,7 +2806,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  #define WLFW_MSA_INFO       0x2D
  #define WLFW_MSA_READY      0x2E
  #define WLFW_HOST_CAP       0x34
@@ -2593,7 +2706,7 @@ index 821c3a5..980643b 100644
  #define WLFW_MSA_SIZE       0x00100000u
  #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
  #define WLFW_SEG            6144                /* QMI_WLFW_MAX_DATA_SIZE_V01 */
-@@ -3456,9 +3127,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3456,9 +3219,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
   *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
   *    each BSS seen is logged once, its BSSID masked.
   */
@@ -2606,7 +2719,7 @@ index 821c3a5..980643b 100644
  #define WLAN_SID_MASK       0x1
  #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
  #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
-@@ -3551,9 +3222,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3551,9 +3314,10 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  
  /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
  
@@ -2619,7 +2732,16 @@ index 821c3a5..980643b 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -6080,7 +5752,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +5821,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+ 					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
+ 				}
+ 				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
++				smem_list(part, "at FATAL: apps<->modem SMEM");
++				smem_list(smem_partition(SMEM_GLOBAL_HOST, SMEM_GLOBAL_HOST), "at FATAL: global SMEM");
+ 				if (glink) {
+ 					glink_summary();
+ 				}
+@@ -6080,7 +5846,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -2885,7 +3007,7 @@ index 821c3a5..980643b 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6020,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6114,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -2909,7 +3031,7 @@ index 821c3a5..980643b 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6039,38 @@ modem_boot(void)
+@@ -6106,19 +6133,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -2954,22 +3076,22 @@ index 821c3a5..980643b 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6080,87 @@ modem_boot(void)
+@@ -6128,73 +6174,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
 -			if ((ph[i].p_flags & MDT_TYPE_MASK) == MDT_TYPE_HASH) {
 -				hash = i;
-+			if (loadable(&ph[i])) {
-+				min_a = MIN(min_a, ph[i].p_paddr);
-+				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
- 			}
+-			}
 -			if (!loadable(&ph[i])) {
 -				continue;
 -			}
 -			if (ph[i].p_flags & MDT_RELOCATABLE) {
 -				relocate = true;
--			}
++			if (loadable(&ph[i])) {
++				min_a = MIN(min_a, ph[i].p_paddr);
++				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
+ 			}
 -			min_a = MIN(min_a, ph[i].p_paddr);
 -			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  		}
@@ -3047,12 +3169,12 @@ index 821c3a5..980643b 100644
 +			LOG("mba: PBL status %d", st);
 +			rmb_log("pbl");
 +			goto halt;
- 		}
++		}
 +		if (!rmb_wait(RMB_MBA_STATUS, 3000, st_nonzero, &st) || (st != 1 && st != 2)) {
 +			LOG("mba: MBA status %d", st);
 +			rmb_log("mba");
 +			goto halt;
-+		}
+ 		}
 +		LOG("mba: running (PBL 1, MBA %d)", st);
  
 +		/* 3. pil_msa_auth_modem_mdt */
@@ -3087,7 +3209,7 @@ index 821c3a5..980643b 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6170,7 @@ modem_boot(void)
+@@ -6204,7 +6264,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3096,7 +3218,7 @@ index 821c3a5..980643b 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6178,46 @@ modem_boot(void)
+@@ -6212,21 +6272,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
