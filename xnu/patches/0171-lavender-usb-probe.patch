@@ -1,0 +1,96 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 65c471e..e39e40a 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1154,6 +1154,7 @@ static void sdseed_start(void);
+ static void lavender_keys_start(void);
+ static void lavender_touch_start(void);
+ static void cpuclk_probe(void);
++extern void sweet_usb_probe_lavender(void);
+ 
+ static int
+ sdp_init(void)
+@@ -1226,6 +1227,7 @@ sdp_init(void)
+ 	lavender_keys_start();
+ 	lavender_touch_start();
+ 	cpuclk_probe();
++	sweet_usb_probe_lavender();     /* 0171: sweetusb=1 state, 2 device mode */
+ 	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
+ 	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
+ 	return 0;
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index ad1acf5..4e08a16 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -44,7 +44,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ #define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
+ #define CBCR_CLK_OFF            (1u << 31)
+ 
+-static const struct {
++static struct {
+ 	const char *name;
+ 	uint32_t    off;
+ } usb_cbcr[] = {
+@@ -57,10 +57,12 @@ static const struct {
+ 	{ "clkref", 0x8c010 },
+ };
+ 
+-#define DWC3_PA                 0x0a600000
++static uint32_t DWC3_PA = 0x0a600000;
+ #define DWC3_SIZE               0x0000d000
+-#define QUSB2_PA                0x088e2000
++static uint32_t QUSB2_PA = 0x088e2000;
+ #define QUSB2_SIZE              0x00000400
++static uint32_t QSCRATCH_PA = 0x0a6f8800;      /* core + 0xf8800 */
++static bool usb_lavender;
+ 
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+@@ -116,6 +118,9 @@ sweet_usb_probe(void)
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
++	if (usb_lavender) {
++		return;
++	}
+ 	if (cbcr[5] & CBCR_CLK_OFF) {
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+@@ -131,6 +136,29 @@ sweet_usb_probe(void)
+ 	    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
+ }
+ 
++/*
++ * lavender (SDM660, 0171): DWC3 core at 0x0a800000 (DT ssusb@a800000,
++ * dwc-usb3-msm), QUSB2 PHY v1 at 0x0c012000 (0x180 bytes: the v2 offsets
++ * read above are outside it, so the PHY is not read). GCC offsets from
++ * Linux gcc-sdm660.c; the USB30 GDSC is 0xf004 as on sweet.
++ */
++void sweet_usb_probe_lavender(void);
++
++void
++sweet_usb_probe_lavender(void)
++{
++	static const uint32_t off[] = { 0x0f008, 0x0f00c, 0x0f010, 0x05018, 0x0f03c, 0x6a004, 0x6a004 };
++	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
++		usb_cbcr[i].off = off[i];
++	}
++	usb_cbcr[6].name = "ahb2phy";
++	DWC3_PA = 0x0a800000;
++	QUSB2_PA = 0x0c012000;
++	QSCRATCH_PA = 0x0a8f8800;
++	usb_lavender = true;
++	sweet_usb_probe();
++}
++
+ /*
+  * Step 2: USB device mode with only the default control endpoint, enough
+  * for the host to enumerate the phone (boot-arg sweetusb=2). ABL leaves
+@@ -164,7 +192,6 @@ sweet_usb_probe(void)
+  * session; Linux dwc3-qcom forces that in software when the charger
+  * reports a cable (dwc3_qcom_vbus_override_enable).
+  */
+-#define QSCRATCH_PA             0x0a6f8800
+ #define QSCRATCH_HS_PHY_CTRL    0x10
+ #define   UTMI_OTG_VBUS_VALID   (1u << 20)
+ #define   SW_SESSVLD_SEL        (1u << 28)
