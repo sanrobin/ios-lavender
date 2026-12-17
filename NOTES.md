@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boots 59-60: watchdog, USB commands, ADSP over USB (Claude, 2026-12-17)
+
+- Loader (shim/silver_helper.c, silverbox.h, start_xnu.S, xnu_lavender.c): Silver 0 watchdog. XNU bumps box->xnu_beat (0x802000e8) every second (0174 heartbeat thread in sweet_sdhc.c); if it stops for `silverwdt=` s (default 30; 240 s before the first beat), or XNU writes wdt_cmd (1 recovery, 2 bootloader), Silver 0 writes IMEM restart_reason 0x146bf65c (0x77665502/00) + PM660 PON SOFT_RB_SPARE (SID0 0x88f, gen2 PON subtype 0x04/0x05: reason << 1) through the SPMI owner channel (0x08400000 + 0x8000*apid) and calls PSCI SYSTEM_RESET (PS_HOLD fallback).
+- 0174: UDP 5141 commands, tools/sweet-cmd.py recovery|bootloader|panic. 0175: ADSP firmware over USB (UDP 5142, tools/sweet-adsp.py, files extracted to shim/out/fw/adsp/), PAS init_image -> mem_setup -> zero -> segments -> auth_and_reset, region mapped device-only. Firmware can't ride in the boot image: ABL puts the ramdisk at 0x8459B000 and it already ends ~1.5 MB below removed_regions@85800000.
+- Boot 59 (kernel 0175 first build, CI 49965511549): booted; `status` answered; the first 1 KiB metadata packet got no reply and the kernel died (cause unknown: no log, pstore lost). Observed: the watchdog then reset the phone by itself, but into FASTBOOT: bug, I had gen2 as subtype 0x08/0x09, so reason 1 went in bits 7:2 = ABL reason 2. Fixed. `fastboot reboot recovery` is not supported by this ABL: it booted Android (no adb there; needs the user). Use `fastboot boot backup/recovery.img` instead to reach recovery from fastboot.
+- 0175 rebuilt (CI 49967444272): explicit logged `setup` step (alloc metadata buffer, ml_io_map 30 MB region) to locate the crash. boot60.img = kernel-0175b + fixed loader, boot-57 cmdline. Unattended runner: tmp/auto60.sh (boot, live60.txt, adsp tool, USB recovery command, pstore60/sdlog60 pull; log shim/out/xnu/auto60.log).
+
 ### Boot 58: audio probe (Claude, 2026-12-17)
 
 - 0173 (CI 49960661200): read-only audio probe in sdp_init (register-only SCM SMC64 queries, PM660L codec IDs, one GCC read). Boot 58 = boot 57 cmdline, kernel 0173. iOS booted normally; the SMCs from XNU EL1 work. Probe output only in the SD log (it runs before USB; the live log's 64 KiB backlog had already rolled past it): move later probes after USB, or pull SD log.
