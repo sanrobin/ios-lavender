@@ -90,6 +90,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Fix in test: smem_get() also searches the cached item list (Linux
   qcom_smem_get_private); SMEM item dumps at 3 s (if no FIFO) and at FATAL.
 
+## Boot 79 (2026-12-17): GLINK, QRTR and rmtfs up
+
+- The modem FIFO is item 480 in the **cached** list (c480:16384); partition 0/1
+  cacheline 32. GLINK VERSION 1 (modem features 7, ack 1), IPCRTR + glink_ssr opened
+  by the modem at 35 ms, QRTR HELLO from node 0; modem services servreg-notif
+  42:b401 and ssctl 2b:1202; pd-mapper answered ("tms/pddump_disabled"); rmtfs opened
+  modemst1/modemst2/fsg/fsc (fsg_oem_1/2 absent, as expected).
+- rmtfs ALLOC_BUFF: hyp_assign of 0x85e00000+2 MB to {HLOS, MSA, NAV} through the
+  topaz scm_assign() failed (ret -2, res 0xc); FATAL 15 ms later.
+- Fix in test: {HLOS, MSS_MSA} RW (msm_sharedmem without qcom,vm-nav-path) through
+  scm_assign_from(), the helper that worked for the MBA and carveout.
+- Still to check: the WLAN MSA assign (wifi=1) also uses the topaz scm_assign().
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
