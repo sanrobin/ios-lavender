@@ -2,6 +2,14 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 58: audio probe (Claude, 2026-12-17)
+
+- 0173 (CI 49960661200): read-only audio probe in sdp_init (register-only SCM SMC64 queries, PM660L codec IDs, one GCC read). Boot 58 = boot 57 cmdline, kernel 0173. iOS booted normally; the SMCs from XNU EL1 work. Probe output only in the SD log (it runs before USB; the live log's 64 KiB backlog had already rolled past it): move later probes after USB, or pull SD log.
+- Observed: IS_CALL_AVAILABLE = 1 for PAS init_image, mem_setup, auth_and_reset, shutdown, is_supported, feat_version. `pas_is_supported(1)` (ADSP) returned rc 0 ret 0 (not supported?! unexplained: next probe scans pas ids 0-25 to see if any return 1). PM660L SID 3 periph 0xf0 type 0x23 sub 0x04, 0xf1 type 0x23 sub 0x0c (analog codec present). GCC hlos1_vote_lpass_adsp_smmu CBCR 0x80000000 (off).
+- Hardware: internal codec (DT sdm660-asoc-snd, analog in PM660L @f000, digital 0x152c0000 in LPASS, clocked through ADSP AFE) -> audio needs the ADSP running, then GLINK/SMEM -> APR -> AFE/ASM/ADM, then an iOS audio driver.
+- Firmware (read-only copies, git-ignored, shim/out/fw/): dsp partition (mmcblk0p48, ext4: adsp/cdsp dynamic modules), modem partition (mmcblk0p58, FAT16, 192 MiB) /image: adsp.mdt + adsp.b00-b21 (~14 MB), cdsp.*, wlanmdsp.mbn, bdwlan.*. adsp.mdt: entry 0x92a00000, LOAD segments PA 0x92a00000-0x947ff000 = DT adsp_fw_region@92a00000 (size 0x1e00000); hash segment NULL phdr at 0x94800000 (pil_mba region, metadata only).
+- Wi-Fi note: WCN3990 firmware (wlanmdsp.mbn) runs on the modem DSP, so Wi-Fi needs MPSS (MBA + modem PAS) up first.
+
 ### Boot 57: USB networking + live log on Windows (Claude, 2026-12-17)
 
 - 0172 (CI 49958592030): CDC-NCM function (IAD, device class EF/02/01, bcdDevice 2.00, NTB16 one datagram per IN block, all datagrams of an OUT block parsed, SPEED_CHANGE then NETWORK_CONNECTION). sweetusbncm=0 keeps ECM for tools/sweet-usbnet.sh.
