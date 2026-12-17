@@ -2,6 +2,14 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### MILESTONE boot 61: the ADSP runs; watchdog and USB reboot commands verified (Claude, 2026-12-17)
+
+- Root cause of boots 59/60, from the xnu-8796.141.3 source: ml_io_map allocates from io_submap, which is 8 MB (osfmk/arm/io_map.c IO_MAP_SIZE) with KMA_NOFAIL, so the 30 MB ADSP map panicked. 0176 maps with `ml_io_map_unmappable(pa, size, VM_WIMG_IO)` (kernel_map; same device attributes) and pauses 2.5 s after each setup log line. The NAANG360/hackios-lavender-xnu 0739 fixed the same hang the same way.
+- CI 49977745744 (ci-source be8d5d8), boot61.img = kernel-0176 + the boot-60 loader. The owner was present; the runner (tmp/auto61.sh) was unattended.
+- Observed: setup ok (region va 0xfffffe3e7c6b0000) -> PAS init_image(1) ok -> mem_setup ok -> region zeroed -> 20 segments (13748451 bytes) over UDP 5142 -> **auth_and_reset ok: ADSP started**. iOS stayed up (SpringBoard, battery, NCM) for more than 30 s afterwards with no panic or SError.
+- The USB `SWEET reboot recovery` command took the phone to recovery 12 s later. Boot 60 showed the watchdog path also lands in recovery.
+- Next for audio: the ADSP talks over SMP2P (APCS bit 0x400, irq 0x1c5?) and GLINK; check that it raises READY, then the APR/AFE services. Not attempted yet.
+
 ### Boot 60: watchdog to recovery works; ADSP setup still kills the kernel (Claude, 2026-12-17)
 
 - boot60.img = kernel-0175b (CI 49967444272) + loader with the gen2 PON fix. The owner enabled adb in Android, then Claude ran `adb reboot bootloader` and the runner (tmp/auto60.sh) booted it at 10:05:08; USB networking came up at 10:05:30.
