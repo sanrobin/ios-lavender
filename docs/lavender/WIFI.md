@@ -144,6 +144,15 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Next: `modem=1 wifi=1`. Before it, vote the anoc2 SMMU's RPM clock
   (risk 1 below) with lavender_rpm_req().
 
+## Boot 82 (2026-12-17, `modem=1 wifi=1`, stopped early at the user's request)
+
+- RPM aggre2_noc vote ok; the anoc2 SMMU answers: sCR0 00200626, ID0 48017a06,
+  ID1 40008015 (6 SMRs, 21 context banks, 4 KB pages). No bus hang.
+- The run was stopped ~25 s in (reboot-to-recovery command), so the SD log has
+  nothing past the SMMU line. **Next: rerun boot 82 unchanged** (image
+  shim/out/xnu/boot82.img, kernel CI 50062916143, runner tmp/auto82.sh) and read
+  WLFW MSA_READY / BDF / cal / FW_READY / CE / WMI.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
