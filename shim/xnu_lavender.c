@@ -40,20 +40,20 @@ int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 void gold_main(void);
 void xnu_main(uint64_t dtb);
 void sdhc_probe(void);
-void silver_helpers_start(uint32_t mode) __attribute__((noreturn));
+void silver_helpers_start(uint32_t mode, uint32_t wdt_s) __attribute__((noreturn));
 
 /*
  * silvermode=N in the payload cmdline (read here, before Gold may move the
  * payload): bit 0 start Silver 1-3, bit 1 MMU + caches on the helpers,
  * bit 2 run the helpers at all (0 = park Silver 0 as before). Default 7.
  */
-static uint32_t silver_mode(uint64_t lo)
+static uint32_t cmdline_u32(uint64_t lo, const char *key, uint32_t def)
 {
 	const char *m = (const char *)(uintptr_t)lo;
-	static const char magic[] = "SWEETXNU", key[] = "silvermode=";
+	static const char magic[] = "SWEETXNU";
 	for (int i = 0; i < 8; i++)
 		if (m[i] != magic[i])
-			return 7;
+			return def;
 	const char *c = m + 72;		/* struct payload cmdline (loader.c) */
 	for (int i = 0; i < 1024 && c[i]; i++) {
 		int j = 0;
@@ -66,7 +66,18 @@ static uint32_t silver_mode(uint64_t lo)
 			return v;
 		}
 	}
-	return 7;
+	return def;
+}
+
+static uint32_t silver_mode(uint64_t lo)
+{
+	return cmdline_u32(lo, "silvermode=", 7);
+}
+
+/* silverwdt=S: Silver 0 reboots to recovery if XNU's heartbeat stops for S s (0 off). */
+static uint32_t silver_wdt(uint64_t lo)
+{
+	return cmdline_u32(lo, "silverwdt=", 30);
 }
 
 static volatile uint64_t gold_dtb;
@@ -351,7 +362,7 @@ void xnu_main(uint64_t dtb)
 #endif
 #ifndef NO_SILVER_HELPER
 	if (!r && (smode & 4))
-		silver_helpers_start(smode);	/* Silver 0-3 serve XNU (silver_helper.c) */
+		silver_helpers_start(smode, lo ? silver_wdt(lo) : 30);	/* Silver 0-3 serve XNU (silver_helper.c) */
 #endif
 	for (;;)	/* parked; gold owns the console from here */
 		__asm__ volatile("wfi");

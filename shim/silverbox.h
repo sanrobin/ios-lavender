@@ -10,6 +10,8 @@
 #define SILVERBOX_MAGIC		0x534c5652u	/* 'SLVR' */
 #define SILVERBOX_VERSION	3u
 #define SILVERBOX_MAX		4
+#define SILVERBOX_WDT_MARK	0x57440000ull	/* 'WD': this loader has the watchdog */
+#define SILVERBOX_WDT_BOOT_S	240u		/* allowed until XNU's first heartbeat */
 
 struct silverbox {
 	uint32_t magic, version;		/* 0x00 */
@@ -25,8 +27,10 @@ struct silverbox {
 	uint64_t jobs[SILVERBOX_MAX];		/* 0xa0 */
 	uint64_t psci[SILVERBOX_MAX];		/* 0xc0 CPU_ON results */
 	uint64_t bad;				/* 0xe0 rejected jobs */
-	uint64_t stage[SILVERBOX_MAX >> 1];	/* 0xe8 not used */
-	uint64_t pad2;
+	uint64_t xnu_beat;			/* 0xe8 XNU heartbeat (xnu 0174), once a second */
+	uint32_t wdt_s;				/* 0xf0 watchdog timeout (loader, silverwdt=; 0 off) */
+	uint32_t wdt_cmd;			/* 0xf4 reboot request (XNU): 1 recovery, 2 bootloader */
+	uint64_t wdt_state;			/* 0xf8 SILVERBOX_WDT_MARK | armed bit 0 | fired reason << 8 */
 	struct {				/* 0x100 + 0x20 * k: first exception */
 		uint64_t esr, elr, far, vec;
 	} fault[SILVERBOX_MAX];

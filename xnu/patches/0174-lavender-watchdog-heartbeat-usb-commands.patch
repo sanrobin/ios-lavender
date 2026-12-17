@@ -1,0 +1,165 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 96cf84a..75f9e96 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1155,6 +1155,8 @@ static void lavender_keys_start(void);
+ static void lavender_touch_start(void);
+ static void cpuclk_probe(void);
+ static void audio_probe(void);
++static void wdt_heartbeat_start(void);
++void sweet_wdt_request(int reason);
+ extern void sweet_usb_probe_lavender(void);
+ 
+ static int
+@@ -1227,6 +1229,7 @@ sdp_init(void)
+ 	sdseed_start();
+ 	lavender_keys_start();
+ 	lavender_touch_start();
++	wdt_heartbeat_start();          /* 0174: Silver 0 watchdog heartbeat */
+ 	cpuclk_probe();
+ 	sweet_usb_probe_lavender();     /* 0171: sweetusb=1 state, 2 device mode */
+ 	audio_probe();                  /* 0173: sweetaudio=0 skips it */
+@@ -1838,6 +1841,66 @@ lavender_touch_start(void)
+ 	}
+ }
+ 
++/*
++ * ---- 0174: watchdog heartbeat and reboot requests ----
++ * The loader's Silver 0 (shim/silver_helper.c) watches box->xnu_beat
++ * (mailbox 0x80200000 + 0xe8) and reboots to recovery when it stops for
++ * silverwdt= seconds (panic, hang). sweet_wdt_request(1 recovery,
++ * 2 bootloader) asks it to reboot now (USB command, sweet_usb.c).
++ * Only used when the loader marks the mailbox ('WD' in wdt_state).
++ */
++#define SBOX_PA         0x80200000u
++static volatile uint8_t *sbox;
++
++static bool
++sbox_ok(void)
++{
++	return sbox && *(volatile uint32_t *)sbox == 0x534c5652u &&
++	       (*(volatile uint64_t *)(sbox + 0xf8) & 0xffff0000ull) == 0x57440000ull;
++}
++
++void
++sweet_wdt_request(int reason)
++{
++	if (!sbox_ok()) {
++		printf("SWEET WDT: reboot request %d: no watchdog loader\n", reason);
++		return;
++	}
++	printf("SWEET WDT: reboot to %s requested\n", reason == 2 ? "bootloader" : "recovery");
++	*(volatile uint32_t *)(sbox + 0xf4) = (uint32_t)reason;
++	__asm__ volatile ("dsb sy; sev" ::: "memory");
++}
++
++static int wdt_chan;
++
++static void
++wdt_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (uint64_t n = 1;; n++) {
++		*(volatile uint64_t *)(sbox + 0xe8) = n;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		if (n == 1 || n % 300 == 0) {
++			uint64_t st = *(volatile uint64_t *)(sbox + 0xf8);
++			printf("SWEET WDT: beat %llu, timeout %u s, state 0x%llx\n", n,
++			    *(volatile uint32_t *)(sbox + 0xf0), st);
++		}
++		(void)tsleep(&wdt_chan, PZERO, "sweetwdt", hz);
++	}
++}
++
++static void
++wdt_heartbeat_start(void)
++{
++	thread_t thread;
++	if (!(sbox = (volatile uint8_t *)ml_io_map(SBOX_PA, 0x1000)) || !sbox_ok()) {
++		printf("SWEET WDT: loader has no watchdog\n");
++		return;
++	}
++	if (kernel_thread_start(wdt_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /*
+  * ---- 0173: audio probe (read only) ----
+  * lavender's sound is the SDM660 internal codec: analog part in PM660L
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 592651c..0d646e1 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -970,11 +970,63 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern uint64_t sweet_log_position(void);
+ 
++static void
++extern void sweet_wdt_request(int reason);
++
++/*
++ * 0174: commands from the PC, UDP to 192.168.7.2:5141 (tools/sweet-cmd.py):
++ * "SWEET reboot recovery", "SWEET reboot bootloader" (Silver 0 resets with
++ * that restart reason), "SWEET panic" (tests the watchdog path).
++ */
++static void
++ud_cmd_poll(socket_t *cso)
++{
++	if (*cso == NULL) {
++		struct sockaddr_in me;
++		bzero(&me, sizeof(me));
++		me.sin_len = sizeof(me);
++		me.sin_family = AF_INET;
++		me.sin_port = htons(5141);
++		me.sin_addr.s_addr = htonl(INADDR_ANY);
++		if (sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, cso) != 0) {
++			*cso = NULL;
++			return;
++		}
++		if (sock_bind(*cso, (struct sockaddr *)&me) != 0) {
++			sock_close(*cso);
++			*cso = NULL;
++			return;
++		}
++		printf("SWEET USB: command port 5141 open\n");
++	}
++	char buf[64];
++	for (;;) {
++		struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) - 1 };
++		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++		size_t got = 0;
++		if (sock_receive(*cso, &msg, MSG_DONTWAIT, &got) != 0 || got == 0) {
++			return;
++		}
++		buf[got] = 0;
++		while (got && (buf[got - 1] == '\n' || buf[got - 1] == '\r')) {
++			buf[--got] = 0;
++		}
++		printf("SWEET USB: command \"%s\"\n", buf);
++		if (strcmp(buf, "SWEET reboot recovery") == 0) {
++			sweet_wdt_request(1);
++		} else if (strcmp(buf, "SWEET reboot bootloader") == 0) {
++			sweet_wdt_request(2);
++		} else if (strcmp(buf, "SWEET panic") == 0) {
++			panic("SWEET: panic requested over USB (watchdog test)");
++		}
++	}
++}
++
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	static char chunk[1400];
+-	socket_t so = NULL;
++	socket_t so = NULL, cso = NULL;
+ 	struct sockaddr_in to;
+ 	uint64_t pos = sweet_log_position();
+ 
+@@ -989,6 +1041,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 		if (!ud.configured) {
+ 			continue;
+ 		}
++		ud_cmd_poll(&cso);
+ 		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
+ 			so = NULL;
+ 			continue;

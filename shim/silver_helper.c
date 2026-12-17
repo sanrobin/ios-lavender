@@ -13,7 +13,17 @@
  * touch is mapped: the loader (WB), the splash region (NC) and XNU's DRAM
  * 0xa4000000-0xffffffff (WB, outer shareable like XNU), so there are no
  * speculative fetches into the modem/TZ carveouts. Table walks are
- * non-cacheable (the tables are written with the MMU off).
+ * Non-cacheable (the tables are written with the MMU off).
+ *
+ * Watchdog (Silver 0, 2026-12-17): XNU bumps box->xnu_beat once a second.
+ * If it stops for wdt_s seconds (silverwdt=, default 30; SILVERBOX_WDT_BOOT_S
+ * before the first beat), e.g. after a panic or a hang, or when XNU asks
+ * through wdt_cmd (USB command), Silver 0 sets the restart reason (IMEM
+ * restart_reason 0x7766550x and the PM660 PON SOFT_RB_SPARE, as Linux
+ * msm-poweroff.c / qpnp-power-on.c do) and resets with PSCI SYSTEM_RESET,
+ * PS_HOLD as fallback. ABL then starts recovery (or fastboot); RAM, and so
+ * pstore, survives the warm reset. Device blocks for that (SPMI core and
+ * channels, PS_HOLD, IMEM) are mapped nGnRnE, execute-never.
  */
 #include <stdint.h>
 #include "silverbox.h"
@@ -37,9 +47,16 @@ int64_t psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context);
 #define MAIR_VAL	0x00000000ff440400ull
 #define BLK_WB		(BLK_VALID | ATTR(3) | SH_OUTER | AF | UXN)
 #define BLK_NC		(BLK_VALID | ATTR(2) | AF | PXN | UXN)
+#define BLK_DEV		(BLK_VALID | ATTR(0) | AF | PXN | UXN)
+
+#define IMEM_RESTART	0x146bf65cull
+#define PSHOLD		0x010ac000ull
+#define SPMI_CORE	0x0800f000ull	/* DT spmi@800f000 "core" */
+#define SPMI_CHNLS	0x08400000ull	/* "chnls", ee 0: + 0x8000 * apid */
 
 static uint64_t l1[512] __attribute__((aligned(4096)));
 static uint64_t l2_80[512] __attribute__((aligned(4096)));	/* 0x80000000-0xbfffffff */
+static uint64_t l2_00[512] __attribute__((aligned(4096)));	/* 0x00000000-0x3fffffff, devices */
 uint8_t silver_stacks[4][0x2000] __attribute__((aligned(16)));
 
 static volatile struct silverbox *const box = (volatile struct silverbox *)SILVERBOX_PA;
@@ -57,7 +74,15 @@ static void build_tables(void)
 	/* XNU DRAM */
 	for (uint64_t pa = 0xa4000000ull; pa < 0xc0000000ull; pa += 0x200000)
 		l2_80[(pa - 0x80000000ull) >> 21] = pa | BLK_WB | PXN;
-	l1[0] = l1[1] = 0;
+	for (int i = 0; i < 512; i++)
+		l2_00[i] = 0;
+	l2_00[PSHOLD >> 21] = (PSHOLD & ~0x1fffffull) | BLK_DEV;
+	l2_00[SPMI_CORE >> 21] = (SPMI_CORE & ~0x1fffffull) | BLK_DEV;
+	for (uint64_t pa = SPMI_CHNLS; pa < SPMI_CHNLS + 0x1000000ull; pa += 0x200000)
+		l2_00[pa >> 21] = pa | BLK_DEV;
+	l2_00[IMEM_RESTART >> 21] = (IMEM_RESTART & ~0x1fffffull) | BLK_DEV;
+	l1[0] = (uint64_t)(uintptr_t)l2_00 | TBL;
+	l1[1] = 0;
 	l1[2] = (uint64_t)(uintptr_t)l2_80 | TBL;
 	l1[3] = 0xc0000000ull | BLK_WB | PXN;
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -116,12 +141,104 @@ static int job_ok(uint64_t src, uint64_t dst, uint32_t ss, uint32_t ds, uint32_t
 	    dst >= 0x9d400000ull && dend <= SILVERBOX_FB_END;
 }
 
+/* ---- watchdog / reboot (Silver 0) ---- */
+
+static inline uint32_t mrd(uint64_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
+static inline void mwr(uint64_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)a = v; }
+
+/* PMIC arbiter v2/v3 owner channel for SID/peripheral, like Linux spmi-pmic-arb.c. */
+static uint64_t spmi_chan(uint32_t sid, uint32_t periph)
+{
+	uint32_t ppid = (sid << 8) | periph;
+	for (uint32_t i = 0; i < 512; i++) {
+		uint32_t v = mrd(SPMI_CORE + 0x800 + 4 * i);
+		if (v && ((v >> 8) & 0xfff) == ppid)
+			return SPMI_CHNLS + 0x8000ull * i;
+	}
+	return 0;
+}
+
+static int spmi_wait(uint64_t ch)
+{
+	for (uint32_t n = 0; n < 1000000; n++) {
+		uint32_t st = mrd(ch + 0x08);
+		if (st)
+			return st == 1 ? 0 : -1;
+	}
+	return -1;
+}
+
+static int spmi_rd(uint64_t ch, uint32_t off, uint32_t *v)
+{
+	mwr(ch + 0x00, (1u << 27) | ((off & 0xff) << 4));	/* EXT_READL, 1 byte */
+	if (spmi_wait(ch))
+		return -1;
+	*v = mrd(ch + 0x18) & 0xff;
+	return 0;
+}
+
+static int spmi_wr(uint64_t ch, uint32_t off, uint32_t v)
+{
+	mwr(ch + 0x10, v & 0xff);				/* WDATA0 */
+	mwr(ch + 0x00, (0u << 27) | ((off & 0xff) << 4));	/* EXT_WRITEL, 1 byte */
+	return spmi_wait(ch);
+}
+
+int64_t psci_system_reset(void);
+
+__attribute__((noreturn)) static void reboot_to(uint32_t why, uint32_t reason)
+{
+	/* reason: 1 recovery, 2 bootloader (PON_RESTART_REASON_*) */
+	box->wdt_state = (box->wdt_state & ~0xff00ull) | ((uint64_t)(why & 0xff) << 8);
+	mwr(IMEM_RESTART, reason == 2 ? 0x77665500u : 0x77665502u);
+	uint64_t ch = spmi_chan(0, 0x08);			/* PM660 PON */
+	uint32_t sub = 0, old = 0;
+	if (ch && !spmi_rd(ch, 0x05, &sub) && !spmi_rd(ch, 0x8f, &old)) {
+		/* gen2 PON (subtype 0x08/0x09): reason in bits 7:1, older: 7:2 */
+		uint32_t gen2 = sub == 0x08 || sub == 0x09;
+		uint32_t v = gen2 ? ((old & 1u) | (reason << 1)) : ((old & 3u) | (reason << 2));
+		spmi_wr(ch, 0x8f, v);
+		box->wdt_state |= (uint64_t)(v & 0xff) << 16 << 16;	/* bits 32-39: value written */
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	psci_system_reset();
+	mwr(PSHOLD, 0);
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
+static void watchdog(void)
+{
+	static uint64_t last_beat, last_change;
+	static int armed;
+	uint64_t now = rsr("cntvct_el0"), hz = rsr("cntfrq_el0");
+	uint32_t cmd = box->wdt_cmd;
+	if (cmd == 1 || cmd == 2)
+		reboot_to(cmd == 1 ? 2 : 3, cmd);		/* why 2: USB recovery, 3: USB fastboot */
+	if (!last_change)
+		last_change = now;
+	uint64_t beat = box->xnu_beat;
+	if (beat != last_beat) {
+		last_beat = beat;
+		last_change = now;
+		if (!armed) {
+			armed = 1;
+			box->wdt_state |= 1;
+		}
+	}
+	uint32_t limit = armed ? box->wdt_s : SILVERBOX_WDT_BOOT_S;
+	if (box->wdt_s && now - last_change > (uint64_t)limit * hz)
+		reboot_to(armed ? 1 : 4, 1);			/* why 1: heartbeat lost, 4: never started */
+}
+
 __attribute__((noreturn)) static void serve(uint32_t k)
 {
 	uint64_t done = box->done[k];
 	for (;;) {
 		__asm__ volatile("wfe" ::: "memory");
 		box->heartbeat[k] = box->heartbeat[k] + 1;
+		if (k == 0)
+			watchdog();
 		uint64_t req = box->req;
 		if (req == done)
 			continue;
@@ -162,7 +279,7 @@ __attribute__((noreturn)) void silver_helper_main(uint64_t k)
 }
 
 /* Silver 0, after Gold 0x100 is running. Never returns. */
-__attribute__((noreturn)) void silver_helpers_start(uint32_t mode)
+__attribute__((noreturn)) void silver_helpers_start(uint32_t mode, uint32_t wdt_s)
 {
 	helper_mode = mode;
 	volatile uint64_t *w = (volatile uint64_t *)box;
@@ -180,6 +297,8 @@ __attribute__((noreturn)) void silver_helpers_start(uint32_t mode)
 	}
 	box->helpers = n;
 	box->pad = mode;
+	box->wdt_s = (mode & 2) ? wdt_s : 0;	/* the device mappings need the MMU path */
+	box->wdt_state = SILVERBOX_WDT_MARK;
 	box->version = SILVERBOX_VERSION;
 	__asm__ volatile("dsb sy" ::: "memory");
 	box->magic = SILVERBOX_MAGIC;

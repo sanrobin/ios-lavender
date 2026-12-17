@@ -135,3 +135,14 @@ psci_cpu_on:
 	movk x0, #0xc400, lsl #16
 	smc #0
 	ret
+
+/* int64_t psci_system_reset(void) */
+.global psci_system_reset
+psci_system_reset:
+	movz x0, #9
+	movk x0, #0x8400, lsl #16
+	mov x1, xzr
+	mov x2, xzr
+	mov x3, xzr
+	smc #0
+	ret
