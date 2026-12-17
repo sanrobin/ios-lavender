@@ -1,0 +1,234 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 6fe7f55..8003fbe 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1231,6 +1231,31 @@ sm_items(uint32_t p, uint32_t psize, uint32_t cl, char *out, size_t n, uint32_t
+ #define GL_LCID         1
+ #define GL_CHAN         "apr_audio_svc"
+ 
++/*
++ * 0179: APR on apr_audio_svc (boot 63: link up, the ADSP opened glink_ssr, apr_audio_svc,
++ * apr_apps2, fastrpcglink-apps-dsp, IPCRTR and gave apr_audio_svc 116 intents). Track the
++ * ADSP's intents, send APR packets as TX_DATA into them, answer its TX_DATA with
++ * RX_DONE_W_REUSE (INTENT_REUSE negotiated: features 0x7 & 0x1). First requests, as Linux
++ * q6core: AVCS_CMD_ADSP_EVENT_GET_STATE, then AVCS_GET_VERSIONS (service list).
++ */
++#define APR_DOMAIN_APPS         5
++#define APR_DOMAIN_ADSP         4
++#define APR_SVC_ADSP_CORE       3
++#define AVCS_GET_STATE          0x0001290Cu
++#define AVCS_GET_STATE_RSP      0x0001290Du
++#define AVCS_GET_VERSIONS       0x00012905u
++#define AVCS_GET_VERSIONS_RSP   0x00012906u
++#define APR_BASIC_RSP           0x000110E8u
++
++static struct { uint32_t id, size; bool used; } gl_ri[160];
++static unsigned gl_ri_n;
++static bool gl_link_up, gl_remote_open, gl_open_acked, apr_started;
++static uint8_t gl_rxbuf[4096];
++static unsigned apr_tx, apr_rx;
++
++static void apr_send(uint32_t opcode, uint32_t token, const void *payload, uint32_t plen);
++static void apr_handle(const uint8_t *d, uint32_t len);
++
+ static vm_offset_t adsp_hwlock, adsp_apcs;
+ static volatile uint32_t *gl_desc;
+ static uint8_t *gl_tx, *gl_rx;
+@@ -1393,7 +1418,6 @@ static uint32_t
+ gl_handle(uint32_t avail)
+ {
+ 	uint32_t m[4] = { 0 };
+-	uint8_t buf[64];
+ 	gl_rx_peek(0, m, 8);
+ 	uint16_t cmd = m[0] & 0xffff, p1 = m[0] >> 16;
+ 	uint32_t p2 = m[1];
+@@ -1405,6 +1429,7 @@ gl_handle(uint32_t avail)
+ 		return 8;
+ 	case 1:         /* VERSION_ACK */
+ 		printf("SWEET ADSP: glink rx VERSION_ACK %u features 0x%x: link up\n", p1, p2);
++		gl_link_up = true;
+ 		return 8;
+ 	case 2: {       /* OPEN rcid, name length, name */
+ 		uint32_t sz = 8 + ((p2 + 7) & ~7u);
+@@ -1418,6 +1443,7 @@ gl_handle(uint32_t avail)
+ 			struct { uint32_t m[2]; char n[16]; } o;
+ 			uint32_t in[2 + 8];
+ 			gl_rcid = p1;
++			gl_remote_open = true;
+ 			gl_cmd(4, p1, 0);                                       /* OPEN_ACK */
+ 			bzero(&o, sizeof(o));
+ 			o.m[0] = 2 | (GL_LCID << 16);
+@@ -1437,15 +1463,26 @@ gl_handle(uint32_t avail)
+ 	}
+ 	case 4:         /* OPEN_ACK */
+ 		printf("SWEET ADSP: glink rx OPEN_ACK lcid %u\n", p1);
++		gl_open_acked = p1 == GL_LCID;
+ 		return 8;
+ 	case 5: {       /* INTENT: count pairs {size, id} */
+ 		uint32_t sz = 8 + 8 * p2;
+ 		if (avail < sz) {
+ 			return 0;
+ 		}
+-		gl_rx_peek(8, buf, MIN(sz - 8, 16));
+-		printf("SWEET ADSP: glink rx INTENT rcid %u count %u (first size %u id %u)\n", p1, p2,
+-		    *(uint32_t *)buf, *(uint32_t *)(buf + 4));
++		for (uint32_t i = 0; i < p2; i++) {
++			uint32_t pair[2];
++			gl_rx_peek(8 + 8 * i, pair, 8);
++			if (p1 == gl_rcid && gl_ri_n < 160) {
++				gl_ri[gl_ri_n].size = pair[0];
++				gl_ri[gl_ri_n].id = pair[1];
++				gl_ri[gl_ri_n].used = false;
++				gl_ri_n++;
++			}
++		}
++		if (gl_ri_n <= 4 || p2 > 1 || (gl_ri_n % 32) == 0) {
++			printf("SWEET ADSP: glink rx INTENT rcid %u count %u: %u intents known\n", p1, p2, gl_ri_n);
++		}
+ 		return sz;
+ 	}
+ 	case 9:         /* TX_DATA rcid, intent id, chunk, left, data */
+@@ -1461,16 +1498,38 @@ gl_handle(uint32_t avail)
+ 		if (avail < sz) {
+ 			return 0;
+ 		}
+-		gl_rx_peek(16, buf, MIN(m[2], 32));
++		static uint32_t got;
++		if (cmd == 9) {
++			got = 0;
++		}
++		if (got + m[2] <= sizeof(gl_rxbuf)) {
++			gl_rx_peek(16, gl_rxbuf + got, m[2]);
++			got += m[2];
++		}
+ 		printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : "TX_DATA_CONT",
+ 		    p1, p2, m[2], m[3]);
+-		gl_hex("data", buf, MIN(m[2], 32));
+ 		if (m[3] == 0) {
+-			gl_cmd(6, GL_LCID, p2);                                 /* RX_DONE */
++			gl_hex("data", gl_rxbuf, MIN(got, 32));
++			gl_cmd(14, GL_LCID, p2);                                /* RX_DONE_W_REUSE */
++			if (p1 == gl_rcid) {
++				apr_handle(gl_rxbuf, got);
++			}
+ 		}
+ 		return sz;
+ 	}
+-	case 3: case 6: case 7: case 8: case 11: case 13: case 14: case 15:
++	case 6: case 14:                                                        /* RX_DONE(_W_REUSE) lcid, intent */
++		for (unsigned i = 0; i < gl_ri_n; i++) {
++			if (gl_ri[i].id == p2 && gl_ri[i].used) {
++				gl_ri[i].used = cmd == 6;                       /* 6: intent consumed */
++				if (cmd == 6) {
++					gl_ri[i].size = 0;
++				}
++				break;
++			}
++		}
++		printf("SWEET ADSP: glink rx %s lcid %u intent %u\n", cmd == 6 ? "RX_DONE" : "RX_DONE_W_REUSE", p1, p2);
++		return 8;
++	case 3: case 7: case 8: case 11: case 13: case 15:
+ 		printf("SWEET ADSP: glink rx cmd %u p1 %u p2 0x%x\n", cmd, p1, p2);
+ 		if (cmd == 3) {
+ 			gl_cmd(11, p1, 0);                                      /* CLOSE_ACK */
+@@ -1549,6 +1608,11 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 				last_sp = sp;
+ 			}
+ 		}
++		if (!apr_started && gl_link_up && gl_remote_open && gl_open_acked && gl_ri_n > 0) {
++			apr_started = true;
++			printf("SWEET ADSP: apr_audio_svc up (%u intents): APR AVCS_CMD_ADSP_EVENT_GET_STATE\n", gl_ri_n);
++			apr_send(AVCS_GET_STATE, 1, NULL, 0);
++		}
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+ 			if (avail < 8 || avail > gl_rx_len) {
+@@ -1565,7 +1629,87 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 		}
+ 		delay(10 * 1000);
+ 	}
+-	printf("SWEET ADSP: link watch done: %u glink commands\n", gl_cmds);
++	printf("SWEET ADSP: link watch done: %u glink commands, APR tx %u rx %u\n", gl_cmds, apr_tx, apr_rx);
++}
++
++/* APR packet as TX_DATA into a free ADSP intent on apr_audio_svc */
++static void
++apr_send(uint32_t opcode, uint32_t token, const void *payload, uint32_t plen)
++{
++	struct { uint32_t g[4]; uint16_t hdr_field, pkt_size; uint8_t src_svc, src_domain; uint16_t src_port;
++		 uint8_t dest_svc, dest_domain; uint16_t dest_port; uint32_t token, opcode; uint8_t pl[64]; }
++	__attribute__((packed)) m;
++	uint32_t len = 20 + plen;
++	unsigned i;
++	if (plen > sizeof(m.pl)) {
++		return;
++	}
++	for (i = 0; i < gl_ri_n && (gl_ri[i].used || gl_ri[i].size < len); i++) {
++	}
++	if (i == gl_ri_n) {
++		printf("SWEET ADSP: APR 0x%08x: no free ADSP intent for %u bytes\n", opcode, len);
++		return;
++	}
++	bzero(&m, sizeof(m));
++	m.g[0] = 9 | (GL_LCID << 16);           /* TX_DATA lcid, intent */
++	m.g[1] = gl_ri[i].id;
++	m.g[2] = len;                           /* chunk */
++	m.g[3] = 0;                             /* left */
++	m.hdr_field = (1u << 8) | ((20u >> 2) << 4);    /* SEQ_CMD, 20-byte header, version 0 */
++	m.pkt_size = (uint16_t)len;
++	m.src_svc = APR_SVC_ADSP_CORE;
++	m.src_domain = APR_DOMAIN_APPS;
++	m.dest_svc = APR_SVC_ADSP_CORE;
++	m.dest_domain = APR_DOMAIN_ADSP;
++	m.token = token;
++	m.opcode = opcode;
++	if (plen) {
++		memcpy(m.pl, payload, plen);
++	}
++	gl_ri[i].used = true;
++	if (gl_write(&m, 16 + len) == 0) {
++		apr_tx++;
++		printf("SWEET ADSP: APR tx opcode 0x%08x token %u (%u bytes, intent %u)\n", opcode, token, len, gl_ri[i].id);
++	}
++}
++
++static void
++apr_handle(const uint8_t *d, uint32_t len)
++{
++	uint16_t hf, psz;
++	uint32_t token, opcode, w[2];
++	if (len < 20) {
++		return;
++	}
++	memcpy(&hf, d, 2);
++	memcpy(&psz, d + 2, 2);
++	memcpy(&token, d + 12, 4);
++	memcpy(&opcode, d + 16, 4);
++	uint32_t hl = ((hf >> 4) & 0xf) * 4;
++	const uint8_t *pl = d + hl;
++	uint32_t plen = len > hl ? len - hl : 0;
++	apr_rx++;
++	printf("SWEET ADSP: APR rx opcode 0x%08x token %u size %u hdr %u src %u/%u dst %u/%u payload %u\n", opcode, token,
++	    psz, hl, d[5], d[4], d[9], d[8], plen);
++	if (opcode == AVCS_GET_STATE_RSP && plen >= 4) {
++		memcpy(w, pl, 4);
++		printf("SWEET ADSP: AVCS state %u (%s)\n", w[0], w[0] == 1 ? "ready" : "not ready");
++		apr_send(AVCS_GET_VERSIONS, 2, NULL, 0);
++	} else if (opcode == AVCS_GET_VERSIONS_RSP && plen >= 8) {
++		uint32_t build, n;
++		memcpy(&build, pl, 4);
++		memcpy(&n, pl + 4, 4);
++		printf("SWEET ADSP: AVCS build 0x%x, %u services\n", build, n);
++		for (uint32_t i = 0; i < n && 8 + 8 * i + 8 <= plen && i < 64; i++) {
++			memcpy(w, pl + 8 + 8 * i, 8);
++			printf("SWEET ADSP:   service 0x%08x version 0x%08x\n", w[0], w[1]);
++		}
++	} else if (opcode == APR_BASIC_RSP && plen >= 8) {
++		memcpy(w, pl, 8);
++		printf("SWEET ADSP: APR basic response: opcode 0x%08x status 0x%x\n", w[0], w[1]);
++	} else {
++		gl_hex("payload", pl, MIN(plen, 32));
++	}
+ }
+ 
+ static void
