@@ -1,0 +1,239 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 22b2137..b78d920 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1306,6 +1306,32 @@ static bool apr_vers;
+ #define QR_LCID         2
+ #define QR_PORT_CTRL    0xfffffffeu
+ static uint32_t qr_rcid = ~0u, qr_node = ~0u;
++/*
++ * 0185: boot 69: QRTR up (13 ADSP servers, no lookups), AFE still silent. Open the other two
++ * channels the ADSP offers to apps: "glink_ssr" (lcid 3) and "apr_apps2" (lcid 4); log all
++ * their data; APR on apr_apps2 goes to apr_handle. After the AFE sequence on apr_audio_svc,
++ * send AFE clock on (token 2201) and AVCS GET_STATE (token 2202) over apr_apps2.
++ */
++static struct xch {
++	const char *name;
++	uint16_t lcid;
++	uint32_t rcid;
++	bool ropen, acked;
++	struct { uint32_t id, size; bool used; } ri[64];
++	unsigned ri_n, rx;
++} xch[2] = { { "glink_ssr", 3, ~0u, false, false, { { 0, 0, false } }, 0, 0 },
++	    { "apr_apps2", 4, ~0u, false, false, { { 0, 0, false } }, 0, 0 } };
++static int apr_route = -1;              /* -1: apr_audio_svc, else xch index */
++static int
++xch_rcid(uint32_t rcid)
++{
++	for (int k = 0; k < 2; k++) {
++		if (xch[k].rcid == rcid) {
++			return k;
++		}
++	}
++	return -1;
++}
+ static struct { uint32_t id, size; bool used; } qr_ri[64];
+ static unsigned qr_ri_n, qr_rx, qr_servers;
+ static bool qr_remote_open, qr_acked, qr_hello_tx, qr_hello_rx;
+@@ -1518,6 +1544,27 @@ gl_handle(uint32_t avail)
+ 			}
+ 			(void)gl_write(in, 8 + 8 * 4);
+ 			printf("SWEET ADSP: glink: %s: OPEN_ACK, OPEN lcid %u, 4 intents\n", GL_CHAN, GL_LCID);
++		} else if (strcmp(name, xch[0].name) == 0 || strcmp(name, xch[1].name) == 0) {
++			struct xch *x = &xch[strcmp(name, xch[0].name) == 0 ? 0 : 1];
++			struct { uint32_t m[2]; char n[16]; } o;
++			uint32_t in[2 + 8];
++			uint32_t nl = (uint32_t)strlen(x->name) + 1;
++			x->rcid = p1;
++			x->ropen = true;
++			gl_cmd(4, p1, 0);
++			bzero(&o, sizeof(o));
++			o.m[0] = 2 | ((uint32_t)x->lcid << 16);
++			o.m[1] = nl;
++			memcpy(o.n, x->name, nl);
++			(void)gl_write(&o, 8 + nl);
++			in[0] = 5 | ((uint32_t)x->lcid << 16);
++			in[1] = 4;
++			for (int i = 0; i < 4; i++) {
++				in[2 + 2 * i] = 4096;
++				in[3 + 2 * i] = (uint32_t)(i + 1);
++			}
++			(void)gl_write(in, 8 + 8 * 4);
++			printf("SWEET ADSP: glink: %s: OPEN_ACK, OPEN lcid %u, 4 intents\n", x->name, x->lcid);
+ 		} else if (strcmp(name, QR_CHAN) == 0) {
+ 			struct { uint32_t m[2]; char n[8]; } o;
+ 			uint32_t in[2 + 8];
+@@ -1546,6 +1593,8 @@ gl_handle(uint32_t avail)
+ 			gl_open_acked = true;
+ 		} else if (p1 == QR_LCID) {
+ 			qr_acked = true;
++		} else if (p1 == 3 || p1 == 4) {
++			xch[p1 - 3].acked = true;
+ 		}
+ 		return 8;
+ 	case 5: {       /* INTENT: count pairs {size, id} */
+@@ -1561,6 +1610,12 @@ gl_handle(uint32_t avail)
+ 				gl_ri[gl_ri_n].id = pair[1];
+ 				gl_ri[gl_ri_n].used = false;
+ 				gl_ri_n++;
++			} else if (xch_rcid(p1) >= 0 && xch[xch_rcid(p1)].ri_n < 64) {
++				struct xch *x = &xch[xch_rcid(p1)];
++				x->ri[x->ri_n].size = pair[0];
++				x->ri[x->ri_n].id = pair[1];
++				x->ri[x->ri_n].used = false;
++				x->ri_n++;
+ 			} else if (p1 == qr_rcid && qr_ri_n < 64) {
+ 				qr_ri[qr_ri_n].size = pair[0];
+ 				qr_ri[qr_ri_n].id = pair[1];
+@@ -1598,8 +1653,16 @@ gl_handle(uint32_t avail)
+ 		    p1, p2, m[2], m[3]);
+ 		if (m[3] == 0) {
+ 			gl_hex("data", gl_rxbuf, MIN(got, 32));
+-			gl_cmd(14, p1 == qr_rcid ? QR_LCID : GL_LCID, p2);     /* RX_DONE_W_REUSE */
+-			if (p1 == gl_rcid) {
++			int xk = xch_rcid(p1);
++			gl_cmd(14, xk >= 0 ? xch[xk].lcid : p1 == qr_rcid ? QR_LCID : GL_LCID, p2);   /* RX_DONE_W_REUSE */
++			if (xk >= 0) {
++				xch[xk].rx++;
++				printf("SWEET ADSP: %s rx %u bytes\n", xch[xk].name, got);
++				gl_hex(xch[xk].name, gl_rxbuf, MIN(got, 32));
++				if (xk == 1) {
++					apr_handle(gl_rxbuf, got);
++				}
++			} else if (p1 == gl_rcid) {
+ 				apr_handle(gl_rxbuf, got);
+ 			} else if (p1 == qr_rcid) {
+ 				qr_handle(gl_rxbuf, got);
+@@ -1617,7 +1680,17 @@ gl_handle(uint32_t avail)
+ 				break;
+ 			}
+ 		}
+-		for (unsigned i = 0; p1 != qr_rcid && i < gl_ri_n; i++) {
++		for (unsigned i = 0; xch_rcid(p1) >= 0 && i < xch[xch_rcid(p1)].ri_n; i++) {
++			struct xch *x = &xch[xch_rcid(p1)];
++			if (x->ri[i].id == p2 && x->ri[i].used) {
++				x->ri[i].used = cmd == 6;
++				if (cmd == 6) {
++					x->ri[i].size = 0;
++				}
++				break;
++			}
++		}
++		for (unsigned i = 0; p1 != qr_rcid && xch_rcid(p1) < 0 && i < gl_ri_n; i++) {
+ 			if (gl_ri[i].id == p2 && gl_ri[i].used) {
+ 				gl_ri[i].used = cmd == 6;                       /* 6: intent consumed */
+ 				if (cmd == 6) {
+@@ -1634,7 +1707,7 @@ gl_handle(uint32_t avail)
+ 			gl_cmd(11, p1, 0);                                      /* CLOSE_ACK */
+ 		}
+ 		if (cmd == 7) {                                                 /* RX_INTENT_REQ: grant */
+-			uint32_t lc = p1 == qr_rcid ? QR_LCID : GL_LCID;
++			uint32_t lc = xch_rcid(p1) >= 0 ? xch[xch_rcid(p1)].lcid : p1 == qr_rcid ? QR_LCID : GL_LCID;
+ 			uint32_t in[4] = { 5 | (lc << 16), 1, MAX(p2, 4096u), 100 + gl_cmds };
+ 			(void)gl_write(in, 16);
+ 			gl_cmd(8, (uint16_t)lc, 1);
+@@ -1861,15 +1934,33 @@ apr_send_svc(uint8_t svc, uint32_t opcode, uint32_t token, const void *payload,
+ 	if (plen > sizeof(m.pl)) {
+ 		return;
+ 	}
+-	for (i = 0; i < gl_ri_n && (gl_ri[i].used || gl_ri[i].size < len); i++) {
+-	}
+-	if (i == gl_ri_n) {
+-		printf("SWEET ADSP: APR 0x%08x: no free ADSP intent for %u bytes\n", opcode, len);
+-		return;
++	uint32_t rid;
++	uint16_t lc = GL_LCID;
++	if (apr_route >= 0) {
++		struct xch *x = &xch[apr_route];
++		for (i = 0; i < x->ri_n && (x->ri[i].used || x->ri[i].size < len); i++) {
++		}
++		if (!x->acked || i == x->ri_n) {
++			printf("SWEET ADSP: APR 0x%08x: %s not ready (acked %u, %u intents)\n", opcode, x->name, x->acked,
++			    x->ri_n);
++			return;
++		}
++		rid = x->ri[i].id;
++		x->ri[i].used = true;
++		lc = x->lcid;
++	} else {
++		for (i = 0; i < gl_ri_n && (gl_ri[i].used || gl_ri[i].size < len); i++) {
++		}
++		if (i == gl_ri_n) {
++			printf("SWEET ADSP: APR 0x%08x: no free ADSP intent for %u bytes\n", opcode, len);
++			return;
++		}
++		rid = gl_ri[i].id;
++		gl_ri[i].used = true;
+ 	}
+ 	bzero(&m, sizeof(m));
+-	m.g[0] = 9 | (GL_LCID << 16);           /* TX_DATA lcid, intent */
+-	m.g[1] = gl_ri[i].id;
++	m.g[0] = 9 | ((uint32_t)lc << 16);      /* TX_DATA lcid, intent */
++	m.g[1] = rid;
+ 	m.g[2] = len;                           /* chunk */
+ 	m.g[3] = 0;                             /* left */
+ 	m.hdr_field = (1u << 8) | ((20u >> 2) << 4);    /* SEQ_CMD, 20-byte header, version 0 */
+@@ -1883,10 +1974,10 @@ apr_send_svc(uint8_t svc, uint32_t opcode, uint32_t token, const void *payload,
+ 	if (plen) {
+ 		memcpy(m.pl, payload, plen);
+ 	}
+-	gl_ri[i].used = true;
+ 	if (gl_write(&m, 16 + len) == 0) {
+ 		apr_tx++;
+-		printf("SWEET ADSP: APR tx opcode 0x%08x token %u (%u bytes, intent %u)\n", opcode, token, len, gl_ri[i].id);
++		printf("SWEET ADSP: APR tx opcode 0x%08x token %u (%u bytes, lcid %u intent %u)\n", opcode, token, len, lc,
++		    rid);
+ 	}
+ }
+ 
+@@ -2190,7 +2281,7 @@ afe_tick(void)
+ 	static const char *const what[] = { "", "clock on", "i2s config", "device start", "running",
+ 		                            "device stop", "clock off" };
+ 	uint32_t port = AFE_PORT_PRI_MI2S_RX;
+-	if (!afe_go || afe_step >= 7) {
++	if (!afe_go || afe_step >= 10) {
+ 		return;
+ 	}
+ 	if (afe_step == 0) {
+@@ -2205,10 +2296,10 @@ afe_tick(void)
+ 		return;
+ 	}
+ 	afe_wait++;
+-	if (afe_step == 4 ? afe_wait < 500 : (!afe_rsp && afe_wait < 100)) {
++	if (afe_step == 4 ? afe_wait < 500 : afe_step >= 7 ? afe_wait < 200 : (!afe_rsp && afe_wait < 100)) {
+ 		return;
+ 	}
+-	if (afe_step != 4 && !afe_rsp) {
++	if (afe_step != 4 && afe_step < 7 && !afe_rsp) {
+ 		printf("SWEET AFE: %s: no response in 1 s\n", what[afe_step]);
+ 	}
+ 	afe_step++;
+@@ -2231,9 +2322,27 @@ afe_tick(void)
+ 	case 6:
+ 		afe_clock(2006, 0);
+ 		break;
+-	default:
++	case 7:
+ 		printf("SWEET AFE: done: clock on 0x%x, i2s 0x%x, start 0x%x, stop 0x%x, clock off 0x%x\n", afe_status[0],
+ 		    afe_status[1], afe_status[2], afe_status[4], afe_status[5]);
++		printf("SWEET AFE: glink_ssr open %u acked %u intents %u rx %u; apr_apps2 open %u acked %u intents %u rx %u\n",
++		    xch[0].ropen, xch[0].acked, xch[0].ri_n, xch[0].rx, xch[1].ropen, xch[1].acked, xch[1].ri_n, xch[1].rx);
++		apr_route = 1;
++		afe_clock(2201, 1);             /* over apr_apps2 */
++		apr_route = -1;
++		break;
++	case 8:
++		apr_route = 1;
++		apr_send(AVCS_GET_STATE, 2202, NULL, 0);
++		apr_route = -1;
++		break;
++	case 9:
++		apr_route = 1;
++		afe_clock(2209, 0);
++		apr_route = -1;
++		break;
++	default:
++		printf("SWEET AFE: apr_apps2 test done (apr_apps2 rx %u)\n", xch[1].rx);
+ 		break;
+ 	}
+ }
