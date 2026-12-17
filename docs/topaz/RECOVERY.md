@@ -1,3 +1,5 @@
+> Upstream ios-topaz recovery runbook (Redmi Note 12 4G), kept for reference. For lavender see [docs/lavender/RECOVERY.md](../lavender/RECOVERY.md).
+
 # topaz: back to stock / recovery runbook
 
 Redmi Note 12 4G (`topaz`, ROM codename `tapas`), SM6225. Everything below runs on **s8build**

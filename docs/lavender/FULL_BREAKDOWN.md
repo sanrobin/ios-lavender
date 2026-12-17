@@ -104,7 +104,7 @@ flowchart LR
   - Ramdisk Placement: ABL accepted the 20 MB payload and placed it at `0x841FF000 - 0x855FF000` (length `0x01400000` = 20.0 MB).
   - DRAM Memory Scan: Scanned 6 free DRAM ranges (~3.5 GB) with zero translation faults or data aborts.
   - Download Buffer Discovery: Discovered fastboot boot image buffer at `0x11E4C0000` in DDR Bank 2 (exactly `0x60000000` below RAM top `0x17E4C0000`), proving it is inside reclaimable DRAM.
-  - Checksum Formula Verification: Corrected 4 KB block checksum formula to $\text{sum}(O) = (O \ll 10) + 2095104 = (O \ll 10) + \text{0x1FF800}$. Authored host test [`tools/test_pattern_csum.py`](file:///c:/Users/Phoenix/Documents/ios-lavender/tools/test_pattern_csum.py) verifying 20 MB, 64 MB, and 160 MB pattern binaries.
+  - Checksum Formula Verification: Corrected 4 KB block checksum formula to $\text{sum}(O) = (O \ll 10) + 2095104 = (O \ll 10) + \text{0x1FF800}$. Authored host test [`tools/test_pattern_csum.py`](../../tools/test_pattern_csum.py) verifying 20 MB, 64 MB, and 160 MB pattern binaries.
 
 ### 3.4 Stage 1a: Multi-Core Gold Cluster SMP Bringup (`CONFIRMED`)
 - **Objective**: Concurrently wake all secondary Gold cores (`0x101`, `0x102`, `0x103`) and verify 16 KB granule across the entire cluster.
@@ -133,7 +133,7 @@ flowchart LR
 
 ## 4. XNU Patch Triage & Source Tree Status
 
-The repository contains 137 patches in `xnu/patches` originally developed for `ios-sweet` and `ios-topaz`. The complete analysis in [`docs/lavender/XNU_PATCH_TRIAGE.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/XNU_PATCH_TRIAGE.md) classifies all patches for `lavender`:
+The repository contains 137 patches in `xnu/patches` originally developed for `ios-sweet` and `ios-topaz`. The complete analysis in [`docs/lavender/XNU_PATCH_TRIAGE.md`](XNU_PATCH_TRIAGE.md) classifies all patches for `lavender`:
 
 ### 4.1 Subsystem Classification Matrix
 
@@ -192,7 +192,7 @@ flowchart TD
     P4A --> P4B
 ```
 
-### 5.1 Stage 2: Register-Only Diagnostics & Fault Containment ([`STAGE2_PLAN.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/STAGE2_PLAN.md))
+### 5.1 Stage 2: Register-Only Diagnostics & Fault Containment ([`STAGE2_PLAN.md`](STAGE2_PLAN.md))
 - **Stage 2a (GICv3 MMIO & Architectural Timers)**:
   - Read-only probe of GIC Distributor (`GICD_TYPER`, `GICD_PIDR2` at `0x17A00000`).
   - Read-only probe of Gold Core Redistributors (`GICR_TYPER`, `GICR_WAKER` at `0x17B80000 + n * 0x20000`).
@@ -204,7 +204,7 @@ flowchart TD
   - Verify ABL ramdisk ingestion capacity for multi-megabyte kernelcaches.
   - Verify bit-for-bit transfer integrity via formula `(O << 10) + 0x1FF800`.
 
-### 5.2 Stage 3: Fake-Kernel Handoff Protocol ([`STAGE3_PLAN.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/STAGE3_PLAN.md))
+### 5.2 Stage 3: Fake-Kernel Handoff Protocol ([`STAGE3_PLAN.md`](STAGE3_PLAN.md))
 - **Payload Extraction & Placement**: Primary Silver Core 0 locates payload in initrd (`0x841FF000`), verifies 32-bit checksum, and copies payload to `PHYS_BASE = 0xa4000000`.
 - **ADT & Boot-Args Synthesis**: Silver Core 0 serializes minimal Apple Device Tree at `0xa4010000` and constructs `struct boot_args` (Revision 2, Version 2) at `0xa4020000`.
 - **Cache Clean & Waking**: Silver Core flushes memory to PoC (`dc civac`), issues PSCI `CPU_ON_64` to wake Gold Core `0x100`, and enters permanent WFE park.
@@ -223,7 +223,7 @@ flowchart TD
 - **Boot Arguments**: `debug=0x14e serial=0x0 cpus=4 -v keepsyms=1 rd=emmcroot0 fb=0x9d400000:1080:2340:4320`.
 - **Early Console**: Simplefb driver paints kernel boot messages directly to display; console muted via `sweetfb_noconsole=1` once userspace starts.
 
-### 5.4 Phase 3: eMMC Storage Bringup & Root Filesystem Mount ([`EMMC_DESIGN_PREP.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/EMMC_DESIGN_PREP.md))
+### 5.4 Phase 3: eMMC Storage Bringup & Root Filesystem Mount ([`EMMC_DESIGN_PREP.md`](EMMC_DESIGN_PREP.md))
 - **Controller Probe**: Read-only probe of SDCC1 SDHCI registers at `0x0C0C4000` (vendor version, capabilities, clock divider).
 - **EXT_CSD Extraction**: Extract `EXT_CSD` register block to establish bus width (8-bit DDR50/HS200/HS400) and partition configuration.
 - **Write-Fence Architecture**: Software boundary ensures all write commands outside the `userdata` sector bounds panic the kernel immediately, protecting bootloaders, modem, and recovery partitions.
@@ -289,10 +289,10 @@ UNKNOWN (To Be Probed in Phase 3):
 
 ## 7. Next Concrete Actions
 
-1. **Review & Approval of Stage 2 Plan**: User reviews [`docs/lavender/STAGE2_PLAN.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/STAGE2_PLAN.md) covering GICv3 and Architectural Timer read-only diagnostic specifications.
+1. **Review & Approval of Stage 2 Plan**: User reviews [`docs/lavender/STAGE2_PLAN.md`](STAGE2_PLAN.md) covering GICv3 and Architectural Timer read-only diagnostic specifications.
 2. **Execution of Stage 2a Diagnostic Shim**: Upon clearance, compile and build `stage2a-boot-gz-ramdisk.img` to probe `GICD_TYPER`, `GICD_PIDR2`, `GICR_TYPER`, `ICC_SRE_EL1`, and `CNTV` vs `CNTP` countdown behavior.
 3. **Optional Stage 0c Ingestion Upper Bound Boot**: Boot `stage0c-boot-gz-20m.img` (`b4bf8ff6...`) or upper-bound variants (64 MB / 160 MB) to verify bit-level ramdisk transfer integrity via formula `(O << 10) + 0x1FF800`.
-4. **Execution of Stage 3 Fake-Kernel Handoff**: Implement and build Stage 3 payload handoff shim based on [`docs/lavender/STAGE3_PLAN.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/STAGE3_PLAN.md) to prove end-to-end bootstrap protocol prior to compiling XNU.
+4. **Execution of Stage 3 Fake-Kernel Handoff**: Implement and build Stage 3 payload handoff shim based on [`docs/lavender/STAGE3_PLAN.md`](STAGE3_PLAN.md) to prove end-to-end bootstrap protocol prior to compiling XNU.
 
 ---
 

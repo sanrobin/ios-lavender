@@ -29,14 +29,14 @@ Specifically, Stage 3 proves:
 ### 2.1 Code Citation & Architecture
 On the Redmi Note 12 4G (`topaz`), the boot handoff was implemented across two files:
 - **Core Waking & Delegation (`shim/shim.c`)**:
-  - [Lines 513-529](file:///c:/Users/Phoenix/Documents/ios-lavender/shim/shim.c#L513-L529): The primary Silver core checks `ID_AA64MMFR0_EL1` for `TGran16`. Finding `TGran16 == 0`, it writes the DTB address to `gold_dtb`, calls PSCI `CPU_ON_64` for Gold Core `0x100` (`smc(PSCI_CPU_ON, 0x100, (uintptr_t)secondary_entry, 4)`), and immediately enters a permanent `wfi` parking loop.
-  - [Lines 297-301](file:///c:/Users/Phoenix/Documents/ios-lavender/shim/shim.c#L297-L301): Gold Core `0x100` boots via `secondary_entry`, enters `secondary_main`, detects `gold_dtb != 0`, and branches to `gold_main(gold_dtb)`.
-  - [Lines 284-291](file:///c:/Users/Phoenix/Documents/ios-lavender/shim/shim.c#L284-L291): In `gold_main`, the Gold core configures the GIC distributor/redistributors (`test_gic()`, `gold_gicr_prepare()`), writes cpufreq registers (`gold_cpufreq_max()`), and invokes `loader_boot(dtb)`.
+  - [Lines 513-529](../../shim/shim.c#L513-L529): The primary Silver core checks `ID_AA64MMFR0_EL1` for `TGran16`. Finding `TGran16 == 0`, it writes the DTB address to `gold_dtb`, calls PSCI `CPU_ON_64` for Gold Core `0x100` (`smc(PSCI_CPU_ON, 0x100, (uintptr_t)secondary_entry, 4)`), and immediately enters a permanent `wfi` parking loop.
+  - [Lines 297-301](../../shim/shim.c#L297-L301): Gold Core `0x100` boots via `secondary_entry`, enters `secondary_main`, detects `gold_dtb != 0`, and branches to `gold_main(gold_dtb)`.
+  - [Lines 284-291](../../shim/shim.c#L284-L291): In `gold_main`, the Gold core configures the GIC distributor/redistributors (`test_gic()`, `gold_gicr_prepare()`), writes cpufreq registers (`gold_cpufreq_max()`), and invokes `loader_boot(dtb)`.
 - **Payload Extraction & Kernel Handoff (`shim/loader.c`)**:
-  - [Lines 82-128](file:///c:/Users/Phoenix/Documents/ios-lavender/shim/loader.c#L82-L128): Reads `/chosen` for `linux,initrd-start` and `linux,initrd-end`, searches the initrd for the 8-byte magic `"SWEETXNU"`, and aligns the payload down to an 8-byte boundary.
-  - [Lines 133-149](file:///c:/Users/Phoenix/Documents/ios-lavender/shim/loader.c#L133-L149): Computes physical load delta (`pa_of_va_base = phys_base - virt_base`), iterates over payload segments, copies each segment to `s->vmaddr + pa_of_va_base` via `copy64()`, and zeroes uninitialized memory.
-  - [Lines 152-176](file:///c:/Users/Phoenix/Documents/ios-lavender/shim/loader.c#L152-L176): Copies the serialized ADT behind the kernel (`adt_pa = p->kernel_end + pa_of_va_base`), allocates a 16 KB-aligned page for `struct boot_args` (`ba_pa`), sets `topOfKernelData = ba_pa + PAGE_16K`, initializes framebuffer dimensions (`1080x2400`), sets `deviceTreeP` (as virtual address `adt_pa - pa_of_va_base`), and copies the command line string.
-  - [Lines 182-185](file:///c:/Users/Phoenix/Documents/ios-lavender/shim/loader.c#L182-L185): Executes memory synchronization and instruction cache invalidation:
+  - [Lines 82-128](../../shim/loader.c#L82-L128): Reads `/chosen` for `linux,initrd-start` and `linux,initrd-end`, searches the initrd for the 8-byte magic `"SWEETXNU"`, and aligns the payload down to an 8-byte boundary.
+  - [Lines 133-149](../../shim/loader.c#L133-L149): Computes physical load delta (`pa_of_va_base = phys_base - virt_base`), iterates over payload segments, copies each segment to `s->vmaddr + pa_of_va_base` via `copy64()`, and zeroes uninitialized memory.
+  - [Lines 152-176](../../shim/loader.c#L152-L176): Copies the serialized ADT behind the kernel (`adt_pa = p->kernel_end + pa_of_va_base`), allocates a 16 KB-aligned page for `struct boot_args` (`ba_pa`), sets `topOfKernelData = ba_pa + PAGE_16K`, initializes framebuffer dimensions (`1080x2400`), sets `deviceTreeP` (as virtual address `adt_pa - pa_of_va_base`), and copies the command line string.
+  - [Lines 182-185](../../shim/loader.c#L182-L185): Executes memory synchronization and instruction cache invalidation:
     ```assembly
     dsb sy
     ic iallu

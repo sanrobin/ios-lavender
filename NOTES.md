@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Repo cleanup for the public repo (Claude, 2026-12-17)
+
+- User request (remote, phone unattended): clean up for publishing, remove old redundant drivers, update READMEs crediting ios-sweet and ios-topaz, and do NOT touch kernel code (xnu/patches unchanged).
+- New lavender README.md; upstream topaz README.md and RECOVERY.md moved to docs/topaz/ with a note; docs/lavender/README.md index; absolute file:///c:/Users/... links in docs/lavender made relative.
+- Removed (unused by shim/build_xnu.sh; in history at 454200d): topaz milestone loader (shim/shim.c, mmu.*, ufs.*, build.sh, start.S, audit.sh), lavender stage 0-3 diagnostic loaders (shim/stage*, start_stage*.S, build_stage*.sh), tools/gen_pattern_ramdisk.py, test_pattern_csum.py, generate_triage_doc.py. Check: the rebuilt boot60 image is byte-identical (SHA-256 a0b70b57...).
+- Open for the user: no LICENSE (upstream has none either); 164 commits carry the user's personal commit email; NOTES.md mentions the owner's other GitHub account. All need the owner's decision (license choice; history rewrite).
+
 ### Boots 59-60: watchdog, USB commands, ADSP over USB (Claude, 2026-12-17)
 
 - Loader (shim/silver_helper.c, silverbox.h, start_xnu.S, xnu_lavender.c): Silver 0 watchdog. XNU bumps box->xnu_beat (0x802000e8) every second (0174 heartbeat thread in sweet_sdhc.c); if it stops for `silverwdt=` s (default 30; 240 s before the first beat), or XNU writes wdt_cmd (1 recovery, 2 bootloader), Silver 0 writes IMEM restart_reason 0x146bf65c (0x77665502/00) + PM660 PON SOFT_RB_SPARE (SID0 0x88f, gen2 PON subtype 0x04/0x05: reason << 1) through the SPMI owner channel (0x08400000 + 0x8000*apid) and calls PSCI SYSTEM_RESET (PS_HOLD fallback).

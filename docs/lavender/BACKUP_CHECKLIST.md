@@ -8,7 +8,7 @@ Before performing any kernel or boot testing on hardware, a complete verified ba
 > **Userdata Partition Notice**: The `userdata` partition is **NOT** backed up by this runbook. When the iOS root filesystem image is eventually flashed, all contents of `userdata` will be **completely wiped**. Ensure any personal files on Android are independently backed up.
 
 > [!IMPORTANT]
-> **Privacy & Git Protection**: eMMC CID, CSD, serial numbers, IMEI, Wi-Fi/BT MAC addresses, and raw partition dumps must **NEVER** be committed to git or included in any push. These are explicitly excluded in [.gitignore](file:///c:/Users/Phoenix/Documents/ios-lavender/.gitignore).
+> **Privacy & Git Protection**: eMMC CID, CSD, serial numbers, IMEI, Wi-Fi/BT MAC addresses, and raw partition dumps must **NEVER** be committed to git or included in any push. These are explicitly excluded in [.gitignore](../../.gitignore).
 
 ---
 

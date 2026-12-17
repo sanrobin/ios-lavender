@@ -3,7 +3,7 @@
 > [!WARNING]
 > **LAST RESORT ONLY**:
 > Qualcomm EDL 9008 mode is strictly a last-resort procedure for a **completely dead bootloader** (e.g. `xbl`/`abl` erased or corrupted, where the device cannot enter Fastboot mode).
-> For all standard boot errors, kernel panics, or loop conditions, **ALWAYS use Fastboot recovery** with the official MIUI V12.5.3.0 Global ROM (see [`docs/lavender/RECOVERY.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/RECOVERY.md)).
+> For all standard boot errors, kernel panics, or loop conditions, **ALWAYS use Fastboot recovery** with the official MIUI V12.5.3.0 Global ROM (see [`docs/lavender/RECOVERY.md`](RECOVERY.md)).
 > **Status: UNVERIFIED.** EDL flashing has NOT been tested on this physical handset.
 
 ---

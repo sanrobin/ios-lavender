@@ -100,4 +100,4 @@ fastboot boot <path_to_shim_boot.img>
 
 ## 5. Emergency Recovery (EDL 9008)
 
-If the screen stays completely black, the bootloader is erased, and Fastboot cannot be entered, refer to [`docs/lavender/RECOVERY_EDL.md`](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/RECOVERY_EDL.md).
+If the screen stays completely black, the bootloader is erased, and Fastboot cannot be entered, refer to [`docs/lavender/RECOVERY_EDL.md`](RECOVERY_EDL.md).

@@ -332,7 +332,7 @@ Stage 0c is built in `shim/out/`:
 - Computes expected vs observed checksums for First 4 KB, Middle 4 KB, and Last 4 KB:
   $$\text{expected\_csum} = (O \ll 10) + 2095104 = (O \ll 10) + \text{0x1FF800}$$
   Evaluated strictly via formula arithmetic in the shim (`calc_expected_4k_csum`) without hex literals.
-- Host-side validation test added in [`tools/test_pattern_csum.py`](file:///c:/Users/Phoenix/Documents/ios-lavender/tools/test_pattern_csum.py) to independently verify the formula and generated binary files for 20 MB, 64 MB, and 160 MB sizes.
+- Host-side validation test added in [`tools/test_pattern_csum.py`](../../tools/test_pattern_csum.py) to independently verify the formula and generated binary files for 20 MB, 64 MB, and 160 MB sizes.
 - Prints Device Tree base pointer `x0` and total DTB size (`fdt_totalsize`).
 - Performs a READ-ONLY scan in 4 KB steps (aligned 8-byte reads) for `"ANDROID!"` (`0x2144494F52444E41ULL`) across 6 free DRAM ranges (~3.5 GB).
 - Builds 20 MB (baseline), 64 MB (upper bound test 1), and 160 MB (upper bound test 2) variants to probe ABL limits.

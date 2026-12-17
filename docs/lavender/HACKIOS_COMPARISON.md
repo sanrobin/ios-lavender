@@ -323,7 +323,7 @@ Inspection of `Platforms/Xiaomi/lavenderPkg` and `Silicon/Qualcomm/NazgulPkg` in
 | HackiOS Surrogate iBoot Application | [xnuloader/loader.c](https://github.com/oosexgang/hackios-xnu-kernel/blob/main/xnuloader/loader.c) | Read |
 | HackiOS Redwood Target Config | [redwood.conf](https://github.com/oosexgang/hackios-xnu-kernel/blob/main/common/devices/redwood.conf) | Read |
 | HackiOS SMT Pairing & Little Cores | [redwood.patch](https://github.com/oosexgang/hackios-xnu-kernel/blob/main/xnu/redwood.patch) | Read |
-| Lavender Hardware Map | [HARDWARE_MAP.md](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/HARDWARE_MAP.md) | Local primary hardware map |
-| Stage 0 Hardware Runbook | [STAGE0_RUNBOOK.md](file:///c:/Users/Phoenix/Documents/ios-lavender/docs/lavender/STAGE0_RUNBOOK.md) | Local execution runbook |
+| Lavender Hardware Map | [HARDWARE_MAP.md](HARDWARE_MAP.md) | Local primary hardware map |
+| Stage 0 Hardware Runbook | [STAGE0_RUNBOOK.md](STAGE0_RUNBOOK.md) | Local execution runbook |
 
 *End of HackiOS Comparative Analysis.*
