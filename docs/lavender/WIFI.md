@@ -230,6 +230,14 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   are in the modem partition's image/ dir; board_id ff -> bdwlan.bin.
 - Next (boot 88): board data right after cap, without waiting for MSA_READY ind.
 
+## Boot 88 (2026-12-18, BDF after cap, CI 50177609409)
+
+- `board data image/bdwlan.bin, 19152 bytes` at 826 ms; segments 0-2 ok, last
+  segment 3 (end=1) answered err 1 (QMI_ERR_MALFORMED_MSG). ath10k qmi.c: end=1
+  triggers a BDF CRC check that released BDFs may fail; the FW still uses the BDF,
+  so ath10k treats it as non-fatal. We stopped there.
+- Next (boot 89): same, continue to cal_report.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
