@@ -78,6 +78,18 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   RPM proxy votes first, like Linux pil-q6v5-mss (xo clk0 0; vdd_cx rwcx 0 and
   vdd_mx rwmx 0 at level 384), through `lavender_rpm_req()` (0198, sweet_usb.c).
 
+## Boot 78 (2026-12-17): the modem boots
+
+- RPM proxy votes acked (xo, vdd_cx rwcx, vdd_mx rwmx level 384); MSS clocks on.
+- MBA running (PBL 1, MBA 2), metadata authenticated, 28 segments loaded, **modem
+  authenticated and running**; SMP2P 435 up, slave-kernel READY | HANDOVER at 43 ms.
+- GLINK: the modem made the descriptor (478) but its FIFO (480) was never found:
+  rx 0 msgs, IPCRTR never opened, no QRTR, no tftp/rmtfs/pd-mapper requests.
+- t=34.3 s: slave-kernel FATAL; crash reason item empty. Likely the modem gave up
+  without its host services (rmtfs/EFS).
+- Fix in test: smem_get() also searches the cached item list (Linux
+  qcom_smem_get_private); SMEM item dumps at 3 s (if no FIFO) and at FATAL.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
