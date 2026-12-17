@@ -1,0 +1,193 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index b78d920..4a36c3b 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1336,6 +1336,20 @@ static struct { uint32_t id, size; bool used; } qr_ri[64];
+ static unsigned qr_ri_n, qr_rx, qr_servers;
+ static bool qr_remote_open, qr_acked, qr_hello_tx, qr_hello_rx;
+ static void qr_handle(const uint8_t *d, uint32_t len);
++/*
++ * 0186: Android (xiaomi.eu, 4.4 kernel) dmesg: ADSP out of reset 8.36 s, service-notifier
++ * connects to instance 74 at 9.66 s ("PDR_ADSP is in use"), first ASM answer 9.91 s.
++ * adspua.jsn: msm/adsp/audio_pd provides avs/audio. AVCS (root PD) answers us, AFE/ASM/ADM
++ * (audio PD) never do. Ask the ADSP's servreg notifier (QMI svc 0x42, instance 74, from its
++ * NEW_SERVER) for the state of audio_pd and root_pd (REGISTER_LISTENER 0x20, enable 1) and
++ * ACK any STATE_UPDATED indication (0x22 -> SET_ACK 0x23), as Linux pdr does.
++ * States: 0x7fffffff uninit, 0x1fffffff up, 0x0fffffff down, 0x1ffffffe early down.
++ */
++#define QR_MY_PORT      0x4000u
++static uint32_t qr_notif_port = ~0u;
++static uint16_t qr_txn = 1;
++static void qr_data(uint32_t dst_port, const void *pl, uint32_t len);
++static void pdr_register(const char *path);
+ static void qr_ctrl(uint32_t cmd, const uint32_t *w4);
+ static uint32_t apr_last_state;
+ static unsigned apr_vers_t, apr_poll_n;
+@@ -1794,6 +1808,10 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 			printf("SWEET QRTR: link up (%u intents) at t=%u ms: HELLO\n", qr_ri_n, t * 10);
+ 			qr_ctrl(2, NULL);
+ 		}
++		if (qr_hello_tx && qr_notif_port != ~0u && t == 1000) {
++			pdr_register("msm/adsp/audio_pd");
++			pdr_register("msm/adsp/root_pd");
++		}
+ 		if (apr_vers && apr_vers_t == 0) {
+ 			apr_vers_t = t;
+ 		}
+@@ -1828,6 +1846,69 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 	    apr_tx, apr_rx, qr_rx, qr_servers);
+ }
+ 
++/* QRTR v1 DATA from apps port QR_MY_PORT to the ADSP node */
++static void
++qr_data(uint32_t dst_port, const void *pl, uint32_t len)
++{
++	uint32_t m[4 + 8 + 32];
++	unsigned i;
++	uint32_t al = (len + 3) & ~3u;
++	if (al > 128) {
++		return;
++	}
++	for (i = 0; i < qr_ri_n && (qr_ri[i].used || qr_ri[i].size < 32 + al); i++) {
++	}
++	if (i == qr_ri_n || qr_node == ~0u) {
++		printf("SWEET QRTR: cannot send DATA (intent %u/%u node %u)\n", i, qr_ri_n, qr_node);
++		return;
++	}
++	bzero(m, sizeof(m));
++	m[0] = 9 | (QR_LCID << 16);
++	m[1] = qr_ri[i].id;
++	m[2] = 32 + al;
++	m[3] = 0;
++	m[4] = 1;
++	m[5] = 1;                               /* DATA */
++	m[6] = 1;
++	m[7] = QR_MY_PORT;
++	m[8] = 0;
++	m[9] = len;
++	m[10] = qr_node;
++	m[11] = dst_port;
++	memcpy(&m[12], pl, len);
++	qr_ri[i].used = true;
++	if (gl_write(m, 16 + 32 + al) == 0) {
++		printf("SWEET QRTR: tx DATA %u bytes -> node %u port %u (intent %u)\n", len, qr_node, dst_port, qr_ri[i].id);
++	}
++}
++
++/* SERVREG_REGISTER_LISTENER_REQ {enable 1, service_path} to the ADSP notifier */
++static void
++pdr_register(const char *path)
++{
++	uint8_t q[7 + 4 + 3 + 64];
++	uint32_t pl = (uint32_t)strlen(path), n = 7;
++	q[0] = 0;
++	q[1] = (uint8_t)qr_txn;
++	q[2] = (uint8_t)(qr_txn >> 8);
++	q[3] = 0x20;
++	q[4] = 0;
++	q[n++] = 0x01;
++	q[n++] = 1;
++	q[n++] = 0;
++	q[n++] = 1;
++	q[n++] = 0x02;
++	q[n++] = (uint8_t)pl;
++	q[n++] = 0;
++	memcpy(q + n, path, pl);
++	n += pl;
++	q[5] = (uint8_t)(n - 7);
++	q[6] = 0;
++	printf("SWEET PDR: REGISTER_LISTENER txn %u \"%s\"\n", qr_txn, path);
++	qr_txn++;
++	qr_data(qr_notif_port, q, n);
++}
++
+ /* QRTR v1 control packet to the ADSP node: header + {cmd, w4[4]} */
+ static void
+ qr_ctrl(uint32_t cmd, const uint32_t *w4)
+@@ -1894,6 +1975,9 @@ qr_handle(const uint8_t *d, uint32_t len)
+ 		break;
+ 	case 4:                 /* NEW_SERVER {service, instance, node, port} */
+ 		qr_servers++;
++		if (w[1] == 0x42 && (w[2] >> 8) == 74) {
++			qr_notif_port = w[4];
++		}
+ 		printf("SWEET QRTR: rx NEW_SERVER service %u (0x%x) instance 0x%x node %u port %u\n", w[1], w[1], w[2], w[3],
+ 		    w[4]);
+ 		break;
+@@ -1904,11 +1988,74 @@ qr_handle(const uint8_t *d, uint32_t len)
+ 		qr_ctrl(4, z);
+ 		break;
+ 	}
+-	case 1:                 /* DATA */
++	case 1: {               /* DATA */
++		const uint8_t *q = d + 32;
++		uint32_t ql = MIN(h[5], len - 32);
+ 		printf("SWEET QRTR: rx DATA %u bytes node %u port 0x%x -> node %u port 0x%x confirm %u\n", h[5], h[2], h[3],
+ 		    h[6], h[7], h[4]);
+-		gl_hex("qmi", d + 32, MIN(len - 32, 32u));
++		gl_hex("qmi", q, MIN(ql, 32u));
++		if (h[4]) {             /* confirm_rx: RESUME_TX back to the sender */
++			uint32_t r[4] = { h[2], h[3], 0, 0 };
++			qr_ctrl(7, r);
++		}
++		if (ql >= 7 && h[3] == qr_notif_port) {
++			uint8_t type = q[0];
++			uint16_t txn = (uint16_t)(q[1] | (q[2] << 8)), msg = (uint16_t)(q[3] | (q[4] << 8));
++			uint32_t res = ~0u, state = ~0u, i = 7;
++			char path[65] = { 0 };
++			uint16_t itx = 0;
++			while (i + 3 <= ql) {
++				uint8_t tt = q[i];
++				uint16_t tl = (uint16_t)(q[i + 1] | (q[i + 2] << 8));
++				const uint8_t *v = q + i + 3;
++				if (i + 3 + tl > ql) {
++					break;
++				}
++				if (type == 2 && tt == 0x02 && tl >= 4) {
++					res = v[0] | (v[1] << 8) | (v[2] << 16) | ((uint32_t)v[3] << 24);
++				} else if (type == 2 && tt == 0x10 && tl >= 4) {
++					state = v[0] | (v[1] << 8) | (v[2] << 16) | ((uint32_t)v[3] << 24);
++				} else if (type == 4 && tt == 0x01 && tl >= 4) {
++					state = v[0] | (v[1] << 8) | (v[2] << 16) | ((uint32_t)v[3] << 24);
++				} else if (type == 4 && tt == 0x02) {
++					memcpy(path, v, MIN(tl, 64u));
++				} else if (type == 4 && tt == 0x03 && tl >= 2) {
++					itx = (uint16_t)(v[0] | (v[1] << 8));
++				}
++				i += 3 + tl;
++			}
++			if (type == 2) {
++				printf("SWEET PDR: response msg 0x%x txn %u: result 0x%x (result %u error %u) state 0x%08x%s\n", msg,
++				    txn, res, res & 0xffff, res >> 16, state,
++				    state == 0x1fffffffu ? " (UP)" : state == 0x7fffffffu ? " (UNINIT)" :
++				    state == 0x0fffffffu ? " (DOWN)" : "");
++			} else if (type == 4) {
++				uint8_t ack[3 + 64 + 3 + 2 + 7];
++				uint32_t pl = (uint32_t)strlen(path), n = 7;
++				printf("SWEET PDR: indication msg 0x%x: %s state 0x%08x txn %u -> SET_ACK\n", msg, path, state, itx);
++				ack[0] = 0;
++				ack[1] = (uint8_t)qr_txn;
++				ack[2] = (uint8_t)(qr_txn >> 8);
++				qr_txn++;
++				ack[3] = 0x23;
++				ack[4] = 0;
++				ack[n++] = 0x01;
++				ack[n++] = (uint8_t)pl;
++				ack[n++] = 0;
++				memcpy(ack + n, path, pl);
++				n += pl;
++				ack[n++] = 0x02;
++				ack[n++] = 2;
++				ack[n++] = 0;
++				ack[n++] = (uint8_t)itx;
++				ack[n++] = (uint8_t)(itx >> 8);
++				ack[5] = (uint8_t)(n - 7);
++				ack[6] = 0;
++				qr_data(qr_notif_port, ack, n);
++			}
++		}
+ 		break;
++	}
+ 	default:
+ 		printf("SWEET QRTR: rx type %u node %u port 0x%x: %08x %08x %08x %08x %08x\n", h[1], h[2], h[3], w[0], w[1],
+ 		    w[2], w[3], w[4]);
