@@ -49,7 +49,10 @@
   - Diff the ADSP's SMEM/SMP2P state against Android (root shell can read /sys/kernel/debug/ipc_logging; SMEM items via a root dd of the SMEM region is not possible from Android userspace without /dev/mem).
   - Try AFE commands with APR dest domain/port variants (e.g. dest port 0 / src port per q6afe "apr_register" handle) and AFE_CMD_GET_PARAM / AFE_SERVICE version query (AVCS_CMD_GET_FWK_VERSION 0x1292C lists services and their versions: check whether AFE is listed as present).
   - Answer the RPM's glink_ssr open (rcid 3) and the ADSP glink_ssr protocol (do_cleanup) for completeness.
-- **Wi-Fi (2026-12-18): the user lifted the no-push rule ("lets move with the public repo").** `lavender-wifi` (rebased on lavender 2fcc1ec, patch 0199) is pushed to `mine`; CI builds from `lavender-wifi-ci` (lavender-irq-trace + the 3 Wi-Fi commits). Boot 77 = `modem=1` without `wifi`, ADSP not started. It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
+- **Wi-Fi (2026-12-18): the user lifted the no-push rule ("lets move with the public repo").** `lavender-wifi` (rebased on lavender 2fcc1ec, patch 0199) is pushed to `mine`; CI builds from `lavender-wifi-ci` (lavender-irq-trace + the 3 Wi-Fi commits). Boot 77 = `modem=1` without `wifi`, ADSP not started.
+- **Boot 77 (CI 50039568078): kernel panic in the modem driver.** eMMC read-only partition table (66) and SMEM (version 12, apps<->modem partition) OK, then "Unhandled implementation specific error" (SError) on the first QDSP6SS/RMB register read, before the MSS clocks were on. Watchdog/panic path brought the phone back to recovery (~75 s; the runner was stopped and logs pulled by hand).
+- Fix in test (lavender-wifi 0198 + 0199 update, CI 50045604613): no MSS register access before mss_clocks_on(); RPM proxy votes first (xo; vdd_cx rwcx / vdd_mx rwmx level 384) through the exported `lavender_rpm_req()`.
+- CI artifact downloads were very slow (~150 KB/s, gh run download hung twice): fetch the artifact zip with curl -C - (resumable) instead. It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
 - Haptics: untested (the test phone's motor is broken).
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
