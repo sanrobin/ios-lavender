@@ -1,0 +1,116 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 887e234..872d760 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2899,25 +2899,23 @@ rpm_req(const char *tname, uint32_t type, uint32_t id, const uint32_t *kv, uint3
+ 	return err ? -1 : 0;
+ }
+ 
+-static void
+-rpm_vote(void)
++/* 0198: link setup split out of rpm_vote() so the modem driver can vote too */
++static int rpm_link_state;      /* 0 untried, 1 up, -1 failed */
++
++static bool
++rpm_link_open(void)
+ {
+-	static bool done;
+-	if (done) {
+-		return;
+-	}
+-	done = true;
+ 	rpm_mr = ml_io_map(RPM_MSGRAM_PA, RPM_MSGRAM_SZ);
+ 	rpm_ipc = ml_io_map(0x17911000u, 0x1000);
+ 	if (!rpm_mr || !rpm_ipc) {
+ 		printf("SWEET RPM: map failed\n");
+-		return;
++		return false;
+ 	}
+ 	volatile uint32_t *toc = (volatile uint32_t *)(rpm_mr + RPM_MSGRAM_SZ - 256);
+ 	uint32_t n = toc[1];
+ 	printf("SWEET RPM: TOC magic 0x%08x entries %u\n", toc[0], n);
+ 	if (toc[0] != 0x67727430u || n > 20) {
+-		return;
++		return false;
+ 	}
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		uint32_t id = toc[2 + 3 * i], off = toc[3 + 3 * i], sz = toc[4 + 3 * i];
+@@ -2937,7 +2935,7 @@ rpm_vote(void)
+ 	}
+ 	if (!rpm_tx_d || !rpm_rx_d) {
+ 		printf("SWEET RPM: fifos not found\n");
+-		return;
++		return false;
+ 	}
+ 	uint32_t tr = rpm_tx_d[0], tw = rpm_tx_d[1], rr = rpm_rx_d[0], rw = rpm_rx_d[1];
+ 	printf("SWEET RPM: tx read %u write %u, rx read %u write %u\n", tr, tw, rr, rw);
+@@ -2951,7 +2949,7 @@ rpm_vote(void)
+ 	{ uint32_t v[2] = { 0u | (1u << 16), 0 }; (void)rpm_write(v, 2); }   /* VERSION 1, no features */
+ 	if (!rpm_wait(&rpm_ver_ack, 500)) {
+ 		printf("SWEET RPM: no VERSION_ACK in 500 ms\n");
+-		return;
++		return false;
+ 	}
+ 	{
+ 		uint32_t o[2 + 4] = { 2u | (1u << 16), 13 };
+@@ -2961,15 +2959,59 @@ rpm_vote(void)
+ 	(void)rpm_wait(&rpm_open_ack, 500);
+ 	(void)rpm_wait(&rpm_remote_open, 500);
+ 	printf("SWEET RPM: rpm_requests open ack %d remote open %d (rcid %u)\n", rpm_open_ack, rpm_remote_open, rpm_rcid);
+-	if (!rpm_open_ack || !rpm_remote_open) {
++	return rpm_open_ack && rpm_remote_open;
++}
++
++/* one caller at a time (the ADSP and modem paths can both vote) */
++static volatile uint32_t rpm_busy;
++
++static bool
++rpm_link(void)
++{
++	while (!__sync_bool_compare_and_swap(&rpm_busy, 0u, 1u)) {
++		delay(1000);
++	}
++	if (rpm_link_state == 0) {
++		rpm_link_state = rpm_link_open() ? 1 : -1;
++	}
++	if (rpm_link_state != 1) {
++		rpm_busy = 0;
++		return false;
++	}
++	return true;
++}
++
++/*
++ * Exported for TopazModem.cpp (0199): one active-set request of 4-byte kvps
++ * {key, value} x nkv; 0 if the RPM acked it without an error.
++ */
++int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
++int
++lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv)
++{
++	if (!rpm_link()) {
++		return -1;
++	}
++	int e = rpm_req(what, type, id, kv, nkv);
++	rpm_busy = 0;
++	return e;
++}
++
++static void
++rpm_vote(void)
++{
++	static bool done;
++	if (done || !rpm_link()) {
+ 		return;
+ 	}
++	done = true;
+ 	/* XO on ("clk0" 0, "Enab" 1), then CX level TURBO ("rwlc" 0: swen 1, ma 100, vlvl 384) */
+ 	const uint32_t xo[2] = { 0x62616e45u, 1 };
+ 	const uint32_t cx[6] = { 0x6e657773u, 1, 0x0000616du, 100, 0x6c766c76u, 384 };
+ 	int e1 = rpm_req("xo clk0", 0x306b6c63u, 0, xo, 1);
+ 	int e2 = rpm_req("vdd_cx rwlc", 0x636c7772u, 0, cx, 3);
+ 	printf("SWEET RPM: proxy votes for the ADSP: xo %s, vdd_cx turbo %s\n", e1 ? "FAILED" : "ok", e2 ? "FAILED" : "ok");
++	rpm_busy = 0;
+ }
+ 
+ static void
