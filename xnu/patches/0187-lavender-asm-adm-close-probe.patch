@@ -1,0 +1,62 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 4a36c3b..62e0ede 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1322,6 +1322,13 @@ static struct xch {
+ } xch[2] = { { "glink_ssr", 3, ~0u, false, false, { { 0, 0, false } }, 0, 0 },
+ 	    { "apr_apps2", 4, ~0u, false, false, { { 0, 0, false } }, 0, 0 } };
+ static int apr_route = -1;              /* -1: apr_audio_svc, else xch index */
++/*
++ * 0187: boot 71: the servreg notifier says audio_pd and root_pd are UP, yet AFE never
++ * answers. Android's first audio command (9.91 s) was ASM_STREAM_CMD_CLOSE (0x10BCD), which
++ * failed with ADSP_EFAILED: a close always gets a reply. Send it to ASM session 1 stream 1
++ * (dest/src port 0x0101, as q6asm does) and ADM_CMD_DEVICE_CLOSE_V5 to ADM copp 0.
++ */
++static uint16_t apr_dport, apr_sport;
+ static int
+ xch_rcid(uint32_t rcid)
+ {
+@@ -2116,6 +2123,8 @@ apr_send_svc(uint8_t svc, uint32_t opcode, uint32_t token, const void *payload,
+ 	m.src_domain = APR_DOMAIN_APPS;
+ 	m.dest_svc = svc;
+ 	m.dest_domain = APR_DOMAIN_ADSP;
++	m.src_port = apr_sport;
++	m.dest_port = apr_dport;
+ 	m.token = token;
+ 	m.opcode = opcode;
+ 	if (plen) {
+@@ -2428,7 +2437,7 @@ afe_tick(void)
+ 	static const char *const what[] = { "", "clock on", "i2s config", "device start", "running",
+ 		                            "device stop", "clock off" };
+ 	uint32_t port = AFE_PORT_PRI_MI2S_RX;
+-	if (!afe_go || afe_step >= 10) {
++	if (!afe_go || afe_step >= 13) {
+ 		return;
+ 	}
+ 	if (afe_step == 0) {
+@@ -2488,8 +2497,24 @@ afe_tick(void)
+ 		afe_clock(2209, 0);
+ 		apr_route = -1;
+ 		break;
++	case 10:
++		printf("SWEET AFE: apr_apps2 test done (apr_apps2 rx %u); ASM close session 1 stream 1\n", xch[1].rx);
++		apr_sport = apr_dport = 0x0101;
++		apr_send_svc(7, 0x00010BCDu, 2301, NULL, 0);
++		apr_sport = apr_dport = 0;
++		break;
++	case 11:
++		apr_send_svc(8, 0x00010327u, 2302, NULL, 0);    /* ADM_CMD_DEVICE_CLOSE_V5, copp 0 */
++		break;
++	case 12:
++		apr_sport = apr_dport = 0x0101;                 /* ASM close again over apr_apps2 */
++		apr_route = 1;
++		apr_send_svc(7, 0x00010BCDu, 2303, NULL, 0);
++		apr_route = -1;
++		apr_sport = apr_dport = 0;
++		break;
+ 	default:
+-		printf("SWEET AFE: apr_apps2 test done (apr_apps2 rx %u)\n", xch[1].rx);
++		printf("SWEET AFE: ASM/ADM close test done\n");
+ 		break;
+ 	}
+ }
