@@ -2,6 +2,22 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 62: what the ADSP publishes in SMEM (Claude, 2026-12-17)
+
+- 0177 (CI 49979583507): a read-only SMEM watch after auth_and_reset. Observed:
+  - SMEM v12 (version word 0x000c0000); $TOC at 0x1ff000 with 8 partitions:
+    - 0/2 at 0x1cf000+0x30000
+    - 0/5 at 0x1af000+0x20000
+    - 0/1 at 0x11b000+0x94000
+    - 1/2 at 0xfb000
+    - 1/9 at 0xf9000
+    - global at 0x1000+0xf8000
+    - all with cacheline 32.
+  - The 0/2 (apps<->adsp) partition was empty at t=0 (cold). Within 100 ms the ADSP created u443:344 (its SMP2P: v1, features 0x1, pids 2->0, 0/16 entries), u478:32 (GLINK descriptor) and u480:16384 (its GLINK TX FIFO).
+  - No new items and no SMP2P entries for 60 s: it waits for the apps side.
+  - USB recovery command OK again.
+- 0178 (CI 49981663810, testing): creates SMP2P item 429 and GLINK FIFO 479 under hwlock 3, sends GLINK VERSION, answers VERSION/OPEN, and opens only apr_audio_svc (4 x 4 KB intents). Everything is logged as SWEET ADSP lines.
+
 ### MILESTONE boot 61: the ADSP runs; watchdog and USB reboot commands verified (Claude, 2026-12-17)
 
 - Root cause of boots 59/60, from the xnu-8796.141.3 source: ml_io_map allocates from io_submap, which is 8 MB (osfmk/arm/io_map.c IO_MAP_SIZE) with KMA_NOFAIL, so the 30 MB ADSP map panicked. 0176 maps with `ml_io_map_unmappable(pa, size, VM_WIMG_IO)` (kernel_map; same device attributes) and pauses 2.5 s after each setup log line. The NAANG360/hackios-lavender-xnu 0739 fixed the same hang the same way.
