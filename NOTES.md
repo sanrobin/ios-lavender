@@ -49,7 +49,7 @@
   - Diff the ADSP's SMEM/SMP2P state against Android (root shell can read /sys/kernel/debug/ipc_logging; SMEM items via a root dd of the SMEM region is not possible from Android userspace without /dev/mem).
   - Try AFE commands with APR dest domain/port variants (e.g. dest port 0 / src port per q6afe "apr_register" handle) and AFE_CMD_GET_PARAM / AFE_SERVICE version query (AVCS_CMD_GET_FWK_VERSION 0x1292C lists services and their versions: check whether AFE is listed as present).
   - Answer the RPM's glink_ssr open (rcid 3) and the ADSP glink_ssr protocol (do_cleanup) for completeness.
-- **Suggested next work: Wi-Fi** (local branch lavender-wifi, not pushed: the user's rule). It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
+- **Wi-Fi (2026-12-18): the user lifted the no-push rule ("lets move with the public repo").** `lavender-wifi` (rebased on lavender 2fcc1ec, patch 0199) is pushed to `mine`; CI builds from `lavender-wifi-ci` (lavender-irq-trace + the 3 Wi-Fi commits). Boot 77 = `modem=1` without `wifi`, ADSP not started. It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
 - Haptics: untested (the test phone's motor is broken).
 
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
