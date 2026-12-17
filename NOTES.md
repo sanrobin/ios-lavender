@@ -2,6 +2,13 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Wi-Fi port, local only (Claude, 2026-12-17)
+
+- The owner asked for work on Wi-Fi while away, with no Wi-Fi code pushed. Everything is on the LOCAL branch `lavender-wifi`, commit 90e5dc0, no upstream; do not push it until the owner says so. Worktree: C:/Users/Phoenix/.claude/jobs/a992c1d8/tmp/wt (a job temp dir; the branch is in the main repo).
+- 0176-lavender-modem-mba-wifi.patch, not built or booted: TopazModem.cpp with lavender addresses, and an MBA self-auth modem boot (lavender is `qcom,pil-self-auth`, not PAS like topaz; port of Linux pil-msa.c/pil-q6v5.c). Firmware and tftp tables come from this phone's eMMC `modem` partition (tools/fatmap.py). sweet_sdhc.c gains `lavender_emmc_read_part`, read-only with the existing eMMC allowlist. Off unless `modem=1` (and `wifi=1` for the radio).
+- Details, address table, risks, test plan: docs/lavender/WIFI.md on that branch. The first test is `modem=1` without `wifi` (skips the anoc2 SMMU, which has `qcom,skip-init` and an RPM clock).
+- Kernel changes wait for the owner to be present. Boot 60 (0175b ADSP test and the watchdog-to-recovery fix) is still waiting for the phone in fastboot (runner tmp/auto60.sh).
+
 ### Repo cleanup for the public repo (Claude, 2026-12-17)
 
 - User request (remote, phone unattended): clean up for publishing, remove old redundant drivers, update READMEs crediting ios-sweet and ios-topaz, and do NOT touch kernel code (xnu/patches unchanged).
