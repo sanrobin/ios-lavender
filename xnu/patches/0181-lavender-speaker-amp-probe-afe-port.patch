@@ -1,0 +1,356 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index f7a5718..7283412 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1260,8 +1260,36 @@ static bool apr_state_rx;
+ static unsigned apr_state_tries;
+ 
+ static void apr_send(uint32_t opcode, uint32_t token, const void *payload, uint32_t plen);
++static void apr_send_svc(uint8_t svc, uint32_t opcode, uint32_t token, const void *payload, uint32_t plen);
+ static void apr_handle(const uint8_t *d, uint32_t len);
+ 
++/*
++ * 0181: speaker path, step 1 (no sound yet).
++ * lavender: MAX98937 smart amp (driver max98937.c, DT "maxim,max98927L") at I2C 0x3a on
++ * BLSP2 QUP2 (0x0c1b6000, gpio22/23 function 3, 400 kHz from XO), reset gpio77 (active low),
++ * fed by PRI_MI2S (gpio12 sck f2, gpio13 ws f3, gpio14 sd0 f3, gpio15 sd1 f3, 8 mA), SoC master.
++ * GCC (gcc-sdm660.c): BLSP2 AHB vote 0x52004 bit 15 (halt 0x25004), QUP2 I2C RCG 0x28020,
++ * branch 0x28008. Read REV_ID 0x01ff (MAX98927) and 0x0600 (MAX98937), bit 6 set = present.
++ * AFE (q6afe.c / apr_audio-v2.h): clock set PRI_MI2S IBIT 1.536 MHz (AFE_SVC_CMD_SET_PARAM),
++ * I2S config on port 0x1000 (16 bit, SD0, stereo, internal WS, 48 kHz), DEVICE_START,
++ * 5 s later DEVICE_STOP and clock off. Each step waits for APR_BASIC_RSP (or 1 s).
++ */
++#define APR_SVC_AFE             4
++#define AFE_SVC_CMD_SET_PARAM   0x000100F3u
++#define AFE_PORT_CMD_SET_PARAM_V2 0x000100EFu
++#define AFE_PORT_CMD_DEVICE_START 0x000100E5u
++#define AFE_PORT_CMD_DEVICE_STOP 0x000100E6u
++#define AFE_MODULE_AUDIO_DEV_INTERFACE 0x0001020Cu
++#define AFE_PARAM_ID_I2S_CONFIG 0x0001020Du
++#define AFE_MODULE_CLOCK_SET    0x0001028Fu
++#define AFE_PARAM_ID_CLOCK_SET  0x00010290u
++#define AFE_PORT_PRI_MI2S_RX    0x1000
++#define AFE_CLK_PRI_MI2S_IBIT   0x100
++static unsigned afe_step, afe_wait;
++static bool afe_rsp, afe_go;
++static void afe_tick(void);
++static uint32_t afe_status[8];
++
+ static vm_offset_t adsp_hwlock, adsp_apcs;
+ static volatile uint32_t *gl_desc;
+ static uint8_t *gl_tx, *gl_rx;
+@@ -1622,6 +1650,7 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 			apr_state_tries++;
+ 			apr_send(AVCS_GET_STATE, apr_state_tries, NULL, 0);
+ 		}
++		afe_tick();
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+ 			if (avail < 8 || avail > gl_rx_len) {
+@@ -1644,6 +1673,12 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ /* APR packet as TX_DATA into a free ADSP intent on apr_audio_svc */
+ static void
+ apr_send(uint32_t opcode, uint32_t token, const void *payload, uint32_t plen)
++{
++	apr_send_svc(APR_SVC_ADSP_CORE, opcode, token, payload, plen);
++}
++
++static void
++apr_send_svc(uint8_t svc, uint32_t opcode, uint32_t token, const void *payload, uint32_t plen)
+ {
+ 	struct { uint32_t g[4]; uint16_t hdr_field, pkt_size; uint8_t src_svc, src_domain; uint16_t src_port;
+ 		 uint8_t dest_svc, dest_domain; uint16_t dest_port; uint32_t token, opcode; uint8_t pl[64]; }
+@@ -1666,9 +1701,9 @@ apr_send(uint32_t opcode, uint32_t token, const void *payload, uint32_t plen)
+ 	m.g[3] = 0;                             /* left */
+ 	m.hdr_field = (1u << 8) | ((20u >> 2) << 4);    /* SEQ_CMD, 20-byte header, version 0 */
+ 	m.pkt_size = (uint16_t)len;
+-	m.src_svc = APR_SVC_ADSP_CORE;
++	m.src_svc = svc;
+ 	m.src_domain = APR_DOMAIN_APPS;
+-	m.dest_svc = APR_SVC_ADSP_CORE;
++	m.dest_svc = svc;
+ 	m.dest_domain = APR_DOMAIN_ADSP;
+ 	m.token = token;
+ 	m.opcode = opcode;
+@@ -1717,14 +1752,281 @@ apr_handle(const uint8_t *d, uint32_t len)
+ 			memcpy(w, pl + 8 + 8 * i, 8);
+ 			printf("SWEET ADSP:   service 0x%08x version 0x%08x\n", w[0], w[1]);
+ 		}
++		afe_go = true;                  /* start the AFE sequence from the link loop */
+ 	} else if (opcode == APR_BASIC_RSP && plen >= 8) {
+ 		memcpy(w, pl, 8);
+ 		printf("SWEET ADSP: APR basic response: opcode 0x%08x status 0x%x\n", w[0], w[1]);
++		if (token >= 2001 && token <= 2008 && afe_step == token - 2000) {
++			afe_status[token - 2001] = w[1];
++			afe_rsp = true;
++		}
+ 	} else {
+ 		gl_hex("payload", pl, MIN(plen, 32));
+ 	}
+ }
+ 
++/* ---- 0181: MAX98937 over BLSP2 QUP2 I2C, PRI_MI2S pins, AFE port bring-up ---- */
++
++#define AMP_QUP_PA      0x0c1b6000u
++#define AMP_I2C_ADDR    0x3a
++static volatile uint32_t *amp_qup;
++static uint32_t amp_qerr;
++
++static uint64_t
++amp_deadline(uint32_t ms)
++{
++	uint64_t a;
++	nanoseconds_to_absolutetime((uint64_t)ms * 1000000ull, &a);
++	return mach_absolute_time() + a;
++}
++
++static int
++amp_qstate(uint32_t st)
++{
++	uint64_t end = amp_deadline(5);
++	while (!(amp_qup[0x004 / 4] & 4)) {
++		if (mach_absolute_time() > end) {
++			return ETIMEDOUT;
++		}
++	}
++	amp_qup[0x004 / 4] = st;
++	end = amp_deadline(5);
++	while ((amp_qup[0x004 / 4] & 7) != (4 | st)) {
++		if (mach_absolute_time() > end) {
++			return ETIMEDOUT;
++		}
++	}
++	return 0;
++}
++
++/* one QUP v1 tag transaction: n output tags, then collect rcnt input bytes */
++static int
++amp_xfer(const uint16_t *tags, uint32_t n, uint8_t *in, uint32_t rcnt)
++{
++	amp_qup[0x00c / 4] = 1;                                 /* SW_RESET */
++	uint64_t end = amp_deadline(5);
++	while ((amp_qup[0x004 / 4] & 7) != 4) {
++		if (mach_absolute_time() > end) {
++			return ETIMEDOUT;
++		}
++	}
++	amp_qup[0x000 / 4] = 0x20f | (rcnt ? 0 : (1u << 7));   /* I2C mini core, N 15 */
++	amp_qup[0x008 / 4] = 0xc000;                            /* FIFO mode, pack + unpack */
++	amp_qup[0x150 / 4] = n;
++	amp_qup[0x208 / 4] = rcnt;
++	int e = amp_qstate(1);
++	if (!e) {
++		amp_qup[0x400 / 4] = (14u << 16) | (3u << 8) | 28u;     /* 400 kHz from 19.2 MHz */
++		e = amp_qstate(3);
++	}
++	if (e) {
++		return e;
++	}
++	for (uint32_t i = 0; i < n; i += 2) {
++		amp_qup[0x110 / 4] = tags[i] | (i + 1 < n ? (uint32_t)tags[i + 1] << 16 : 0);
++	}
++	e = amp_qstate(1);
++	uint32_t got = 0;
++	end = amp_deadline(20);
++	while (!e) {
++		uint32_t op = amp_qup[0x018 / 4], is = amp_qup[0x404 / 4];
++		if ((is & 0x38000fcu) || amp_qup[0x01c / 4]) {
++			amp_qerr = is;
++			e = EIO;
++			break;
++		}
++		while (got < rcnt && (amp_qup[0x018 / 4] & (1u << 5))) {
++			uint32_t w = amp_qup[0x218 / 4];
++			in[got++] = (uint8_t)w;
++			if (got < rcnt) {
++				in[got++] = (uint8_t)(w >> 16);
++			}
++		}
++		if (got >= rcnt && !(op & (1u << 4)) && !(is & (1u << 8))) {
++			break;
++		}
++		if (mach_absolute_time() > end) {
++			amp_qerr = is | 0x80000000u;
++			e = ETIMEDOUT;
++			break;
++		}
++	}
++	(void)amp_qstate(0);
++	return e;
++}
++
++/* 16-bit register read: START w, reg hi, reg lo, (repeated) START r, REC 1 */
++static int
++amp_read(uint16_t reg, uint8_t *v)
++{
++	uint16_t t[5] = { 0x100 | (AMP_I2C_ADDR << 1), 0x200 | (reg >> 8), 0x200 | (reg & 0xff),
++		          0x100 | (AMP_I2C_ADDR << 1) | 1, 0x400 | 1 };
++	return amp_xfer(t, 5, v, 1);
++}
++
++static void
++amp_probe(void)
++{
++	vm_offset_t g25 = ml_io_map(0x00125000, 0x1000), g28 = ml_io_map(0x00128000, 0x1000);
++	vm_offset_t g52 = ml_io_map(0x00152000, 0x1000);
++	vm_offset_t center = ml_io_map(0x03516000, 0x2000);        /* gpio22, gpio23 */
++	vm_offset_t g77 = ml_io_map(0x0394d000, 0x1000);           /* gpio77 */
++	if (!g25 || !g28 || !g52 || !center || !g77) {
++		printf("SWEET AMP: map failed\n");
++		return;
++	}
++#define G(b, o) (*(volatile uint32_t *)((b) + (o)))
++	printf("SWEET AMP: blsp2 ahb 0x%08x vote 0x%08x qup2 i2c cbcr 0x%08x rcg 0x%08x/0x%08x; "
++	    "gpio22 0x%x gpio23 0x%x gpio77 0x%x/%x\n",
++	    G(g25, 0x004), G(g52, 0x004), G(g28, 0x008), G(g28, 0x020), G(g28, 0x024),
++	    G(center, 0), G(center, 0x1000), G(g77, 0), G(g77, 4));
++	G(g52, 0x004) |= 1u << 15;                      /* BLSP2 AHB vote */
++	G(g28, 0x024) = 1;                              /* RCG: XO, divider 1 */
++	G(g28, 0x020) |= 1;                             /* UPDATE */
++	uint64_t end = amp_deadline(10);
++	while ((G(g28, 0x020) & 1) && mach_absolute_time() < end) {
++	}
++	G(g28, 0x008) |= 1;                             /* QUP2 I2C apps branch */
++	end = amp_deadline(10);
++	while (((G(g25, 0x004) | G(g28, 0x008)) & (1u << 31)) && mach_absolute_time() < end) {
++	}
++	printf("SWEET AMP: clocks ahb 0x%08x qup2 0x%08x rcg 0x%08x\n", G(g25, 0x004), G(g28, 0x008), G(g28, 0x020));
++	if ((G(g25, 0x004) | G(g28, 0x008)) & (1u << 31)) {
++		printf("SWEET AMP: I2C clocks did not come on: not touching the QUP\n");
++		return;
++	}
++	for (int i = 0; i < 2; i++) {                   /* gpio22/23: blsp_i2c6 (func 3), 2 mA, no pull */
++		G(center, 0x1000 * i) = (G(center, 0x1000 * i) & ~0x3ffu) | (3u << 2);
++	}
++	if ((G(g77, 0) & 0x23c) != 0x200 || !(G(g77, 4) & 2)) {        /* not a GPIO output driven high */
++		G(g77, 4) = 0;                              /* reset pulse like the Linux driver: low, then high */
++		G(g77, 0) = (G(g77, 0) & ~0x3ffu) | (1u << 9);
++		delay(10 * 1000);
++		G(g77, 4) = 2;
++		delay(20 * 1000);
++		printf("SWEET AMP: reset gpio77 released: 0x%x/%x\n", G(g77, 0), G(g77, 4));
++	}
++#undef G
++	amp_qup = (volatile uint32_t *)ml_io_map(AMP_QUP_PA, 0x1000);
++	if (!amp_qup) {
++		return;
++	}
++	amp_qup[0x00c / 4] = 1;
++	delay(100);
++	printf("SWEET AMP: QUP2 hw 0x%08x state 0x%x\n", amp_qup[0x030 / 4], amp_qup[0x004 / 4]);
++	static const uint16_t regs[] = { 0x01ff, 0x0600, 0x00ff, 0x0100 };
++	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
++		uint8_t v = 0;
++		amp_qerr = 0;
++		int e = amp_read(regs[i], &v);
++		printf("SWEET AMP: reg 0x%04x -> %d value 0x%02x (i2c status 0x%08x)\n", regs[i], e, v, amp_qerr);
++	}
++}
++
++/* PRI_MI2S pins to their audio functions (pri_mi2s_*_active in the lavender DT) */
++static void
++mi2s_pins(void)
++{
++	vm_offset_t n = ml_io_map(0x0390c000, 0x4000);             /* gpio12..15 */
++	if (!n) {
++		return;
++	}
++	static const uint32_t fn[4] = { 2, 3, 3, 3 };
++	for (int i = 0; i < 4; i++) {
++		volatile uint32_t *c = (volatile uint32_t *)(n + 0x1000 * i);
++		*c = (*c & ~0x3ffu) | (fn[i] << 2) | (3u << 6);     /* function, 8 mA, no pull */
++	}
++	printf("SWEET AMP: mi2s pins gpio12..15 0x%x 0x%x 0x%x 0x%x\n", *(volatile uint32_t *)n,
++	    *(volatile uint32_t *)(n + 0x1000), *(volatile uint32_t *)(n + 0x2000), *(volatile uint32_t *)(n + 0x3000));
++}
++
++static void
++afe_clock(uint32_t token, uint32_t enable)
++{
++	uint32_t m[12] = { 0 };
++	m[0] = 32;                              /* payload_size: param hdr + afe_clk_set */
++	/* m[1..3]: in-band (no mem map) */
++	m[4] = AFE_MODULE_CLOCK_SET;
++	m[5] = AFE_PARAM_ID_CLOCK_SET;
++	m[6] = 20;                              /* param_size, reserved 0 */
++	m[7] = 1;                               /* clk_set_minor_version */
++	m[8] = AFE_CLK_PRI_MI2S_IBIT;
++	m[9] = 1536000;                         /* 48 kHz x 16 bit x 2 */
++	m[10] = 1;                              /* clk_attri COUPLE_NO, clk_root default */
++	m[11] = enable;
++	apr_send_svc(APR_SVC_AFE, AFE_SVC_CMD_SET_PARAM, token, m, 48);
++}
++
++static void
++afe_i2s_config(uint32_t token)
++{
++	uint32_t m[12] = { 0 };
++	m[0] = AFE_PORT_PRI_MI2S_RX | (32u << 16);      /* port, payload_size: param hdr + i2s cfg */
++	m[4] = AFE_MODULE_AUDIO_DEV_INTERFACE;
++	m[5] = AFE_PARAM_ID_I2S_CONFIG;
++	m[6] = 20;
++	m[7] = 1;                                       /* i2s_cfg_minor_version */
++	m[8] = 16 | (1u << 16);                         /* bit_width 16, channel_mode SD0 */
++	m[9] = 1 | (1u << 16);                          /* mono_stereo STEREO, ws_src INTERNAL */
++	m[10] = 48000;
++	m[11] = 0;                                      /* data_format LINEAR_PCM, reserved */
++	apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_SET_PARAM_V2, token, m, 48);
++}
++
++/* called every 10 ms from the link loop once the AVCS service list is in */
++static void
++afe_tick(void)
++{
++	static const char *const what[] = { "", "clock on", "i2s config", "device start", "running",
++		                            "device stop", "clock off" };
++	uint32_t port = AFE_PORT_PRI_MI2S_RX;
++	if (!afe_go || afe_step >= 7) {
++		return;
++	}
++	if (afe_step == 0) {
++		amp_probe();
++		mi2s_pins();
++		printf("SWEET AFE: PRI_MI2S_RX bring-up\n");
++		afe_step = 1;
++		afe_wait = 0;
++		afe_rsp = false;
++		afe_clock(2001, 1);
++		return;
++	}
++	afe_wait++;
++	if (afe_step == 4 ? afe_wait < 500 : (!afe_rsp && afe_wait < 100)) {
++		return;
++	}
++	if (afe_step != 4 && !afe_rsp) {
++		printf("SWEET AFE: %s: no response in 1 s\n", what[afe_step]);
++	}
++	afe_step++;
++	afe_rsp = false;
++	afe_wait = 0;
++	switch (afe_step) {
++	case 2:
++		afe_i2s_config(2002);
++		break;
++	case 3:
++		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, 2003, &port, 4);
++		break;
++	case 4:
++		printf("SWEET AFE: port 0x1000 started (status 0x%x 0x%x 0x%x): holding 5 s\n", afe_status[0], afe_status[1],
++		    afe_status[2]);
++		break;
++	case 5:
++		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, 2005, &port, 4);
++		break;
++	case 6:
++		afe_clock(2006, 0);
++		break;
++	default:
++		printf("SWEET AFE: done: clock on 0x%x, i2s 0x%x, start 0x%x, stop 0x%x, clock off 0x%x\n", afe_status[0],
++		    afe_status[1], afe_status[2], afe_status[4], afe_status[5]);
++		break;
++	}
++}
++
+ static void
+ adsp_watch_thread(void *arg __unused, wait_result_t wr __unused)
+ {
