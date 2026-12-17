@@ -253,8 +253,10 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - What made the difference since boot 81: anoc2 SMMU RPM vote (82); no SMMU TLB
   sync (85); S1-bypass context bank like Linux (86); WCN3990 LDOs + RF_CLK1 (87);
   BDF after cap, without MSA_READY ind (88); BDF CRC error not fatal (89).
-- Open: only one network seen (2.4 GHz neighbours expected; the Android CLD log
-  also says "wrong supported band"); MAC address is zero (Android sets it from
+- Only one network: Android on the same phone at the same spot (dumpsys wifi,
+  read-only, right after boot 89) also has numTotalScanResults=1 (the AP it is
+  connected to, WPA3-Personal). So the scan result matches Android.
+- Open: MAC address is zero (Android sets it from
   the NV/persist via WLFW MAC_ADDR); no iOS-facing interface yet (no
   IO80211/ifnet: the scan results only reach the kernel log).
 
