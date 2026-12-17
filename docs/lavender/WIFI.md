@@ -153,6 +153,16 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   shim/out/xnu/boot82.img, kernel CI 50062916143, runner tmp/auto82.sh) and read
   WLFW MSA_READY / BDF / cal / FW_READY / CE / WMI.
 
+## Boot 82 rerun (2026-12-17 late)
+
+- Same as the stopped run: aggre2_noc vote ok, SMMU ID read ok (6 SMRs, 21 CBs),
+  then nothing more from TopazModem for the whole run (no identity result, so no
+  modem boot). iOS, the Silver helpers and USB kept working; the reboot command worked.
+- So an access after the ID read never completed (one core stalled, no panic): the
+  SMR/S2CR reads (0x800/0xC00) or the context-bank writes. Not yet known which.
+- Next: log each step of smmu_identity (each SMR/S2CR read, each write group).
+  Note the icnss node has qcom,smmu-s1-bypass; TZ/hyp may own the stream mapping.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
