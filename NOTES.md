@@ -2,6 +2,12 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Boot 57: USB networking + live log on Windows (Claude, 2026-12-17)
+
+- 0172 (CI 49958592030): CDC-NCM function (IAD, device class EF/02/01, bcdDevice 2.00, NTB16 one datagram per IN block, all datagrams of an OUT block parsed, SPEED_CHANGE then NETWORK_CONNECTION). sweetusbncm=0 keeps ECM for tools/sweet-usbnet.sh.
+- Boot 57 (kernel 0172, boot-55 cmdline with sweetusb=2): Windows binds the inbox driver, adapter `Ethernet 4` "ios-sweet Sweet iOS (USB Ethernet)" Up 480 Mbps, MAC 02-00-5E-77-EE-01. Set 192.168.7.1/24 (New-NetIPAddress, worked from this session). `ping 192.168.7.2`: 20/20, 0-2 ms. Live log: 17 KB in 15 s on udp/5140, no firewall change needed.
+- Live log from now on: `python tools/sweet-livelog.py shim/out/xnu/liveNN.txt` (the adapter keeps its manual IP for the same device instance). Recovery pull still needed after a panic before USB comes up.
+
 ### Boot 56: USB device mode works on lavender (Claude, 2026-12-17)
 
 - Boot 56 (kernel 0171, as boot 55 with sweetusb=2): the Windows PC enumerates the phone: `Get-PnpDevice` -> `Sweet iOS (USB Ethernet)`, USB\VID_1209&PID_0001\0001, Status Error (no Windows driver for CDC-ECM). Sweet's gadget (0073-0077) works unchanged at the lavender addresses.
