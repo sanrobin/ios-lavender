@@ -20,7 +20,8 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
 | Audio | In progress: TrustZone loading of the ADSP firmware over USB |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
-| Not yet | Wi-Fi, Bluetooth, cellular, audio output, camera, sensors, GPU |
+| Wi-Fi | In progress on the `lavender-wifi` branch: the modem boots under iOS, the WCN3990 firmware comes up and passive scans see nearby networks (kernel log only; no iOS network interface yet) |
+| Not yet | Bluetooth, cellular, audio output, camera, sensors, GPU |
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.
 
