@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..e825f24 100644
+index 821c3a5..980643b 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2806,6 +2806,8 @@ index 821c3a5..e825f24 100644
 +	return true;
 +}
 +
++static bool mss_clk_ok;         /* MSS clocks on: q6/rmb/halt registers may be touched */
++
 +/* pil_mss_shutdown, enough to leave the modem quiet after a failed boot */
 +static void
 +mss_halt(void)
@@ -2832,8 +2834,6 @@ index 821c3a5..e825f24 100644
 + * implementation specific error"): the MSS register block only answers with
 + * MSS_CFG_AHB on. No q6/rmb/halt-port access until the clocks are on.
 + */
-+static bool mss_clk_ok;
-+
 +/*
 + * Proxy votes like Linux pil-q6v5-mss for qcom,mss@4080000 (lavender DT): vdd_cx =
 + * pm660l_s3_level (RPM "rwcx" 0), vdd_mx = pm660l_s5_level ("rwmx" 0), both level 384
