@@ -6,13 +6,13 @@ branch `lavender-wifi` (no upstream) until the owner says otherwise.
 
 ## What it is
 
-`xnu/patches/0177-lavender-modem-mba-wifi.patch` adapts the topaz modem and
+`xnu/patches/0199-lavender-modem-mba-wifi.patch` adapts the topaz modem and
 Wi-Fi driver (`iokit/Kernel/arm/TopazModem.cpp`, patches 0113-0130) to
 lavender. It also adds a read-only eMMC partition reader to
 `bsd/dev/sweet_sdhc.c`. Like topaz, the WCN3990 Wi-Fi firmware runs on the
 modem DSP, so the modem has to boot first.
 
-0177 (renumbered from 0176, which is now the ADSP mapping fix on `lavender`).
+0199 (renumbered from 0176/0199: those numbers are the ADSP patches on `lavender`; kept high to stay out of their way).
 
 It is off unless the boot-arg `modem=1` is given; `wifi=1` also starts the
 radio. Without those boot-args the patch only adds code that never runs.
@@ -118,17 +118,17 @@ for their own patches; reusing any of it would need their notice, which is
 the owner's call.
 
 - **The MBA boot works on SDM660** (AUTH_COMPLETE, all 30 segments). Two
-  differences from 0177:
-  - They hyp-assign in **2 MiB chunks** (59 reclaim chunks); 0177 assigns
+  differences from 0199:
+  - They hyp-assign in **2 MiB chunks** (59 reclaim chunks); 0199 assigns
     0x7600000 in one call.
   - Their notes say the restart must be **deasserted before the clocks** are
-    turned on. 0177 follows Linux: clocks first, then the restart pulse.
+    turned on. 0199 follows Linux: clocks first, then the restart pulse.
 - **SMEM hwlock 3 is at 0x1f43000**, which confirms our 0x1000 stride.
 - **The AP must not read SMEM partitions that do not include APPS**: it hangs
-  the thread. 0177 only opens the apps<->modem partition.
+  the thread. 0199 only opens the apps<->modem partition.
 - **GLINK RX FIFO (item 480) is cached, and on SDM660 its header comes after
   the data** (packed from the end). Topaz's GLINK code assumes the topaz
-  layout: **needs checking/porting before 0177 can work.**
+  layout: **needs checking/porting before 0199 can work.**
 - **pd-mapper:**
   - `tms/pddump_disabled` and `tms/pdr_enabled` must return 0 domains.
   - `avs/audio` maps to `msm/adsp/audio_pd/74`.
@@ -142,18 +142,18 @@ the owner's call.
 - **rmtfs:**
   - The modem's iovec phys is an absolute address in the buffer, not an
     offset.
-  - Cached staging needs a dcache flush by PA. 0177 maps the DT region
+  - Cached staging needs a dcache flush by PA. 0199 maps the DT region
     write-combined.
 - **RPM-SMD votes are needed for WCN3990:** clka4, ldoa6 and ldoa19, with a
-  28-byte v0 header ("req\0") and 32-bit MSGRAM accesses. 0177 has **no RPM
+  28-byte v0 header ("req\0") and 32-bit MSGRAM accesses. 0199 has **no RPM
   client**, so the radio likely stays unpowered.
 - **anoc2 SMMU:**
   - Never write GR0 0x70 (sTLBGSYNC); it wedged the bus.
   - Context bank 20 hung; use CB0 in S1-bypass mode (CBAR = 1<<16, SCTLR
     M=0) with no page-table or TLB writes.
-  - 0177's `smmu_identity` writes 0x70: **must change before `wifi=1`.**
+  - 0199's `smmu_identity` writes 0x70: **must change before `wifi=1`.**
 - **IPA:** the modem asserts (SSR) without the IPA QMI handshake (their
-  0753). 0177 does not have it.
+  0753). 0199 does not have it.
 - **ml_io_map's io_submap is 8 MB:** their 0739 boot hang is the same thing
-  as our ADSP crash (0176). 0177 maps large regions through
+  as our ADSP crash (0176). 0199 maps large regions through
   IOMemoryDescriptor, which is fine.
