@@ -1,0 +1,115 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index e39e40a..96cf84a 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1154,6 +1154,7 @@ static void sdseed_start(void);
+ static void lavender_keys_start(void);
+ static void lavender_touch_start(void);
+ static void cpuclk_probe(void);
++static void audio_probe(void);
+ extern void sweet_usb_probe_lavender(void);
+ 
+ static int
+@@ -1228,6 +1229,7 @@ sdp_init(void)
+ 	lavender_touch_start();
+ 	cpuclk_probe();
+ 	sweet_usb_probe_lavender();     /* 0171: sweetusb=1 state, 2 device mode */
++	audio_probe();                  /* 0173: sweetaudio=0 skips it */
+ 	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
+ 	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
+ 	return 0;
+@@ -1836,6 +1838,94 @@ lavender_touch_start(void)
+ 	}
+ }
+ 
++/*
++ * ---- 0173: audio probe (read only) ----
++ * lavender's sound is the SDM660 internal codec: analog part in PM660L
++ * (SID 3, peripherals 0xf0/0xf1, DT analog-codec@f000), digital part in
++ * LPASS (0x152c0000, clocked through the ADSP's AFE). So audio needs the
++ * ADSP, which Android starts through TrustZone PAS (pas-id 1, DT
++ * qcom,lpass@15700000). This asks TrustZone, with register-only SCM
++ * queries (no buffers, nothing loaded or started), whether the PAS calls
++ * exist and whether pas-id 1 is supported; reads the codec's ID registers;
++ * and reads the HLOS vote for the LPASS ADSP SMMU clock. LPASS MMIO is
++ * not touched (gated blocks raise SError, see 0164/0168).
++ * SCM encoding from Linux drivers/soc/qcom/scm.c (SMC64, ARMv8 convention).
++ */
++#define SCM_FNID(s, c)  ((((s) & 0xffu) << 8) | ((c) & 0xffu) | 0x02000000u)
++#define SCM_SMC64       0x40000000u
++#define SCM_INTERRUPTED 1
++
++static uint64_t
++scm_call(uint32_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t *r1, uint64_t *r2)
++{
++	register uint64_t x0 __asm__("x0") = (uint64_t)(fn | SCM_SMC64);
++	register uint64_t x1 __asm__("x1") = arginfo;
++	register uint64_t x2 __asm__("x2") = a0;
++	register uint64_t x3 __asm__("x3") = a1;
++	register uint64_t x4 __asm__("x4") = 0;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	do {
++		__asm__ volatile ("smc #0"
++		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6)
++		    :
++		    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	} while (x0 == SCM_INTERRUPTED);
++	if (r1) {
++		*r1 = x1;
++	}
++	if (r2) {
++		*r2 = x2;
++	}
++	return x0;
++}
++
++static void
++audio_probe(void)
++{
++	int en = 1;
++	uint64_t r1, r2, rc;
++	(void)PE_parse_boot_argn("sweetaudio", &en, sizeof(en));
++	if (!en) {
++		return;
++	}
++	/* IS_CALL_AVAILABLE(svc 6, cmd 1) for: itself, PAS init/mem/auth/shutdown/is_supported, feature version */
++	static const struct { uint8_t svc, cmd; const char *name; } q[] = {
++		{ 6, 1, "is_call_avail" }, { 2, 1, "pas_init_image" }, { 2, 2, "pas_mem_setup" },
++		{ 2, 5, "pas_auth_reset" }, { 2, 6, "pas_shutdown" }, { 2, 7, "pas_is_supported" },
++		{ 6, 3, "get_feat_version" },
++	};
++	bool avail[sizeof(q) / sizeof(q[0])];
++	for (unsigned i = 0; i < sizeof(q) / sizeof(q[0]); i++) {
++		r1 = 0;
++		rc = scm_call(SCM_FNID(6, 1), 1, SCM_FNID(q[i].svc, q[i].cmd), 0, &r1, NULL);
++		avail[i] = rc == 0 && r1 != 0;
++		printf("SWEET AUDIO: scm avail %-16s rc %lld ret %llu\n", q[i].name, (long long)rc, r1);
++	}
++	if (avail[5]) {
++		rc = scm_call(SCM_FNID(2, 7), 1, 1, 0, &r1, NULL);
++		printf("SWEET AUDIO: scm pas_is_supported(adsp, 1) rc %lld ret %llu\n", (long long)rc, r1);
++	}
++	(void)r2;
++
++	/* PM660L analog codec: REVISION1-4, PERPH_TYPE, PERPH_SUBTYPE of 0xf0 and 0xf1 */
++	for (unsigned p = 0xf0; p <= 0xf1; p++) {
++		uint8_t v[6] = { 0 };
++		int e = 0;
++		for (unsigned i = 0; i < 6 && !e; i++) {
++			e = lavender_pmic_read(3, (p << 8) | i, &v[i]);
++		}
++		printf("SWEET AUDIO: pm660l periph 0x%02x: %s rev %02x %02x %02x %02x type 0x%02x subtype 0x%02x\n",
++		    p, e ? "READ ERROR" : "ok", v[0], v[1], v[2], v[3], v[4], v[5]);
++	}
++
++	vm_offset_t gcc = ml_io_map(0x00100000 + 0x7d000, 0x1000);
++	if (gcc) {
++		printf("SWEET AUDIO: gcc hlos1_vote_lpass_adsp_smmu CBCR 0x%08x\n",
++		    *(volatile uint32_t *)(gcc + 0x014));
++	}
++}
++
+ /* ---- 0163: CPU clock probe (read only) ---- */
+ 
+ static void
