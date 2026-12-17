@@ -19,7 +19,11 @@
   - The ADSP sent **no NEW_LOOKUP**: it does not wait on any apps service.
   - The AFE is still silent; the state stays 1.
 - Not the cause so far: timing (15 s+), the SMMU power, QRTR. Untested: the "glink_ssr" / "apr_apps2" channels, the APR header details for the AFE, and AFE needing state 5 (dynamic modules over FastRPC).
-- 0185 (in test): also opens "glink_ssr" (lcid 3) and "apr_apps2" (lcid 4), logs their data (APR on apr_apps2 goes to apr_handle); after the AFE sequence, sends AFE clock on (2201), GET_STATE (2202) and clock off (2209) over apr_apps2.
+- 0185 (CI 49998069203), boot 70:
+  - glink_ssr (rcid 1, lcid 3) and apr_apps2 (rcid 3, lcid 4) opened and acked. glink_ssr gave no intents and no data; apr_apps2 gave 64 intents and no data.
+  - AFE clock on/off over apr_apps2 (tokens 2201/2209): no answer, as on apr_audio_svc.
+  - AVCS GET_STATE over apr_apps2 (2202): answered (state 1), but the reply came on **apr_audio_svc**.
+  - So APR routing works on every channel; only the AFE (and ASM/ADM) never answer. Remaining theories: the AFE is blocked in init (state never reaches 5; dynamic modules over FastRPC / adsprpcd's apps_std listener?), or it needs something Linux does before its first AFE command (to check in q6afe/msm-pcm-routing init).
 
 ### MILESTONE boot 65: APR works, the ADSP audio core answers (Claude, 2026-12-17)
 
