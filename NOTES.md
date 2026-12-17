@@ -53,7 +53,8 @@
 - **Boot 77 (CI 50039568078): kernel panic in the modem driver.** eMMC read-only partition table (66) and SMEM (version 12, apps<->modem partition) OK, then "Unhandled implementation specific error" (SError) on the first QDSP6SS/RMB register read, before the MSS clocks were on. Watchdog/panic path brought the phone back to recovery (~75 s; the runner was stopped and logs pulled by hand).
 - Fix in test (lavender-wifi 0198 + 0199 update, CI 50045604613): no MSS register access before mss_clocks_on(); RPM proxy votes first (xo; vdd_cx rwcx / vdd_mx rwmx level 384) through the exported `lavender_rpm_req()`.
 - **Boot 78 (CI 50047203170): the modem boots.** RPM proxy votes acked, MSS clocks on, MBA running, metadata and all segments authenticated, "modem authenticated and running", SMP2P READY at 43 ms. GLINK never came up: the modem made descriptor 478 but item 480 (its FIFO) was not found (topaz smem_get searched only the uncached list). FATAL at 34.3 s, crash reason empty. iOS kept running; USB reboot command worked.
-- Fix in test (CI 50050398715): cached-list SMEM lookup like qcom_smem_get_private, SMEM item dumps at 3 s and at FATAL.
+- Boot 79 (CI 50050398715): the cached-list lookup found c480 -> **GLINK, QRTR, pd-mapper and rmtfs up** (modem services servreg-notif 42:b401, ssctl 2b:1202; EFS partitions opened). rmtfs buffer hyp_assign {HLOS, MSA, NAV} failed (ret -2, res 0xc) -> FATAL 15 ms later.
+- Fix in test (CI 50053383477): rmtfs buffer to {HLOS, MSS_MSA} through scm_assign_from(), like msm_sharedmem without qcom,vm-nav-path.
 - CI artifact downloads were very slow (~150 KB/s, gh run download hung twice): fetch the artifact zip with curl -C - (resumable) instead. It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
 - Haptics: untested (the test phone's motor is broken).
 
