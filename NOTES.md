@@ -2,6 +2,24 @@
 
 ## Active lavender handoff, 2026-12-15
 
+### Android reference (xiaomi.eu V12.5.7.0.QFGCNXM, kernel 4.4.192, Magisk root; Claude, 2026-12-17)
+
+- dmesg at boot:
+  - 8.36 s: ADSP out of reset.
+  - 8.48 s: `aprv2_core_fn_q: Invalid cmd rsp[0x1290c][0x16]` (GET_STATE gets an error at first).
+  - 8.54 s: sysmon SSCTL connected.
+  - 9.65 s: service locator up.
+  - 9.66 s: service-notifier connects to instance 74; 9.69 s: `audio_notifer_reg_service: service PDR_ADSP is in use`.
+  - 9.91 s: **first ASM answer** (ADSP_EFAILED).
+  - adsprpcd only starts at 14.4 s, so FastRPC is not needed for the AFE/ASM.
+- The IPC router (4.4 msm, broadcast name service) announces these apps servers (svc:instance): 0x40:0x101 (pd-mapper service locator), 0x37:0x101, 0x35:0x1001, 0x31:0x101, 0x302:1, 0x28:1, 0xe:1, 0x118:0x3202, 0x10f:2. pd-mapper's clients are all local (node 1).
+- pd-mapper tables /vendor/firmware_mnt/image/*.jsn:
+  - adspr: msm/adsp/root_pd (instance 74).
+  - adsps: msm/adsp/sensor_pd.
+  - adspua: **msm/adsp/audio_pd provides avs/audio** (plus tms/servreg).
+- Reading: AVCS lives in the root PD (answers us); AFE/ASM/ADM live in the audio PD (silent). Also: SELinux is enforcing and blocks /sys/bus/msm_subsys and some debugfs even for Magisk root; ipc_logging (lpass_IPCRTR, glink_ssr) is readable.
+- 0186 (in test): ask the ADSP's servreg notifier (svc 0x42, instance 74) for the audio_pd / root_pd state (REGISTER_LISTENER) at link + 10 s, before the AFE sequence (15 s); ACK STATE_UPDATED indications.
+
 ### Boot 66: speaker amp found, AFE silent (Claude, 2026-12-17)
 
 - Speaker hardware (lavender DT + LineageOS lineage-20 lavender kernel, CONFIG_SND_SOC_MAX98937=y): MAX98937 smart amp at I2C 0x3a on BLSP2 QUP2 (0x0c1b6000, gpio22/23 function 3), reset gpio77, fed by PRI_MI2S (gpio12-15), AFE port 0x1000, SoC is I2S master. The PM660L analog codec is for the earpiece and headset only.
