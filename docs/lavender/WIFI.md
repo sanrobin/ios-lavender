@@ -6,11 +6,13 @@ branch `lavender-wifi` (no upstream) until the owner says otherwise.
 
 ## What it is
 
-`xnu/patches/0176-lavender-modem-mba-wifi.patch` adapts the topaz modem and
+`xnu/patches/0177-lavender-modem-mba-wifi.patch` adapts the topaz modem and
 Wi-Fi driver (`iokit/Kernel/arm/TopazModem.cpp`, patches 0113-0130) to
 lavender. It also adds a read-only eMMC partition reader to
 `bsd/dev/sweet_sdhc.c`. Like topaz, the WCN3990 Wi-Fi firmware runs on the
 modem DSP, so the modem has to boot first.
+
+0177 (renumbered from 0176, which is now the ADSP mapping fix on `lavender`).
 
 It is off unless the boot-arg `modem=1` is given; `wifi=1` also starts the
 radio. Without those boot-args the patch only adds code that never runs.
@@ -105,3 +107,53 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - `tools/fatmap.py IMAGE --tftp` prints the `fw_ext[]` / `fw_all[]` tables.
 - The input is a read-only copy of the modem partition
   (`shim/out/fw/modem.img`, git-ignored; do not commit firmware).
+
+## Lessons from another lavender port (NAANG360/hackios-lavender-xnu)
+
+Read 2026-12-17: branch `integration/lavender-ios16-touch-only`,
+`docs/WIFI-ROADMAP.md` and patches 0722, 0737, 0740 and 0753. That project
+(itself ported from pcorezzola/lavender-ios16) reports these as verified on
+the phone. They are facts for us to check, not code we copy. Their code is MIT
+for their own patches; reusing any of it would need their notice, which is
+the owner's call.
+
+- **The MBA boot works on SDM660** (AUTH_COMPLETE, all 30 segments). Two
+  differences from 0177:
+  - They hyp-assign in **2 MiB chunks** (59 reclaim chunks); 0177 assigns
+    0x7600000 in one call.
+  - Their notes say the restart must be **deasserted before the clocks** are
+    turned on. 0177 follows Linux: clocks first, then the restart pulse.
+- **SMEM hwlock 3 is at 0x1f43000**, which confirms our 0x1000 stride.
+- **The AP must not read SMEM partitions that do not include APPS**: it hangs
+  the thread. 0177 only opens the apps<->modem partition.
+- **GLINK RX FIFO (item 480) is cached, and on SDM660 its header comes after
+  the data** (packed from the end). Topaz's GLINK code assumes the topaz
+  layout: **needs checking/porting before 0177 can work.**
+- **pd-mapper:**
+  - `tms/pddump_disabled` and `tms/pdr_enabled` must return 0 domains.
+  - `avs/audio` maps to `msm/adsp/audio_pd/74`.
+  - `kernel/elf_loader` and `wlan/fw` map to `msm/modem/wlan_pd/180`.
+- **tftp:**
+  - The OACK must echo every option the modem sent (blksize, wsize,
+    timeoutms, tsize).
+  - The modem uploads `/readwrite/server_check.txt` (keep it in RAM).
+  - `wlanmdsp.mbn` should be served from RAM: reading it slowly triggers a
+    15 s elf_loader timeout and SSR.
+- **rmtfs:**
+  - The modem's iovec phys is an absolute address in the buffer, not an
+    offset.
+  - Cached staging needs a dcache flush by PA. 0177 maps the DT region
+    write-combined.
+- **RPM-SMD votes are needed for WCN3990:** clka4, ldoa6 and ldoa19, with a
+  28-byte v0 header ("req\0") and 32-bit MSGRAM accesses. 0177 has **no RPM
+  client**, so the radio likely stays unpowered.
+- **anoc2 SMMU:**
+  - Never write GR0 0x70 (sTLBGSYNC); it wedged the bus.
+  - Context bank 20 hung; use CB0 in S1-bypass mode (CBAR = 1<<16, SCTLR
+    M=0) with no page-table or TLB writes.
+  - 0177's `smmu_identity` writes 0x70: **must change before `wifi=1`.**
+- **IPA:** the modem asserts (SSR) without the IPA QMI handshake (their
+  0753). 0177 does not have it.
+- **ml_io_map's io_submap is 8 MB:** their 0739 boot hang is the same thing
+  as our ADSP crash (0176). 0177 maps large regions through
+  IOMemoryDescriptor, which is fine.
