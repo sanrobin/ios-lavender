@@ -1,0 +1,230 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 601bb43..22b2137 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1295,6 +1295,22 @@ static bool afe_rsp, afe_go;
+  * service is registered); start the AFE sequence at state 5 or 15 s after the service list.
+  */
+ static bool apr_vers;
++/*
++ * 0184: boot 68: with the LPASS SMMU GDSC/clock voted (sCR0 0x00200626) the AFE is still
++ * silent. Linux also opens the ADSP's "IPCRTR" GLINK channel (QRTR) and its name service
++ * answers HELLO; the ADSP may wait on QMI before AVS is fully up. Open IPCRTR on lcid 2,
++ * exchange QRTR HELLO (v1 header, apps node 1), answer NEW_LOOKUP with the end-of-list
++ * NEW_SERVER, log every NEW_SERVER / lookup / data packet.
++ */
++#define QR_CHAN         "IPCRTR"
++#define QR_LCID         2
++#define QR_PORT_CTRL    0xfffffffeu
++static uint32_t qr_rcid = ~0u, qr_node = ~0u;
++static struct { uint32_t id, size; bool used; } qr_ri[64];
++static unsigned qr_ri_n, qr_rx, qr_servers;
++static bool qr_remote_open, qr_acked, qr_hello_tx, qr_hello_rx;
++static void qr_handle(const uint8_t *d, uint32_t len);
++static void qr_ctrl(uint32_t cmd, const uint32_t *w4);
+ static uint32_t apr_last_state;
+ static unsigned apr_vers_t, apr_poll_n;
+ static void afe_tick(void);
+@@ -1502,12 +1518,35 @@ gl_handle(uint32_t avail)
+ 			}
+ 			(void)gl_write(in, 8 + 8 * 4);
+ 			printf("SWEET ADSP: glink: %s: OPEN_ACK, OPEN lcid %u, 4 intents\n", GL_CHAN, GL_LCID);
++		} else if (strcmp(name, QR_CHAN) == 0) {
++			struct { uint32_t m[2]; char n[8]; } o;
++			uint32_t in[2 + 8];
++			qr_rcid = p1;
++			qr_remote_open = true;
++			gl_cmd(4, p1, 0);
++			bzero(&o, sizeof(o));
++			o.m[0] = 2 | (QR_LCID << 16);
++			o.m[1] = sizeof(QR_CHAN);
++			memcpy(o.n, QR_CHAN, sizeof(QR_CHAN));
++			(void)gl_write(&o, 8 + sizeof(QR_CHAN));
++			in[0] = 5 | (QR_LCID << 16);
++			in[1] = 4;
++			for (int i = 0; i < 4; i++) {
++				in[2 + 2 * i] = 4096;
++				in[3 + 2 * i] = (uint32_t)(i + 1);
++			}
++			(void)gl_write(in, 8 + 8 * 4);
++			printf("SWEET QRTR: %s: OPEN_ACK, OPEN lcid %u, 4 intents\n", QR_CHAN, QR_LCID);
+ 		}
+ 		return sz;
+ 	}
+ 	case 4:         /* OPEN_ACK */
+ 		printf("SWEET ADSP: glink rx OPEN_ACK lcid %u\n", p1);
+-		gl_open_acked = p1 == GL_LCID;
++		if (p1 == GL_LCID) {
++			gl_open_acked = true;
++		} else if (p1 == QR_LCID) {
++			qr_acked = true;
++		}
+ 		return 8;
+ 	case 5: {       /* INTENT: count pairs {size, id} */
+ 		uint32_t sz = 8 + 8 * p2;
+@@ -1522,6 +1561,11 @@ gl_handle(uint32_t avail)
+ 				gl_ri[gl_ri_n].id = pair[1];
+ 				gl_ri[gl_ri_n].used = false;
+ 				gl_ri_n++;
++			} else if (p1 == qr_rcid && qr_ri_n < 64) {
++				qr_ri[qr_ri_n].size = pair[0];
++				qr_ri[qr_ri_n].id = pair[1];
++				qr_ri[qr_ri_n].used = false;
++				qr_ri_n++;
+ 			}
+ 		}
+ 		if (gl_ri_n <= 4 || p2 > 1 || (gl_ri_n % 32) == 0) {
+@@ -1554,15 +1598,26 @@ gl_handle(uint32_t avail)
+ 		    p1, p2, m[2], m[3]);
+ 		if (m[3] == 0) {
+ 			gl_hex("data", gl_rxbuf, MIN(got, 32));
+-			gl_cmd(14, GL_LCID, p2);                                /* RX_DONE_W_REUSE */
++			gl_cmd(14, p1 == qr_rcid ? QR_LCID : GL_LCID, p2);     /* RX_DONE_W_REUSE */
+ 			if (p1 == gl_rcid) {
+ 				apr_handle(gl_rxbuf, got);
++			} else if (p1 == qr_rcid) {
++				qr_handle(gl_rxbuf, got);
+ 			}
+ 		}
+ 		return sz;
+ 	}
+ 	case 6: case 14:                                                        /* RX_DONE(_W_REUSE) lcid, intent */
+-		for (unsigned i = 0; i < gl_ri_n; i++) {
++		for (unsigned i = 0; p1 == qr_rcid && i < qr_ri_n; i++) {
++			if (qr_ri[i].id == p2 && qr_ri[i].used) {
++				qr_ri[i].used = cmd == 6;
++				if (cmd == 6) {
++					qr_ri[i].size = 0;
++				}
++				break;
++			}
++		}
++		for (unsigned i = 0; p1 != qr_rcid && i < gl_ri_n; i++) {
+ 			if (gl_ri[i].id == p2 && gl_ri[i].used) {
+ 				gl_ri[i].used = cmd == 6;                       /* 6: intent consumed */
+ 				if (cmd == 6) {
+@@ -1579,9 +1634,10 @@ gl_handle(uint32_t avail)
+ 			gl_cmd(11, p1, 0);                                      /* CLOSE_ACK */
+ 		}
+ 		if (cmd == 7) {                                                 /* RX_INTENT_REQ: grant */
+-			uint32_t in[4] = { 5 | (GL_LCID << 16), 1, MAX(p2, 4096u), 100 + gl_cmds };
++			uint32_t lc = p1 == qr_rcid ? QR_LCID : GL_LCID;
++			uint32_t in[4] = { 5 | (lc << 16), 1, MAX(p2, 4096u), 100 + gl_cmds };
+ 			(void)gl_write(in, 16);
+-			gl_cmd(8, GL_LCID, 1);
++			gl_cmd(8, (uint16_t)lc, 1);
+ 		}
+ 		return 8;
+ 	default:
+@@ -1660,6 +1716,11 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 			apr_state_tries++;
+ 			apr_send(AVCS_GET_STATE, apr_state_tries, NULL, 0);
+ 		}
++		if (!qr_hello_tx && qr_remote_open && qr_acked && qr_ri_n > 0) {
++			qr_hello_tx = true;
++			printf("SWEET QRTR: link up (%u intents) at t=%u ms: HELLO\n", qr_ri_n, t * 10);
++			qr_ctrl(2, NULL);
++		}
+ 		if (apr_vers && apr_vers_t == 0) {
+ 			apr_vers_t = t;
+ 		}
+@@ -1690,9 +1751,98 @@ adsp_link(uint32_t p, uint32_t psize, uint32_t cl)
+ 		}
+ 		delay(10 * 1000);
+ 	}
+-	printf("SWEET ADSP: link watch done: %u glink commands, APR tx %u rx %u\n", gl_cmds, apr_tx, apr_rx);
++	printf("SWEET ADSP: link watch done: %u glink commands, APR tx %u rx %u, QRTR rx %u servers %u\n", gl_cmds,
++	    apr_tx, apr_rx, qr_rx, qr_servers);
+ }
+ 
++/* QRTR v1 control packet to the ADSP node: header + {cmd, w4[4]} */
++static void
++qr_ctrl(uint32_t cmd, const uint32_t *w4)
++{
++	uint32_t m[4 + 8 + 5];
++	unsigned i;
++	for (i = 0; i < qr_ri_n && (qr_ri[i].used || qr_ri[i].size < 52); i++) {
++	}
++	if (i == qr_ri_n) {
++		printf("SWEET QRTR: no free ADSP intent for ctrl %u\n", cmd);
++		return;
++	}
++	bzero(m, sizeof(m));
++	m[0] = 9 | (QR_LCID << 16);
++	m[1] = qr_ri[i].id;
++	m[2] = 52;
++	m[3] = 0;
++	m[4] = 1;                               /* QRTR_PROTO_VER_1 */
++	m[5] = cmd;                             /* type */
++	m[6] = 1;                               /* src node: apps */
++	m[7] = QR_PORT_CTRL;
++	m[8] = 0;                               /* confirm_rx */
++	m[9] = 20;                              /* size */
++	m[10] = cmd == 2 ? 0xffffffffu : qr_node;       /* dst node */
++	m[11] = QR_PORT_CTRL;
++	m[12] = cmd;
++	if (w4) {
++		memcpy(&m[13], w4, 16);
++	}
++	qr_ri[i].used = true;
++	if (gl_write(m, 16 + 52) == 0) {
++		printf("SWEET QRTR: tx ctrl %u (intent %u)\n", cmd, qr_ri[i].id);
++	}
++}
++
++static void
++qr_handle(const uint8_t *d, uint32_t len)
++{
++	uint32_t h[8], w[5] = { 0 };
++	if (len < 32) {
++		return;
++	}
++	memcpy(h, d, 32);
++	qr_rx++;
++	if (h[0] != 1) {
++		printf("SWEET QRTR: rx version %u (%u bytes)\n", h[0], len);
++		gl_hex("qrtr", d, MIN(len, 32));
++		return;
++	}
++	if (h[1] != 1 && len >= 32 + 4) {
++		memcpy(w, d + 32, MIN(len - 32, 20u));
++	}
++	switch (h[1]) {
++	case 2:                 /* HELLO */
++		qr_node = h[2];
++		printf("SWEET QRTR: rx HELLO from node %u port 0x%x\n", h[2], h[3]);
++		if (!qr_hello_rx) {
++			qr_hello_rx = true;
++			if (!qr_hello_tx) {
++				qr_hello_tx = true;
++				qr_ctrl(2, NULL);
++			}
++		}
++		break;
++	case 4:                 /* NEW_SERVER {service, instance, node, port} */
++		qr_servers++;
++		printf("SWEET QRTR: rx NEW_SERVER service %u (0x%x) instance 0x%x node %u port %u\n", w[1], w[1], w[2], w[3],
++		    w[4]);
++		break;
++	case 10: {              /* NEW_LOOKUP: answer end of list */
++		static const uint32_t z[4] = { 0, 0, 0, 0 };
++		printf("SWEET QRTR: rx NEW_LOOKUP service %u (0x%x) instance 0x%x from node %u port 0x%x\n", w[1], w[1],
++		    w[2], h[2], h[3]);
++		qr_ctrl(4, z);
++		break;
++	}
++	case 1:                 /* DATA */
++		printf("SWEET QRTR: rx DATA %u bytes node %u port 0x%x -> node %u port 0x%x confirm %u\n", h[5], h[2], h[3],
++		    h[6], h[7], h[4]);
++		gl_hex("qmi", d + 32, MIN(len - 32, 32u));
++		break;
++	default:
++		printf("SWEET QRTR: rx type %u node %u port 0x%x: %08x %08x %08x %08x %08x\n", h[1], h[2], h[3], w[0], w[1],
++		    w[2], w[3], w[4]);
++		break;
++	}
++}
++
+ /* APR packet as TX_DATA into a free ADSP intent on apr_audio_svc */
+ static void
+ apr_send(uint32_t opcode, uint32_t token, const void *payload, uint32_t plen)

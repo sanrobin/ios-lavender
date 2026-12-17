@@ -12,7 +12,8 @@
   - AFE clock set, I2S config, DEVICE_START, DEVICE_STOP and clock off were all taken by the ADSP (RX_DONE_W_REUSE each time), but **none was answered**: no APR_BASIC_RSP. Core GET_STATE and GET_VERSIONS were answered. iOS stayed up.
 - The audio buffers will need the LPASS Q6 SMMU (0x5100000, msm-audio-ion iommus SID 1, smmu-version 2): next after the AFE answers.
 - 0182 (CI 49989849839), boot 67: GET_STATE answered every second for 60 s, **always state 1** (never 5). AFE/ASM/ADM got no answer to opcode 0 or to the AFE sequence (all packets taken). Only the core service answers.
-- 0183 (in test): votes the LPASS Q6 SMMU GDSC (GCC 0x7d034) and SMMU clock (0x7d014 bit 0) before AFE (DT: arm,smmu-lpass_q6 vdd-supply/clocks), and logs the SMMU sCR0/IDR0. Guess: the AFE thread hangs on the unpowered SMMU.
+- 0183 (CI 49991600193), boot 68: GDSC vote 0x7d034 went 0x1 -> 0x80000000 (PWR_ON), SMMU clock vote on, LPASS SMMU sCR0 0x00200626 IDR0 0x4801680d IDR1 0x4000800e. AFE **still silent**; the state stays 1. So the SMMU power was not the cause (the votes stay in).
+- 0184 (in test): opens the ADSP's IPCRTR channel (QRTR over GLINK, lcid 2), exchanges HELLO (apps node 1), answers NEW_LOOKUP with the end-of-list NEW_SERVER, and logs the ADSP's NEW_SERVER / lookups / data. GLINK RX_DONE, intent and grant handling is now per channel.
 
 ### MILESTONE boot 65: APR works, the ADSP audio core answers (Claude, 2026-12-17)
 
