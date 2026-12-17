@@ -238,6 +238,26 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   so ath10k treats it as non-fatal. We stopped there.
 - Next (boot 89): same, continue to cal_report.
 
+## Boot 89 (2026-12-18, CI 50180328356): **the radio works, passive scan sees networks**
+
+- BDF: 4 segments, the last one's CRC err 1 ignored as in ath10k; cal_report ok.
+- `*** WLAN FIRMWARE READY ***` at 2585 ms (1.8 s after the BDF; Android: 2.1 s
+  after cnss-daemon starts). wlan_cfg ok, wlan_mode mission ok.
+- CE: 12 rings, host memory 96003000+a5000 (through the S1-bypass SMMU bank, no
+  faults). HTC READY (2 credits x 2184, 22 endpoints), WMI and HTT connected,
+  SETUP_COMPLETE_EX. WMI SERVICE_READY (fw 1015032b, 1 RF chain), INIT, READY
+  (fw MAC reads 00:00:00:00:00:00). HTT VERSION_CONF 3.76, rx ring 255 buffers.
+- Passive scan, 37 channels: 3 scans (by design), each finds 1 network
+  (the user's AP, ch 149, -32 dBm; SSID and BSSID not recorded here), 1/2/4
+  beacons. Nothing is transmitted. No modem FATAL, no WLAN PD restart; reboot ok.
+- What made the difference since boot 81: anoc2 SMMU RPM vote (82); no SMMU TLB
+  sync (85); S1-bypass context bank like Linux (86); WCN3990 LDOs + RF_CLK1 (87);
+  BDF after cap, without MSA_READY ind (88); BDF CRC error not fatal (89).
+- Open: only one network seen (2.4 GHz neighbours expected; the Android CLD log
+  also says "wrong supported band"); MAC address is zero (Android sets it from
+  the NV/persist via WLFW MAC_ADDR); no iOS-facing interface yet (no
+  IO80211/ifnet: the scan results only reach the kernel log).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
