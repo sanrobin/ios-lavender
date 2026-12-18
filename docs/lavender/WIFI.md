@@ -501,6 +501,20 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Boot 111 (same kernel, `wlanif=3`): frames into the iOS stack again, kernel DHCP,
   en0 configured, ping, DNS, TCP checks through sockets.
 
+## Boots 111-113: the stall is in the stack's input of our frames
+
+- Boot 111 (`wlanif=3`): the stop again, within ~1 s of "rx frames go to the
+  stack", before the DHCP discover; no rx line reached the log.
+- Boot 112 (same kernel, `wlanif=67`: the rx queue, the drain thread and the mbufs
+  as before, but each mbuf freed instead of ifnet_input): no stop. DHCP, en0
+  configured, default route; heartbeat 120 s; reboot command worked. So the stop
+  follows ifnet_input of our mbufs, not the radio or our queue.
+- Boot 113 (`wlanif=3 net_affinity=0`): same stop. Not the DLIL affinity sets.
+- Fixed on the way: the rx hook did not check the frame length against the 1514-
+  byte queue slots (frames seen so far are < 500 bytes).
+- Boot 114 (CI 50275987283, `wlanif=1027`): bypass DLIL and the en0 input thread:
+  IPv4 via proto_input(PF_INET), ARP via inet_arp_handle_input.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
