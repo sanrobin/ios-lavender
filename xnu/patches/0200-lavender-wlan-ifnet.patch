@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,912 @@
+@@ -0,0 +1,946 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -57,6 +57,10 @@ new file mode 100644
 +extern bool topaz_wlan_transmit(const uint8_t *frame, size_t length);
 +extern void topaz_wlan_address(uint8_t address[6]);
 +void sweet_wlan_attach(void);
++/* iokit/Kernel/arm/SweetWlanController.cpp (wlanif bit 11): an IOEthernetController instead of the bare ifnet */
++extern void sweet_wlanc_start(const uint8_t mac[6]);
++extern void sweet_wlanc_link(bool up);
++extern void sweet_wlanc_input(const uint8_t *frame, size_t length);
 +
 +#define WL_LOG(fmt, ...) printf("SWEET WLAN: " fmt "\n", ##__VA_ARGS__)
 +
@@ -68,7 +72,9 @@ new file mode 100644
 +                                                 * bit 6 mbufs freed instead of ifnet_input, bit 7 only ARP and unicast to us in,
 +                                                 * bit 8 DNS replies (UDP from port 53) dumped and dropped,
 +                                                 * bit 9 after DHCP only raw unicast pings to the gateway (no en0 address),
-+                                                 * bit 10 bypass DLIL: IPv4 via proto_input, ARP via inet_arp_handle_input */
++                                                 * bit 10 bypass DLIL: IPv4 via proto_input, ARP via inet_arp_handle_input,
++                                                 * bit 11 IOKit mode: SweetWlanController (IONetworkingFamily), iOS names
++                                                 *        and configures the interface; no bare ifnet, no kernel DHCP */
 +#define STEP(fmt, ...) do { WL_LOG("step: " fmt, ##__VA_ARGS__); wl_sleep(1500); } while (0)
 +static void wl_sleep(int ms);
 +static volatile uint32_t wl_rx, wl_rx_drop, wl_tx, wl_tx_drop;
@@ -206,8 +212,8 @@ new file mode 100644
 +		return;
 +	}
 +	uint16_t type = (uint16_t)(frame[12] << 8 | frame[13]);
-+	if (type != 0x0800 && type != 0x0806) {
-+		return;                                 /* only IPv4 and ARP are plumbed */
++	if (type != 0x0800 && type != 0x0806 && !(wl_mode & 2048)) {
++		return;                                 /* only IPv4 and ARP are plumbed on the bare ifnet */
 +	}
 +	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 +	if ((wl_mode & 8) && (frame[0] & 1) && memcmp(frame, bcast, 6) != 0) {
@@ -290,10 +296,16 @@ new file mode 100644
 +			wl_rx_logged++;
 +			wl_frame_log("rx", wl_rx_logged, one, len);
 +		}
-+		wl_input(one, len);
++		if (wl_mode & 2048) {
++			sweet_wlanc_input(one, len);
++		} else {
++			wl_input(one, len);
++		}
 +		if (wl_rx_logged <= 80) {
 +			WL_LOG("rx %u: ifnet_input returned", wl_rx_logged);
-+			delay(100 * 1000);
++			if (!(wl_mode & 2048)) {
++				delay(100 * 1000);
++			}
 +		}
 +	}
 +}
@@ -384,6 +396,9 @@ new file mode 100644
 +{
 +	WL_LOG("link %s (hook)", up ? "up" : "down");
 +	wl_link = up;                               /* the flags are set on our thread */
++	if (wl_mode & 2048) {
++		sweet_wlanc_link(up);
++	}
 +}
 +
 +/* ---------------------------------------------------------------- DHCP on raw frames */
@@ -879,6 +894,25 @@ new file mode 100644
 +	}
 +	topaz_wlan_address(wl_mac);
 +	(void)PE_parse_boot_argn("wlanif", &wl_mode, sizeof(wl_mode));
++	if (wl_mode & 2048) {
++		static bool started;
++		if (started) {
++			return;
++		}
++		started = true;
++		lck_grp_t *g = lck_grp_alloc_init("sweet_wlan", LCK_GRP_ATTR_NULL);
++		rxq_lock = lck_spin_alloc_init(g, LCK_ATTR_NULL);
++		txq_lock = lck_spin_alloc_init(g, LCK_ATTR_NULL);
++		if (kernel_thread_start(wl_rx_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++		wl_deliver = true;                      /* frames go to the controller; it drops them until enabled */
++		topaz_wlan_rx_hook = wl_rx_hook;
++		topaz_wlan_link_hook = wl_link_hook;
++		WL_LOG("IOKit mode (wlanif=%u): starting SweetWlanController", wl_mode);
++		sweet_wlanc_start(wl_mac);
++		return;
++	}
 +	bzero(&init, sizeof(init));
 +	init.ver = IFNET_INIT_CURRENT_VERSION;
 +	init.len = sizeof(init);
