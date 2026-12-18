@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,912 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -301,20 +301,29 @@ new file mode 100644
 +static void
 +wl_input(const uint8_t *frame, size_t length)
 +{
++	/*
++	 * One packet-header mbuf with a 2 KB cluster, the whole frame in it. Boot 115
++	 * (wrapping pstore): the "stalls" since boot 93 were the panic "Failed mbuf
++	 * validity check: ... len -14": mbuf_allocpacket's first mbuf did not hold the
++	 * frame, so taking the 14-byte Ethernet header off it gave it length -14.
++	 */
 +	mbuf_t m = NULL;
-+	if (mbuf_allocpacket(MBUF_DONTWAIT, length, NULL, &m) != 0 ||
-+	    mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
++	if (length < ETHER_HDR_LEN || length > 2048 || mbuf_getpacket(MBUF_DONTWAIT, &m) != 0 ||
++	    mbuf_maxlen(m) < length) {
 +		if (m != NULL) {
 +			mbuf_freem(m);
 +		}
 +		wl_rx_drop++;
 +		return;
 +	}
++	memcpy(mbuf_data(m), frame, length);
++	mbuf_setlen(m, length);
++	mbuf_pkthdr_setlen(m, length);
 +	struct ifnet_stat_increment_param st = {};
 +	mbuf_pkthdr_setrcvif(m, wl_ifp);
 +	mbuf_pkthdr_setheader(m, mbuf_data(m));
-+	mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
-+	(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
++	(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
++	mbuf_pkthdr_setlen(m, length - ETHER_HDR_LEN);
 +	st.packets_in = 1;
 +	st.bytes_in = (uint32_t)length;
 +	wl_rx++;
