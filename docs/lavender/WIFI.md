@@ -479,6 +479,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   length, descriptor words 1/4/7/13, first 40 payload bytes) to see what arrives
   once the replies stop.
 
+## Boot 109: the replies stop because nobody answers ARP (test artefact)
+
+- Per-MSDU trace: the ping replies (60-byte IPv4 to our MAC, in-order info 0x10)
+  arrive normally. At ~16 s the hotspot sends unicast ARP requests for our address
+  (its entry for us is going stale), then from ~18.7 s broadcast ARP requests every
+  ~0.9 s (info 0x11). In the raw test nothing answers ARP, so the hotspot stops
+  sending the replies. The receive path is fine; the "41 replies" was the test.
+- In-order info: 0x10 unicast to us, 0x11 broadcast/multicast; bit 0 is not the
+  ath10k offload layout on this firmware. No stop; heartbeat 120 s.
+- Boot 110 (CI 50269326691, `wlanif=514`): the raw test answers ARP for our
+  address. Expect all 300 replies; then the stack test again (the hard stops of
+  boots 98-104 were all with the stack, none since 105).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
