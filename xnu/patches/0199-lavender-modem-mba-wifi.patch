@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..6af69fc 100644
+index 821c3a5..a822e30 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -2968,20 +2968,61 @@ index 821c3a5..6af69fc 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -4413,6 +4288,12 @@ htt_rx(const uint8_t *p, uint32_t len)
+@@ -4291,6 +4166,7 @@ static uint64_t htt_ring_pa, htt_idx_pa, htt_bank_pa, htt_buf_pa;
+ static volatile uint64_t *htt_ring;
+ static volatile uint32_t *htt_idx;
+ static uint32_t htt_alloc, htt_state, htt_msgs, htt_msdus, htt_req_ms;
++static uint32_t htt_inord_msgs, htt_inord_offload, htt_inord_frag, htt_skipped, htt_flagged, htt_type_count[32];
+ 
+ static bool htt_send(const void *d, uint32_t len) { return htt_eid != 0xFF && htc_send(htt_eid, d, len); }
+ 
+@@ -4413,17 +4289,43 @@ htt_rx(const uint8_t *p, uint32_t len)
  		htt_tx_compl(p, len);
  		return;
  	}
-+	if (type != T2H_RX_IN_ORD_PADDR_IND) {
++	if (type != T2H_RX_IN_ORD_PADDR_IND && type != 0x07) {
 +		static unsigned unk;
-+		if (unk++ < 40) {
-+			LOG("t=%u ms: htt: t2h type %02x, %u bytes (not handled)", g_ms, type, len);
++		if (type < 32) {
++			htt_type_count[type]++;
++		}
++		if (unk++ < 60) {
++			LOG("t=%u ms: htt: t2h type %02x, %u bytes (not handled): %02x %02x %02x %02x %02x %02x %02x %02x", g_ms,
++			    type, len, p[0], len > 1 ? p[1] : 0, len > 2 ? p[2] : 0, len > 3 ? p[3] : 0, len > 4 ? p[4] : 0,
++			    len > 5 ? p[5] : 0, len > 6 ? p[6] : 0, len > 7 ? p[7] : 0);
 +		}
 +	}
  	if (type == T2H_RX_IN_ORD_PADDR_IND && len >= 8) {
  		uint16_t n;
  		memcpy(&n, p + 6, 2);
-@@ -4567,6 +4448,37 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
+ 		const uint8_t *d = p + 8;
++		htt_inord_msgs++;
++		if (p[1] & 1) {
++			htt_inord_offload++;
++		}
++		if (p[1] & 2) {
++			htt_inord_frag++;
++		}
+ 		for (uint32_t i = 0; i < n && 8 + (i + 1) * 12 <= len; i++, d += 12) {
+-			uint64_t pa;
+-			memcpy(&pa, d, 8);
++			uint64_t pa, raw;
++			memcpy(&raw, d, 8);
++			pa = raw & 0x0000FFFFFFFFFFFFull;   /* 48-bit address; anything above is flags */
+ 			if (pa < htt_buf_pa || pa >= htt_buf_pa + (uint64_t)HTT_RING_SIZE * HTT_BUF_SIZE ||
+ 			    ((pa - htt_buf_pa) % HTT_BUF_SIZE) != 0) {
++				if (htt_skipped++ < 20) {
++					LOG("t=%u ms: htt: in-order entry %u/%u not ours: raw %016llx (info %02x)", g_ms, i, n,
++					    (unsigned long long)raw, p[1]);
++				}
+ 				continue;
+ 			}
++			if (raw != pa && htt_flagged++ < 10) {
++				LOG("t=%u ms: htt: in-order entry with flags: raw %016llx", g_ms, (unsigned long long)raw);
++			}
+ 			htt_msdus++;
+ 			uint16_t mlen;
+ 			memcpy(&mlen, d + 8, 2);
+@@ -4567,6 +4469,37 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
  	}
  	LOG("t=%u ms: net %2u: %02x:%02x:%02x:**:**:** ch %3u %4d dBm '%s'", g_ms, nbss, b->bssid[0], b->bssid[1],
  	    b->bssid[2], b->chan, b->rssi, b->ssid);
@@ -3019,7 +3060,7 @@ index 821c3a5..6af69fc 100644
  }
  
  /* ---------------- the radio for the rest of the kernel (sys-independent C API) */
-@@ -5075,6 +4987,9 @@ htt_tx_compl(const uint8_t *p, uint32_t len)
+@@ -5075,6 +5008,9 @@ htt_tx_compl(const uint8_t *p, uint32_t len)
  		}
  	}
  	tx_done += n;
@@ -3029,7 +3070,7 @@ index 821c3a5..6af69fc 100644
  	if (st != 0) {
  		tx_fail += n;
  		if (tx_fail <= 4) {
-@@ -5307,7 +5222,19 @@ w_tx_ether(const uint8_t *e, size_t len, bool clear)
+@@ -5307,7 +5243,19 @@ w_tx_ether(const uint8_t *e, size_t len, bool clear)
  	}
  	bzero(f, 24);
  	f[0] = 0x08;                                /* data */
@@ -3050,7 +3091,7 @@ index 821c3a5..6af69fc 100644
  	memcpy(f + 4, s_bssid, 6);                  /* addr1: the AP */
  	memcpy(f + 10, our_mac, 6);                 /* addr2: us */
  	memcpy(f + 16, e, 6);                       /* addr3: the destination */
-@@ -5478,7 +5405,9 @@ w_join_end(int result)
+@@ -5478,7 +5426,9 @@ w_join_end(int result)
  	} else {
  		s_state = S_UP;
  		LOG("t=%u ms: *** joined %.*s ***", g_ms, (int)s_ssid_len, s_ssid);
@@ -3060,7 +3101,7 @@ index 821c3a5..6af69fc 100644
  	}
  	bzero(s_pmk, sizeof(s_pmk));
  	s_result = result;
-@@ -5819,7 +5748,15 @@ w_tx_pump(void)
+@@ -5819,7 +5769,15 @@ w_tx_pump(void)
  		len = etxq[i].len;
  		memcpy(one, etxq[i].d, len);
  		IOSimpleLockUnlock(etxq_lock);
@@ -3077,7 +3118,7 @@ index 821c3a5..6af69fc 100644
  			if (s_state != S_UP) {
  				IOSimpleLockLock(etxq_lock);
  				etxq_head = etxq_tail;          /* not joined: drop them */
-@@ -5888,9 +5825,14 @@ wmi_rx(const uint8_t *d, uint32_t len)
+@@ -5888,9 +5846,14 @@ wmi_rx(const uint8_t *d, uint32_t len)
  	case 0x6001:                                /* PEER_STA_KICKOUT */
  		w_join_event(id, d + 4, len - 4);
  		break;
@@ -3093,7 +3134,7 @@ index 821c3a5..6af69fc 100644
  }
  
  /* from the watch loop */
-@@ -5913,6 +5855,8 @@ radio_poll(unsigned ms)
+@@ -5913,6 +5876,8 @@ radio_poll(unsigned ms)
  		}
  		api_ready = true;
  		LOG("t=%u ms: wlan: radio ready for the rest of the kernel", g_ms);
@@ -3102,22 +3143,34 @@ index 821c3a5..6af69fc 100644
  		if (topaz_wlan_ready_hook != NULL) {
  			topaz_wlan_ready_hook();
  		}
-@@ -5920,6 +5864,14 @@ radio_poll(unsigned ms)
+@@ -5920,6 +5885,26 @@ radio_poll(unsigned ms)
  	if (api_ready) {
  		w_join_poll();
  		w_tx_pump();
 +		/* joined: one line a second for a minute, to see when the radio thread stops */
 +		static uint32_t beat_ms, beats;
-+		if (s_state == S_UP && beats < 60 && g_ms - beat_ms >= 1000) {
++		if (s_state == S_UP && beats < 120 && g_ms - beat_ms >= 1000) {
 +			beat_ms = g_ms;
 +			beats++;
-+			LOG("t=%u ms: radio beat %u: htt msgs %u msdus %u, tx sent %u done %u fail %u", g_ms, beats, htt_msgs,
-+			    htt_msdus, tx_sent, tx_done, tx_fail);
++			LOG("t=%u ms: radio beat %u: htt msgs %u msdus %u (in-order %u, offload %u, frag %u, skipped %u), tx sent %u done %u fail %u",
++			    g_ms, beats, htt_msgs, htt_msdus, htt_inord_msgs, htt_inord_offload, htt_inord_frag, htt_skipped, tx_sent,
++			    tx_done, tx_fail);
++			char tc[160];
++			size_t n = 0;
++			tc[0] = 0;
++			for (unsigned t = 0; t < 32 && n + 12 < sizeof(tc); t++) {
++				if (htt_type_count[t] != 0) {
++					n += (size_t)snprintf(tc + n, sizeof(tc) - n, " %02x:%u", t, htt_type_count[t]);
++				}
++			}
++			if (n != 0) {
++				LOG("t=%u ms: radio beat %u: other htt types%s", g_ms, beats, tc);
++			}
 +		}
  	}
  	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP)) {
  		api_scan_asked = false;
-@@ -5929,6 +5881,10 @@ radio_poll(unsigned ms)
+@@ -5929,6 +5914,10 @@ radio_poll(unsigned ms)
  			api_scans_done++;
  		}
  	}
@@ -3128,7 +3181,7 @@ index 821c3a5..6af69fc 100644
  	if (scan_started && !scanning && next_scan_ms != 0 && g_ms >= next_scan_ms) {
  		next_scan_ms = 0;
  		scanning = scan_send_start();
-@@ -5936,6 +5892,41 @@ radio_poll(unsigned ms)
+@@ -5936,6 +5925,41 @@ radio_poll(unsigned ms)
  	}
  }
  
@@ -3170,7 +3223,7 @@ index 821c3a5..6af69fc 100644
  static void
  svc_announce(void)
  {
-@@ -5943,17 +5934,47 @@ svc_announce(void)
+@@ -5943,17 +5967,47 @@ svc_announce(void)
  		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
  		{ 4096, 1,     PORT_TFTP },             /* tftp */
  		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
@@ -3220,7 +3273,7 @@ index 821c3a5..6af69fc 100644
  	if (dst_port == PORT_TFTP) {
  		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
  			tftp_request(src_node, src_port, data, len);
-@@ -5990,6 +6011,8 @@ svc_summary(void)
+@@ -5990,6 +6044,8 @@ svc_summary(void)
  	LOG("WLFW: %s%s", w_step, w_fw_ready ? " (firmware ready)" : "");
  	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
  	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
@@ -3229,7 +3282,7 @@ index 821c3a5..6af69fc 100644
  }
  
  /*
-@@ -6057,6 +6080,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +6113,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -3238,7 +3291,7 @@ index 821c3a5..6af69fc 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +6105,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +6138,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3504,7 +3557,7 @@ index 821c3a5..6af69fc 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6373,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6406,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3528,7 +3581,7 @@ index 821c3a5..6af69fc 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6392,38 @@ modem_boot(void)
+@@ -6106,19 +6425,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3573,19 +3626,19 @@ index 821c3a5..6af69fc 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6433,87 @@ modem_boot(void)
+@@ -6128,73 +6466,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
 -			if ((ph[i].p_flags & MDT_TYPE_MASK) == MDT_TYPE_HASH) {
 -				hash = i;
+-			}
+-			if (!loadable(&ph[i])) {
+-				continue;
 +			if (loadable(&ph[i])) {
 +				min_a = MIN(min_a, ph[i].p_paddr);
 +				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  			}
--			if (!loadable(&ph[i])) {
--				continue;
--			}
 -			if (ph[i].p_flags & MDT_RELOCATABLE) {
 -				relocate = true;
 -			}
@@ -3706,7 +3759,7 @@ index 821c3a5..6af69fc 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6523,7 @@ modem_boot(void)
+@@ -6204,7 +6556,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3715,7 +3768,7 @@ index 821c3a5..6af69fc 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6531,46 @@ modem_boot(void)
+@@ -6212,21 +6564,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
@@ -3769,7 +3822,7 @@ index 821c3a5..6af69fc 100644
  	if (mdt != NULL) {
  		IOFree(mdt, mdt_size);
  	}
-@@ -6273,6 +6617,10 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -6273,6 +6650,10 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("wifi: no SMMU stream for WLAN, the radio stays off");
  		wifi_on = 0;
  	}
