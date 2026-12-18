@@ -407,6 +407,26 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Boot 103 (CI 50236287583, `wlanif=283`): as boot 102 plus DNS replies (UDP from
   port 53) dumped in hex on the radio thread and dropped.
 
+## Boots 103-104: the stop follows the first unicast data frames
+
+- Boot 103: the DNS reply is a normal 141-byte frame (IPv4 total length 127, UDP
+  53 -> our port, 3 answers for captive.apple.com, CNAME first). Dropped, the query
+  timed out, the system ran on for ~4 s (userland busy: identityservicesd created
+  utun2), then stopped.
+- Boot 104 (`wlanif=155`: only ARP and unicast to us reach the stack, DNS replies
+  delivered): ping ok, stop ~1.5 s later, with only an ARP reply and the ping reply
+  ever given to the stack.
+- Pattern in 97, 102, 103, 104: the stop comes a few seconds after the first
+  unicast data frames (ICMP, DNS) are sent; boot 96 never sent unicast data (ARP
+  never resolved) and did not stop. Guess: the WLAN firmware fails after unicast
+  traffic starts (e.g. the aggregation setup with the AP) and the radio thread's
+  next copy-engine register access stalls the bus. The early stops of boots 98-101
+  (multicast into the stack, before any unicast TX) do not fit this and may be a
+  second cause.
+- Boot 105 (CI 50239350575, `wlanif=514`): after DHCP only raw unicast ICMP echo
+  requests to the gateway (300, every 200 ms), nothing to the stack; TopazModem logs
+  unhandled WMI events and HTT messages and a radio heartbeat every second.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
