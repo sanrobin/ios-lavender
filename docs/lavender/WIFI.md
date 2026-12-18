@@ -522,6 +522,20 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   console-ramoops-0 should end with the last lines (and a panic, if there is one).
 - Boot 115 (CI 50279563380, `wlanif=3`): the stall again, with the wrapping pstore.
 
+## Boot 115: the "stall" is a panic: a bad rx mbuf
+
+- The wrapping pstore ends with:
+  `panic(cpu 1 caller ...): Failed mbuf validity check: mbuf ... len -14 type 1
+  flags 0x2 data ... rcvif en0 ifflags 0x8843` (then "handshake structure not
+  initialized": the panic path cannot show anything here, hence no panic on screen
+  or USB in boots 93-114).
+- Cause: wl_input built the mbuf with mbuf_allocpacket + mbuf_copyback and then
+  cut the Ethernet header from the *first* mbuf (`mbuf_len(m) - 14`); that mbuf
+  did not hold the frame (length 0), so it became -14. Frames that happened to land
+  in it (boot 97's ping reply) passed, which is why the stops looked random.
+- Boot 116 (CI 50282450027, `wlanif=3`): one packet-header mbuf with a 2 KB
+  cluster (mbuf_getpacket), the whole frame copied in, lengths set explicitly.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
