@@ -492,6 +492,15 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   address. Expect all 300 replies; then the stack test again (the hard stops of
   boots 98-104 were all with the stack, none since 105).
 
+## Boot 110: 300 of 300 raw pings answered
+
+- With ARP answered (4 replies sent), all 300 raw unicast pings got replies; 308 TX,
+  all completed ok; 356 MSDUs received; no stop, heartbeat 120 s, reboot command ok.
+  The radio data path (join, WPA2 keys, TX, RX incl. the in-order "offload"
+  indications) works on its own.
+- Boot 111 (same kernel, `wlanif=3`): frames into the iOS stack again, kernel DHCP,
+  en0 configured, ping, DNS, TCP checks through sockets.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
