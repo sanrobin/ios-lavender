@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,698 @@
+@@ -0,0 +1,699 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -72,6 +72,8 @@ new file mode 100644
 +static volatile uint32_t dh_yiaddr, dh_server, dh_mask, dh_router, dh_dns, dh_lease;
 +
 +/* ---------------------------------------------------------------- ifnet */
++
++static void wl_frame_log(const char *dir, uint32_t n, const uint8_t *f, size_t len);
 +
 +static errno_t
 +wl_output(ifnet_t ifp, mbuf_t m)
@@ -133,7 +135,6 @@ new file mode 100644
 +static uint32_t wl_rx_logged;
 +
 +static void wl_input(const uint8_t *frame, size_t length);
-+static void wl_frame_log(const char *dir, uint32_t n, const uint8_t *f, size_t len);
 +
 +/* radio thread */
 +static void
