@@ -548,6 +548,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   of the kernel), WPA3-SAE, the real MAC from persist, no SSID/passphrase in
   boot-args.
 
+## Boot 117: iOS does not configure en0 by itself
+
+- `wlanif=1` (frames to the stack, no kernel DHCP): no panic, ran to the reboot
+  command, but **iOS sent nothing at all on en0** (no DHCP, no mDNS); configd and
+  mDNSResponder were running.
+- Reason (expected): configd's InterfaceNamer/IPMonitor and SCNetworkInterface
+  find interfaces through IOKit (IONetworkInterface objects with BSD names). en0 is a
+  bare ifnet with no IOKit object, and this kernel has no IONetworkingFamily.
+- Next: stage Apple's open-source IONetworkingFamily into the kernel (as hfs was in
+  0026) and put an IOEthernetController + IOEthernetInterface over
+  topaz_wlan_transmit/rx hook, so configd sees an Ethernet interface and runs DHCP
+  itself.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
