@@ -1,0 +1,307 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0202: LCD backlight through the PM660L WLED (sweetwled=1); display off turns the backlight off
+
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7928f98..7b85726 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_wlan.c			standard
++bsd/dev/lavender_wled.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/lavender_wled.c b/bsd/dev/lavender_wled.c
+new file mode 100644
+index 0000000..e1b5b1c
+--- /dev/null
++++ b/bsd/dev/lavender_wled.c
+@@ -0,0 +1,198 @@
++/*
++ * lavender: LCD backlight through the PM660L WLED (SPMI slave 3, control
++ * 0xd800, sink 0xd900, strings 0 and 1, 12-bit level, as in the stock DT
++ * "qcom,qpnp-wled" node). The bootloader leaves the WLED enabled at its boot
++ * level; this file only changes the per-string brightness and latches it.
++ *
++ * Writes are limited to the sink's brightness registers (0x57/0x58 + 0x10 * n)
++ * and its sync register (0x47), only with boot-arg sweetwled=1, and only if
++ * the apps EE owns the sink peripheral. Everything else is read only.
++ *
++ * SPMI PMIC arbiter (SDM660): core 0x800f000 (ppid -> apid table at 0x800),
++ * config 0x800a000 (owner table at 0x700), per-apid channels every 0x8000 in
++ * chnls 0x8400000 (writes, EE 0) and obsrvr 0x9400000 (reads).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <IOKit/IOLocks.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++int lavender_wled_init(void);
++int lavender_wled_set(uint32_t level);
++
++#define WL_CORE_PA      0x0800f000u
++#define WL_CNFG_PA      0x0800a000u
++#define WL_CHNLS_PA     0x08400000u
++#define WL_OBS_PA       0x09400000u
++#define WL_SID          3u
++#define WL_SINK         0xd9u           /* peripheral 0xd900 */
++#define WL_CTRL         0xd8u           /* peripheral 0xd800 */
++#define WL_SYNC         0x47u
++#define WL_BRIGHT(n)    (0x57u + 0x10u * (n))
++#define WL_MOD_EN(n)    (0x50u + 0x10u * (n))
++#define WL_STRINGS      2u
++#define WL_MAX          0xfffu
++
++struct wl_chan {
++	vm_offset_t obs, wr;
++	unsigned apid, owner;
++};
++
++static struct wl_chan wl_sink, wl_ctrl;
++static IOLock *wl_lock;
++static bool wl_ready, wl_tried;
++static uint32_t wl_level = ~0u, wl_sets;
++
++static int
++wl_open(vm_offset_t core, vm_offset_t cnfg, unsigned periph, struct wl_chan *c)
++{
++	uint32_t ppid = (WL_SID << 8) | periph;
++	for (unsigned i = 0; i < 512; i++) {
++		uint32_t v = *(volatile uint32_t *)(core + 0x800 + 4 * i);
++		if (v && ((v >> 8) & 0xfff) == ppid) {
++			c->apid = i;
++			c->owner = *(volatile uint32_t *)(cnfg + 0x700 + 4 * i) & 7u;
++			c->obs = ml_io_map(WL_OBS_PA + 0x8000u * i, 0x1000);
++			c->wr = ml_io_map(WL_CHNLS_PA + 0x8000u * i, 0x1000);
++			return c->obs && c->wr ? 0 : ENOMEM;
++		}
++	}
++	return ENOENT;
++}
++
++static int
++wl_wait(vm_offset_t ch)
++{
++	for (unsigned i = 0; i < 1000; i++) {
++		uint32_t st = *(volatile uint32_t *)(ch + 0x08);
++		if (st & 1u) {
++			return (st & 0x0eu) ? EIO : 0;      /* failure, denied, dropped */
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++wl_read(struct wl_chan *c, unsigned reg, uint8_t *out)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->obs + 0x00) = (1u << 27) | ((reg & 0xffu) << 4);   /* EXT_READL, 1 byte */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	int e = wl_wait(c->obs);
++	if (!e) {
++		*out = (uint8_t)*(volatile uint32_t *)(c->obs + 0x18);
++	}
++	return e;
++}
++
++static int
++wl_write(struct wl_chan *c, unsigned reg, uint8_t val)
++{
++	*(volatile uint32_t *)(c->wr + 0x10) = val;                                  /* WDATA0 */
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->wr + 0x00) = (0u << 27) | ((reg & 0xffu) << 4);    /* EXT_WRITEL, 1 byte */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	return wl_wait(c->wr);
++}
++
++int
++lavender_wled_init(void)
++{
++	if (wl_tried) {
++		return wl_ready ? 0 : -1;
++	}
++	wl_tried = true;
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("sweetwled", &on, sizeof(on));
++	vm_offset_t core = ml_io_map(WL_CORE_PA, 0x1000);
++	vm_offset_t cnfg = ml_io_map(WL_CNFG_PA, 0x1000);
++	wl_lock = IOLockAlloc();
++	if (!core || !cnfg || !wl_lock) {
++		printf("SWEET WLED: mapping failed\n");
++		return -1;
++	}
++	int e1 = wl_open(core, cnfg, WL_CTRL, &wl_ctrl);
++	int e2 = wl_open(core, cnfg, WL_SINK, &wl_sink);
++	printf("SWEET WLED: arb %#x, ctrl apid %u owner %u (%d), sink apid %u owner %u (%d), sweetwled=%u\n",
++	    *(volatile uint32_t *)core, wl_ctrl.apid, wl_ctrl.owner, e1, wl_sink.apid, wl_sink.owner, e2, on);
++	if (e1 || e2) {
++		return -1;
++	}
++	static const uint8_t creg[] = { 0x04, 0x05, 0x08, 0x46, 0x49, 0x4c, 0x4d, 0x4e };
++	static const uint8_t sreg[] = { 0x04, 0x05, 0x46, 0x47, 0x40, 0x41, 0x50, 0x52, 0x56, 0x57, 0x58,
++		                        0x60, 0x62, 0x66, 0x67, 0x68 };
++	uint8_t v[sizeof(sreg)];
++	int e = 0;
++	for (unsigned i = 0; i < sizeof(creg); i++) {
++		e |= wl_read(&wl_ctrl, creg[i], &v[i]);
++	}
++	printf("SWEET WLED: ctrl type %02x sub %02x st %02x en %02x | %02x %02x %02x %02x (read %d)\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], e);
++	e = 0;
++	for (unsigned i = 0; i < sizeof(sreg); i++) {
++		e |= wl_read(&wl_sink, sreg[i], &v[i]);
++	}
++	printf("SWEET WLED: sink type %02x sub %02x cur_sink %02x sync %02x | 40/41 %02x %02x | "
++	    "str0 en %02x fs %02x cabc %02x level %#x | str1 en %02x fs %02x cabc %02x level %#x (read %d)\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], (v[10] << 8) | v[9],
++	    v[11], v[12], v[13], (v[15] << 8) | v[14], e);
++	if (e || !on) {
++		return -1;
++	}
++	if (wl_sink.owner != 0) {
++		printf("SWEET WLED: sink not owned by the apps EE: read only\n");
++		return -1;
++	}
++	if ((v[10] & 0xf0) || (v[15] & 0xf0)) {
++		printf("SWEET WLED: brightness registers do not look 12-bit: read only\n");
++		return -1;
++	}
++	wl_level = (v[10] << 8) | v[9];
++	wl_ready = true;
++	printf("SWEET WLED: brightness control on (boot level %#x)\n", wl_level);
++	return 0;
++}
++
++/* 0 (dark) .. 0xfff (full-scale current). Thread context. */
++int
++lavender_wled_set(uint32_t level)
++{
++	if (!wl_ready) {
++		return -1;
++	}
++	if (level > WL_MAX) {
++		level = WL_MAX;
++	}
++	IOLockLock(wl_lock);
++	int e = 0;
++	if (level != wl_level) {
++		for (unsigned n = 0; n < WL_STRINGS && !e; n++) {
++			e = wl_write(&wl_sink, WL_BRIGHT(n), (uint8_t)level) |
++			    wl_write(&wl_sink, WL_BRIGHT(n) + 1, (uint8_t)(level >> 8));
++		}
++		/* latch the new level on either edge of the string sync bits */
++		e = e ? e : (wl_write(&wl_sink, WL_SYNC, 0x00) | wl_write(&wl_sink, WL_SYNC, 0x03) |
++		    wl_write(&wl_sink, WL_SYNC, 0x00));
++		if (!e) {
++			wl_level = level;
++		}
++	}
++	uint8_t lo = 0, hi = 0;
++	bool log = wl_sets++ < 12 || e;
++	if (log) {
++		(void)wl_read(&wl_sink, WL_BRIGHT(0), &lo);
++		(void)wl_read(&wl_sink, WL_BRIGHT(0) + 1, &hi);
++	}
++	IOLockUnlock(wl_lock);
++	if (log) {
++		printf("SWEET WLED: level %#x: %s, reads back %#x\n", level, e ? "WRITE ERROR" : "ok", (hi << 8) | lo);
++	}
++	return e ? -1 : 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f68aefd..a63ca0a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -42,6 +42,8 @@ extern "C" void (*sweet_console_show_hook)(void);
+ extern "C" void topaz_modem_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
++extern "C" int lavender_wled_init(void);             /* bsd/dev/lavender_wled.c (0202, boot-arg sweetwled=1) */
++extern "C" int lavender_wled_set(uint32_t level);    /* 0..0xfff */
+ 
+ /*
+  * lavender (0165): Silver helpers. The loader keeps the four Silver cores
+@@ -224,6 +226,7 @@ public:
+ 	IOLock       *fBlLock;
+ 	uint32_t      fBlLevel;       /* panel DBV 1..0x7ff, kept while the display is off */
+ 	uint32_t      fBlSent;        /* last level sent to the panel */
++	bool          fWled;          /* lavender: backlight through the PM660L WLED (0202) */
+ 	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
+ 	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
+ 	bool          dsiDcsLong(const uint8_t *payload, uint32_t len);
+@@ -365,6 +368,7 @@ AppleCLCD::start(IOService *provider)
+ 		fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
+ 	} else {
+ 		IOLog("SWEET FB: no-mdp: copy into the boot framebuffer only\n");
++		fWled = lavender_wled_init() == 0;
+ 	}
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+@@ -373,8 +377,12 @@ AppleCLCD::start(IOService *provider)
+ 	fBlLevel = 0x133;                       /* panel init level (stock DT) */
+ 	fBlSent = ~0u;
+ 	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+-	if (fDsi != NULL) {
+-		IOLog("SWEET FB: DSI0 ctrl %#x, brightness via DCS 0x51\n", *(volatile uint32_t *)(fDsi + 0x004));
++	if (fDsi != NULL || fWled) {
++		if (fDsi != NULL) {
++			IOLog("SWEET FB: DSI0 ctrl %#x, brightness via DCS 0x51\n", *(volatile uint32_t *)(fDsi + 0x004));
++		} else {
++			IOLog("SWEET FB: brightness via the PM660L WLED\n");
++		}
+ 		setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+ 		/*
+ 		 * Off unless sweetbl=1: with a backlight service CoreBrightness also
+@@ -724,6 +732,13 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ void
+ AppleCLCD::setPanelOn(bool on)
+ {
++	if (fWled) {
++		if (!on) {
++			(void)lavender_wled_set(0);     /* LCD: backlight off; on restores the level */
++		}
++		IOLog("SWEET FB: panel display %s (WLED)\n", on ? "on" : "off");
++		return;
++	}
+ 	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiSend(hdr, NULL, 0);
+@@ -734,6 +749,10 @@ AppleCLCD::setPanelOn(bool on)
+ void
+ AppleCLCD::setPanelLevel(uint32_t level)
+ {
++	if (fWled) {
++		(void)lavender_wled_set((level * 0xfffu) / 0x7ffu);   /* DBV 1..0x7ff -> WLED 12 bit */
++		return;
++	}
+ 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiDcsLong(cmd, sizeof(cmd));
+@@ -755,7 +774,7 @@ AppleCLCD::setProperties(OSObject *properties)
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("iomfb", d);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
+-	if (n == NULL || fDsi == NULL) {
++	if (n == NULL || (fDsi == NULL && !fWled)) {
+ 		return kIOReturnUnsupported;
+ 	}
+ 	uint64_t v = n->unsigned64BitValue();
+@@ -1378,7 +1397,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			}
+ 			uint32_t level = fFB->fBlLevel;
+ 			IOLockUnlock(fFB->fLock);
+-			if (changed && fFB->fDsi != NULL) {
++			if (changed && (fFB->fDsi != NULL || fFB->fWled)) {
+ 				if (off) {
+ 					fFB->setPanelOn(false);
+ 				} else {
