@@ -304,6 +304,23 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   topaz_wlan_transmit and the RX path), then DHCP from iOS; and stop the periodic
   scans while joined. WPA3-SAE-only networks still need SAE.
 
+## Boot 93 (CI 50216097107): en0 (patch 0200), reset after association
+
+- New `bsd/dev/sweet_wlan.c`: an Ethernet ifnet `en0` over topaz_wlan_transmit /
+  topaz_wlan_rx_hook / topaz_wlan_link_hook, a DHCP client on raw frames, the
+  address via SIOCAIFADDR, the default route via a routing socket, then a ping of
+  the gateway, a DNS query (captive.apple.com) and a TCP connect to port 80.
+  Periodic scans stop once joined.
+- "en0 attached, inet plumb err 0" at radio ready. The join started, auth 0,
+  assoc 0 (AID 5), "waiting for the 4-way handshake", then the phone reset to
+  recovery within about a second: no panic in pstore, the SD log was not flushed,
+  and the live log ends there. The handshake lines from boot 92 did not appear (they
+  may have been lost in the USB log).
+- Boot 94 (CI 50219416626): the link hook only sets a flag (IFF_UP is set on the
+  en0 thread), frames go to the stack only after that, and each step logs and then
+  waits 1.5 s so the live log shows which step resets the phone. Boot-arg
+  `wlanif=` (bit 0 hand frames to the stack, bit 1 DHCP) to switch parts off.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
