@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,669 @@
+@@ -0,0 +1,698 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -81,6 +81,11 @@ new file mode 100644
 +	bool ok = false;
 +	if (wl_link && len >= 14 && len <= sizeof(buf) && mbuf_copydata(m, 0, len, buf) == 0) {
 +		ok = topaz_wlan_transmit(buf, len);     /* copies into its queue */
++		static uint32_t txn;
++		if (txn < 80) {
++			txn++;
++			wl_frame_log(ok ? "tx" : "tx (dropped)", txn, buf, len);
++		}
 +	}
 +	mbuf_freem(m);
 +	if (ok) {
@@ -128,6 +133,7 @@ new file mode 100644
 +static uint32_t wl_rx_logged;
 +
 +static void wl_input(const uint8_t *frame, size_t length);
++static void wl_frame_log(const char *dir, uint32_t n, const uint8_t *f, size_t len);
 +
 +/* radio thread */
 +static void
@@ -163,6 +169,25 @@ new file mode 100644
 +	}
 +}
 +
++/* one line per frame: type, IP protocol, ports (the first 80 each way are logged) */
++static void
++wl_frame_log(const char *dir, uint32_t n, const uint8_t *f, size_t len)
++{
++	unsigned type = (unsigned)(f[12] << 8 | f[13]), proto = 0, sp = 0, dp = 0, frag = 0;
++	if (type == 0x0800 && len >= 34) {
++		const uint8_t *ip = f + 14;
++		size_t ihl = (size_t)(ip[0] & 15) * 4;
++		proto = ip[9];
++		frag = (unsigned)((ip[6] << 8 | ip[7]) & 0x3fff);
++		if ((proto == 6 || proto == 17) && len >= 14 + ihl + 4) {
++			sp = (unsigned)(ip[ihl] << 8 | ip[ihl + 1]);
++			dp = (unsigned)(ip[ihl + 2] << 8 | ip[ihl + 3]);
++		}
++	}
++	WL_LOG("%s %u: %u bytes, type %04x, to %02x:..%02x, from ..%02x, proto %u, ports %u -> %u, frag %x", dir, n,
++	    (unsigned)len, type, f[0], f[5], f[11], proto, sp, dp, frag);
++}
++
 +/* rx thread: drain the queue into the stack */
 +static void
 +wl_rx_drain(void)
@@ -175,13 +200,15 @@ new file mode 100644
 +		memcpy(one, rxq[i].d, len);
 +		rxq_head++;
 +		lck_spin_unlock(rxq_lock);
-+		if (wl_rx_logged < 6) {
++		if (wl_rx_logged < 80) {
 +			wl_rx_logged++;
-+			WL_LOG("rx %u to the stack: %u bytes, type %02x%02x, to %02x:..%02x", wl_rx_logged, (unsigned)len,
-+			    one[12], one[13], one[0], one[5]);
-+			delay(300 * 1000);
++			wl_frame_log("rx", wl_rx_logged, one, len);
 +		}
 +		wl_input(one, len);
++		if (wl_rx_logged <= 80) {
++			WL_LOG("rx %u: ifnet_input returned", wl_rx_logged);
++			delay(100 * 1000);
++		}
 +	}
 +}
 +
@@ -471,12 +498,14 @@ new file mode 100644
 +	msg.msg_iovlen = 1;
 +	size_t n = 0;
 +	err = sock_send(so, &msg, 0, &n);
++	WL_LOG("query proto %d port %u: sent err %d", proto, port, err);
 +	if (err == 0) {
 +		struct iovec riov = { r, rmax };
 +		bzero(&msg, sizeof(msg));
 +		msg.msg_iov = &riov;
 +		msg.msg_iovlen = 1;
 +		err = sock_receive(so, &msg, 0, rlen);
++		WL_LOG("query proto %d port %u: receive err %d, %u bytes", proto, port, err, (unsigned)*rlen);
 +	}
 +	sock_close(so);
 +	return err;
