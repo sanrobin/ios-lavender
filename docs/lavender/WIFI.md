@@ -379,6 +379,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   sends them one at a time (as the USB driver does). Test bits in `wlanif`:
   8 no multicast in, 16 not our own echoed frames in, 32 no stack output.
 
+## Boots 99-100: the trigger is on the receive side
+
+- Boot 99 (queued output): the same immediate hang after "rx frames go to the stack".
+- Boot 100 (same kernel, `wlanif=35`: no stack output at all): the same hang. So
+  frames the stack sends are not the trigger; handing received frames to the stack
+  is (boot 96, the same code with that off, ran 240 s).
+- The SD log (flushed every 2 s) stops shortly after, and the phone reboots on its
+  own: a whole-system stop, likely a panic whose text is lost (pstore is garbled).
+- The pool at 0x96000000 is outside XNU's RAM (dram 0xa4000000-0x100000000), so
+  mbufs cannot overlap the DMA buffers.
+- Boot 101: same kernel, `debug=0xd sweetfb_noconsole=0` so a panic halts with its
+  text on the display (the owner photographs it).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
