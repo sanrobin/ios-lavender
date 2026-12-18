@@ -72,6 +72,7 @@
 - Boot 107: almost every MSDU was offload; the ath10k 7-byte header reads as length 0, so nothing decoded, DHCP never finished; no stop (120 s heartbeat). Boot 108 (CI 50250200392): offload buffer hex dumps, descriptor-layout fallback.
 - Boot 108: offload-flagged buffers are normal descriptor + native-wifi frames; decoded, DHCP works, but ping replies still stop after 41 (~10 s); no stop. Boot 109 (CI 50252484574): per-MSDU trace 36-135.
 - **Boot 109: RX path is fine; the replies stop because nothing answers the hotspot's ARP requests in the raw test (no stack).** Boot 110 (CI 50269326691): raw test answers ARP. Then retry with the stack (all hard stops were with the stack; none since 105).
+- **Boot 110: 300/300 raw pings answered, no stop: the radio data path works.** Boot 111 (same kernel 0199ac, wlanif=3): the iOS stack again.
 - **Handoff (2026-12-18 ~08:45): phone in recovery.** Next for Wi-Fi: an iOS-facing interface (IOEthernetController over topaz_wlan_transmit/RX, then DHCP from iOS); no periodic scans while joined; SAE for WPA3-only networks; MAC address from persist.
 - CI artifact downloads were very slow (~150 KB/s, gh run download hung twice): fetch the artifact zip with curl -C - (resumable) instead. It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
 - Haptics: untested (the test phone's motor is broken).
