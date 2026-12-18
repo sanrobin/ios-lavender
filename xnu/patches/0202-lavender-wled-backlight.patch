@@ -16,10 +16,10 @@ index 7928f98..7b85726 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/lavender_wled.c b/bsd/dev/lavender_wled.c
 new file mode 100644
-index 0000000..6715539
+index 0000000..302f883
 --- /dev/null
 +++ b/bsd/dev/lavender_wled.c
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,214 @@
 +/*
 + * lavender: LCD backlight through the PM660L WLED (SPMI slave 3, control
 + * 0xd800, sink 0xd900, strings 0 and 1, 12-bit level, as in the stock DT
@@ -113,8 +113,24 @@ index 0000000..6715539
 +	return e;
 +}
 +
++static int wl_write1(struct wl_chan *c, unsigned reg, uint8_t val);
++static uint32_t wl_retries;
++
++/* boot 122: 1 of ~200 slider writes came back with an error status; retry */
 +static int
 +wl_write(struct wl_chan *c, unsigned reg, uint8_t val)
++{
++	int e = wl_write1(c, reg, val);
++	for (unsigned t = 0; e == EIO && t < 3; t++) {
++		wl_retries++;
++		delay(10);
++		e = wl_write1(c, reg, val);
++	}
++	return e;
++}
++
++static int
++wl_write1(struct wl_chan *c, unsigned reg, uint8_t val)
 +{
 +	*(volatile uint32_t *)(c->wr + 0x10) = val;                                  /* WDATA0 */
 +	__asm__ volatile ("dmb oshst" ::: "memory");
@@ -213,13 +229,13 @@ index 0000000..6715539
 +	}
 +	IOLockUnlock(wl_lock);
 +	if (log) {
-+		printf("SWEET WLED: level %#x: %s, reads back %#x\n", level, e ? "WRITE ERROR" : "ok", (hi << 8) | lo);
++		printf("SWEET WLED: level %#x: %s, reads back %#x (retries %u)\n", level, e ? "WRITE ERROR" : "ok", (hi << 8) | lo, wl_retries);
 +	}
 +	return e ? -1 : 0;
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index f68aefd..58d0951 100644
+index f68aefd..cb1bab0 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -42,6 +42,8 @@ extern "C" void (*sweet_console_show_hook)(void);
@@ -368,7 +384,7 @@ index f68aefd..58d0951 100644
  			IOLog("SWEET BL: %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
  			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0);
  		}
-@@ -822,6 +879,20 @@ AppleARMBacklight::setProperties(OSObject *properties)
+@@ -822,6 +879,28 @@ AppleARMBacklight::setProperties(OSObject *properties)
  	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
  	sweet_bl_log("backlight", d);
  	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
@@ -376,6 +392,14 @@ index f68aefd..58d0951 100644
 +	OSNumber *dbv = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
 +	OSNumber *mn = d ? OSDynamicCast(OSNumber, d->getObject("BrightnessMilliNits")) : NULL;
 +	OSNumber *conv = NULL;
++	/* boot 121: CoreBrightness first sets brightness-nits 0, then the real level: skip that one */
++	static bool sawLevel;
++	if (n != NULL && n->unsigned64BitValue() == 0 && !sawLevel) {
++		n = NULL;
++	}
++	if (dbv != NULL || mn != NULL || n != NULL) {
++		sawLevel = true;
++	}
 +	if (n == NULL && (dbv != NULL || mn != NULL)) {
 +		uint64_t nits = mn != NULL ? mn->unsigned64BitValue() / 1000 :
 +		    (dbv->unsigned64BitValue() * SWEET_FB_MAX_NITS) / 0x7ff;
@@ -389,7 +413,7 @@ index f68aefd..58d0951 100644
  	if (n != NULL && fFB != NULL) {
  		OSDictionary *m = OSDictionary::withCapacity(1);
  		/* same 16.16 nits scale as IOMFBBrightnessLevel */
-@@ -836,6 +907,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+@@ -836,6 +915,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
  		m->release();
  		setProperty("brightness-nits", n);
  	}
@@ -397,7 +421,7 @@ index f68aefd..58d0951 100644
  	return kIOReturnSuccess;
  }
  
-@@ -1378,7 +1450,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1378,7 +1458,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			}
  			uint32_t level = fFB->fBlLevel;
  			IOLockUnlock(fFB->fLock);
