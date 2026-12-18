@@ -1,0 +1,27 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0203: start the process sampler (sweetsample) for the SD root
+
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index b01fbce..981a875 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1331,12 +1331,19 @@ sdlog_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/*
++ * 0203: the process sampler (bsd/dev/sweet_sample.c, boot-arg sweetsample)
++ * was only started by the UFS root driver; start it for the SD root too.
++ */
++extern void sweet_sample_start(void);
++
+ static void
+ sdlog_start(void)
+ {
+ 	uint32_t on = 1;
+ 	thread_t thread;
+ 
++	sweet_sample_start();
+ 	PE_parse_boot_argn("sdlog", &on, sizeof(on));
+ 	sdlog.secs = 2;
+ 	PE_parse_boot_argn("sdlogsecs", &sdlog.secs, sizeof(sdlog.secs));
