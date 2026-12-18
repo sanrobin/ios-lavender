@@ -137,7 +137,7 @@ index 75f9e96..b01fbce 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
-index 821c3a5..a822e30 100644
+index 821c3a5..d2f3294 100644
 --- a/iokit/Kernel/arm/TopazModem.cpp
 +++ b/iokit/Kernel/arm/TopazModem.cpp
 @@ -12,6 +12,12 @@
@@ -363,7 +363,7 @@ index 821c3a5..a822e30 100644
  	e = (uint8_t *)p + sizeof(*p);
  	end = (uint8_t *)p + p->free_uncached;
  	while (e + sizeof(struct smem_priv_entry) <= end) {
-@@ -411,6 +514,9 @@ static void wlfw_arrive(uint32_t node, uint32_t port);
+@@ -411,7 +514,11 @@ static void wlfw_arrive(uint32_t node, uint32_t port);
  static bool wifi_enabled(void);
  static bool ce_start(void);
  static void radio_poll(unsigned ms);
@@ -371,9 +371,11 @@ index 821c3a5..a822e30 100644
 +extern "C" void sweet_wlan_attach(void);
 +static const uint8_t *w_find_ie(const uint8_t *ies, uint32_t len, uint8_t id);
  static void w_rx_native(const uint8_t *f, uint32_t len);
++static void w_rx_80211(const uint8_t *f, uint32_t len);
  static void htt_tx_compl(const uint8_t *p, uint32_t len);
  static void w_assoc_mgmt_rx(const uint8_t *f, uint32_t len);
-@@ -428,7 +534,7 @@ extern "C" void read_random(void *buffer, unsigned int numBytes);
+ static void w_join_event(uint32_t id, const uint8_t *t, uint32_t len);
+@@ -428,7 +535,7 @@ extern "C" void read_random(void *buffer, unsigned int numBytes);
  #define SMEM_GLINK_FIFO_TX  479
  #define SMEM_GLINK_FIFO_RX  480
  #define GLINK_TX_SIZE       0x4000u
@@ -382,7 +384,7 @@ index 821c3a5..a822e30 100644
  #define GLINK_FEATURES      1                   /* INTENT_REUSE */
  
  #define CMD_VERSION         0
-@@ -985,6 +1091,9 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+@@ -985,6 +1092,9 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
  			q_announced = true;
  		}
  	}
@@ -392,7 +394,7 @@ index 821c3a5..a822e30 100644
  	/* nobody opened IPCRTR after 2 s: open it from our side */
  	if (ms >= 2000 && !g_open_sent && g_rx != NULL) {
  		LOG("t=%u ms: modem did not open IPCRTR, opening it", ms);
-@@ -1018,1328 +1127,993 @@ glink_summary(void)
+@@ -1018,1328 +1128,993 @@ glink_summary(void)
  #define PORT_PDM            0x4001
  #define PORT_TFTP           0x4002
  #define PORT_RMTFS          0x4003
@@ -2701,7 +2703,7 @@ index 821c3a5..a822e30 100644
  };
  
  static int
-@@ -2869,7 +2643,8 @@ tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
+@@ -2869,7 +2644,8 @@ tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
  }
  
  /* rmtfs */
@@ -2711,7 +2713,7 @@ index 821c3a5..a822e30 100644
  #define VMID_HLOS           3
  #define VMID_MSS_MSA        15
  #define VMID_NAV            0x2B
-@@ -2885,6 +2660,9 @@ static uint64_t rmtfs_pa;
+@@ -2885,6 +2661,9 @@ static uint64_t rmtfs_pa;
  static uint8_t *rmtfs_va;
  static unsigned rmtfs_reads, rmtfs_writes, rmtfs_err;
  
@@ -2721,7 +2723,7 @@ index 821c3a5..a822e30 100644
  /* hyp_assign_phys (SCM 0x0C/0x16): from HLOS to the given VMIDs, read-write */
  static uint64_t
  scm_assign(uint64_t addr, uint64_t size, const uint32_t *vmids, unsigned count)
-@@ -2990,12 +2768,22 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -2990,12 +2769,22 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  	}
  	case 4: {                                   /* ALLOC_BUFF */
  		if (rmtfs_pa == 0) {
@@ -2747,7 +2749,7 @@ index 821c3a5..a822e30 100644
  			}
  		}
  		LOG("t=%u ms: rmtfs: alloc for caller %u -> %llx", g_ms, caller, rmtfs_pa);
-@@ -3043,7 +2831,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
+@@ -3043,7 +2832,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
  #define WLFW_MSA_INFO       0x2D
  #define WLFW_MSA_READY      0x2E
  #define WLFW_HOST_CAP       0x34
@@ -2756,7 +2758,7 @@ index 821c3a5..a822e30 100644
  #define WLFW_MSA_SIZE       0x00100000u
  #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
  #define WLFW_SEG            6144                /* QMI_WLFW_MAX_DATA_SIZE_V01 */
-@@ -3171,7 +2959,13 @@ static void
+@@ -3171,7 +2960,13 @@ static void
  w_start_bdf(void)
  {
  	char name[40];
@@ -2771,7 +2773,7 @@ index 821c3a5..a822e30 100644
  		return;
  	}
  	w_bdf_started = true;
-@@ -3394,14 +3188,22 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3394,14 +3189,22 @@ wlfw_rx(const uint8_t *d, uint32_t len)
  			}
  		}
  		w_cap_done = true;
@@ -2796,7 +2798,7 @@ index 821c3a5..a822e30 100644
  		if (w_bdf_off < w_bdf_len) {
  			w_bdf_segment();
  		} else {
-@@ -3456,11 +3258,11 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+@@ -3456,11 +3259,11 @@ wlfw_rx(const uint8_t *d, uint32_t len)
   *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
   *    each BSS seen is logged once, its BSSID masked.
   */
@@ -2812,7 +2814,7 @@ index 821c3a5..a822e30 100644
  #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
  #define CB_CLONE_SCTLR      0x000000e0u         /* CFCFG|CFIE|CFRE, M=0: no translation */
  
-@@ -3486,9 +3288,63 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
+@@ -3486,9 +3289,63 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
  	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
  }
  
@@ -2876,7 +2878,7 @@ index 821c3a5..a822e30 100644
  	volatile uint8_t *s = (volatile uint8_t *)ml_io_map(SMMU_PA, SMMU_SIZE);
  	if (s == NULL) {
  		LOG("smmu: map failed");
-@@ -3501,9 +3357,15 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3501,9 +3358,15 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  	uint64_t used = 0;
  
  	LOG("smmu: sCR0 %08x ID0 %08x ID1 %08x: %u SMRs, %u CBs, page %x x%u", cr0, id0, id1, nsmr, ncb, psize, npage);
@@ -2892,7 +2894,7 @@ index 821c3a5..a822e30 100644
  		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
  			slot = i;                           /* already there: reuse */
  		} else if ((smr >> 31) == 0 && slot == ~0u) {
-@@ -3513,6 +3375,13 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3513,6 +3376,13 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  			used |= 1ull << (s2cr & 0x3F);
  		}
  	}
@@ -2906,7 +2908,7 @@ index 821c3a5..a822e30 100644
  	for (uint32_t i = 4; i < ncb && i < 64; i++) {  /* keep clear of the loader's cb0..3 */
  		if ((used & (1ull << i)) == 0) {
  			cb = i;
-@@ -3524,36 +3393,42 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+@@ -3524,36 +3394,42 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  		return false;
  	}
  	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
@@ -2968,7 +2970,7 @@ index 821c3a5..a822e30 100644
  #define SR_BASE_LO          0x00
  #define SR_BASE_HI          0x04
  #define SR_SIZE             0x08
-@@ -4291,6 +4166,7 @@ static uint64_t htt_ring_pa, htt_idx_pa, htt_bank_pa, htt_buf_pa;
+@@ -4291,6 +4167,7 @@ static uint64_t htt_ring_pa, htt_idx_pa, htt_bank_pa, htt_buf_pa;
  static volatile uint64_t *htt_ring;
  static volatile uint32_t *htt_idx;
  static uint32_t htt_alloc, htt_state, htt_msgs, htt_msdus, htt_req_ms;
@@ -2976,7 +2978,7 @@ index 821c3a5..a822e30 100644
  
  static bool htt_send(const void *d, uint32_t len) { return htt_eid != 0xFF && htc_send(htt_eid, d, len); }
  
-@@ -4413,17 +4289,43 @@ htt_rx(const uint8_t *p, uint32_t len)
+@@ -4413,21 +4290,65 @@ htt_rx(const uint8_t *p, uint32_t len)
  		htt_tx_compl(p, len);
  		return;
  	}
@@ -3022,7 +3024,30 @@ index 821c3a5..a822e30 100644
  			htt_msdus++;
  			uint16_t mlen;
  			memcpy(&mlen, d + 8, 2);
-@@ -4567,6 +4469,37 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
+-			if (mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
++			if (p[1] & 1) {
++				/*
++				 * offload (ath10k htt_rx_h_rx_offload): no rx descriptor; struct
++				 * htt_rx_offload_msdu { le16 msdu_len, le16 peer_id, u8 vdev_id, tid,
++				 * fw_desc } (7 bytes), then the decrypted 802.11 frame. Boot 106: after
++				 * ~10 s of traffic most frames (the ping replies too) came this way.
++				 */
++				const uint8_t *b = htt_buf + (pa - htt_buf_pa);
++				uint16_t ol;
++				memcpy(&ol, b, 2);
++				static unsigned olog;
++				if (olog++ < 6) {
++					LOG("t=%u ms: htt: offload msdu len %u (desc len %u) peer %02x%02x vdev %u tid %u: fc %02x %02x", g_ms, ol,
++					    mlen, b[3], b[2], b[4], b[5], b[7], b[8]);
++				}
++				if (ol >= 24 && ol <= HTT_BUF_SIZE - 7) {
++					w_rx_80211(b + 7, ol);
++				}
++			} else if (mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
+ 				w_rx_native(htt_buf + (pa - htt_buf_pa) + 4 * OFF_MSDU_PAYLOAD, mlen);
+ 			}
+ 			htt_post(pa);                       /* recycle the same buffer */
+@@ -4567,6 +4488,37 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
  	}
  	LOG("t=%u ms: net %2u: %02x:%02x:%02x:**:**:** ch %3u %4d dBm '%s'", g_ms, nbss, b->bssid[0], b->bssid[1],
  	    b->bssid[2], b->chan, b->rssi, b->ssid);
@@ -3060,7 +3085,7 @@ index 821c3a5..a822e30 100644
  }
  
  /* ---------------- the radio for the rest of the kernel (sys-independent C API) */
-@@ -5075,6 +5008,9 @@ htt_tx_compl(const uint8_t *p, uint32_t len)
+@@ -5075,6 +5027,9 @@ htt_tx_compl(const uint8_t *p, uint32_t len)
  		}
  	}
  	tx_done += n;
@@ -3070,7 +3095,7 @@ index 821c3a5..a822e30 100644
  	if (st != 0) {
  		tx_fail += n;
  		if (tx_fail <= 4) {
-@@ -5307,7 +5243,19 @@ w_tx_ether(const uint8_t *e, size_t len, bool clear)
+@@ -5307,7 +5262,19 @@ w_tx_ether(const uint8_t *e, size_t len, bool clear)
  	}
  	bzero(f, 24);
  	f[0] = 0x08;                                /* data */
@@ -3091,7 +3116,7 @@ index 821c3a5..a822e30 100644
  	memcpy(f + 4, s_bssid, 6);                  /* addr1: the AP */
  	memcpy(f + 10, our_mac, 6);                 /* addr2: us */
  	memcpy(f + 16, e, 6);                       /* addr3: the destination */
-@@ -5478,7 +5426,9 @@ w_join_end(int result)
+@@ -5478,7 +5445,9 @@ w_join_end(int result)
  	} else {
  		s_state = S_UP;
  		LOG("t=%u ms: *** joined %.*s ***", g_ms, (int)s_ssid_len, s_ssid);
@@ -3101,7 +3126,47 @@ index 821c3a5..a822e30 100644
  	}
  	bzero(s_pmk, sizeof(s_pmk));
  	s_result = result;
-@@ -5819,7 +5769,15 @@ w_tx_pump(void)
+@@ -5665,14 +5634,38 @@ w_join_poll(void)
+ }
+ 
+ /* a received data frame (native wifi, from the HTT rx ring) */
++static void w_rx_hdr(const uint8_t *f, uint32_t len, uint32_t hl);
++
+ static void
+ w_rx_native(const uint8_t *f, uint32_t len)
+ {
+-	uint8_t e[14 + 1600];
+ 	if (len < 24 + 8 || (f[0] & 0x0C) != 0x08) {
+ 		return;                                 /* data frames only */
+ 	}
++	w_rx_hdr(f, len, ((f[1] & 3) == 3) ? 30 : 24);
++}
++
++/* a full 802.11 data frame (offload path): the QoS control and HT control are still in it */
++static void
++w_rx_80211(const uint8_t *f, uint32_t len)
++{
++	if (len < 24 + 8 || (f[0] & 0x0C) != 0x08) {
++		return;
++	}
+ 	uint32_t hl = ((f[1] & 3) == 3) ? 30 : 24;
++	if (f[0] & 0x80) {
++		hl += 2;                                /* QoS data: QoS control */
++		if (f[1] & 0x80) {
++			hl += 4;                            /* +HTC */
++		}
++	}
++	w_rx_hdr(f, len, hl);
++}
++
++static void
++w_rx_hdr(const uint8_t *f, uint32_t len, uint32_t hl)
++{
++	uint8_t e[14 + 1600];
+ 	const uint8_t *da = f + 4, *sa = (f[1] & 2) ? f + 16 : f + 10;   /* from DS: addr3 is the source */
+ 	const uint8_t *llc = f + hl;
+ 	if (len < hl + 8 || llc[0] != 0xAA || llc[1] != 0xAA || llc[2] != 0x03) {
+@@ -5819,7 +5812,15 @@ w_tx_pump(void)
  		len = etxq[i].len;
  		memcpy(one, etxq[i].d, len);
  		IOSimpleLockUnlock(etxq_lock);
@@ -3118,7 +3183,7 @@ index 821c3a5..a822e30 100644
  			if (s_state != S_UP) {
  				IOSimpleLockLock(etxq_lock);
  				etxq_head = etxq_tail;          /* not joined: drop them */
-@@ -5888,9 +5846,14 @@ wmi_rx(const uint8_t *d, uint32_t len)
+@@ -5888,9 +5889,14 @@ wmi_rx(const uint8_t *d, uint32_t len)
  	case 0x6001:                                /* PEER_STA_KICKOUT */
  		w_join_event(id, d + 4, len - 4);
  		break;
@@ -3134,7 +3199,7 @@ index 821c3a5..a822e30 100644
  }
  
  /* from the watch loop */
-@@ -5913,6 +5876,8 @@ radio_poll(unsigned ms)
+@@ -5913,6 +5919,8 @@ radio_poll(unsigned ms)
  		}
  		api_ready = true;
  		LOG("t=%u ms: wlan: radio ready for the rest of the kernel", g_ms);
@@ -3143,7 +3208,7 @@ index 821c3a5..a822e30 100644
  		if (topaz_wlan_ready_hook != NULL) {
  			topaz_wlan_ready_hook();
  		}
-@@ -5920,6 +5885,26 @@ radio_poll(unsigned ms)
+@@ -5920,6 +5928,26 @@ radio_poll(unsigned ms)
  	if (api_ready) {
  		w_join_poll();
  		w_tx_pump();
@@ -3170,7 +3235,7 @@ index 821c3a5..a822e30 100644
  	}
  	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP)) {
  		api_scan_asked = false;
-@@ -5929,6 +5914,10 @@ radio_poll(unsigned ms)
+@@ -5929,6 +5957,10 @@ radio_poll(unsigned ms)
  			api_scans_done++;
  		}
  	}
@@ -3181,7 +3246,7 @@ index 821c3a5..a822e30 100644
  	if (scan_started && !scanning && next_scan_ms != 0 && g_ms >= next_scan_ms) {
  		next_scan_ms = 0;
  		scanning = scan_send_start();
-@@ -5936,6 +5925,41 @@ radio_poll(unsigned ms)
+@@ -5936,6 +5968,41 @@ radio_poll(unsigned ms)
  	}
  }
  
@@ -3223,7 +3288,7 @@ index 821c3a5..a822e30 100644
  static void
  svc_announce(void)
  {
-@@ -5943,17 +5967,47 @@ svc_announce(void)
+@@ -5943,17 +6010,47 @@ svc_announce(void)
  		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
  		{ 4096, 1,     PORT_TFTP },             /* tftp */
  		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
@@ -3273,7 +3338,7 @@ index 821c3a5..a822e30 100644
  	if (dst_port == PORT_TFTP) {
  		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
  			tftp_request(src_node, src_port, data, len);
-@@ -5990,6 +6044,8 @@ svc_summary(void)
+@@ -5990,6 +6087,8 @@ svc_summary(void)
  	LOG("WLFW: %s%s", w_step, w_fw_ready ? " (firmware ready)" : "");
  	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
  	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
@@ -3282,7 +3347,7 @@ index 821c3a5..a822e30 100644
  }
  
  /*
-@@ -6057,6 +6113,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6057,6 +6156,8 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
  				}
  				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
@@ -3291,7 +3356,7 @@ index 821c3a5..a822e30 100644
  				if (glink) {
  					glink_summary();
  				}
-@@ -6080,7 +6138,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+@@ -6080,7 +6181,264 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
  	}
  }
  
@@ -3557,7 +3622,7 @@ index 821c3a5..a822e30 100644
  
  static bool
  loadable(const struct elf32_phdr *p)
-@@ -6091,13 +6406,17 @@ loadable(const struct elf32_phdr *p)
+@@ -6091,13 +6449,17 @@ loadable(const struct elf32_phdr *p)
  static bool
  modem_boot(void)
  {
@@ -3581,7 +3646,7 @@ index 821c3a5..a822e30 100644
  	LOG("SMEM apps<->modem partition %p", part);
  	if (part == NULL) {
  		return false;
-@@ -6106,19 +6425,38 @@ modem_boot(void)
+@@ -6106,19 +6468,38 @@ modem_boot(void)
  		LOG("modem SMP2P item %u already exists: modem is not cold, not touching it", ITEM_SMP2P_IN);
  		return false;
  	}
@@ -3626,7 +3691,7 @@ index 821c3a5..a822e30 100644
  	{
  		struct elf32_ehdr *eh = (struct elf32_ehdr *)mdt;
  		if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
-@@ -6128,73 +6466,87 @@ modem_boot(void)
+@@ -6128,73 +6509,87 @@ modem_boot(void)
  		}
  		struct elf32_phdr *ph = (struct elf32_phdr *)(mdt + eh->e_phoff);
  		for (uint32_t i = 0; i < eh->e_phnum; i++) {
@@ -3635,13 +3700,13 @@ index 821c3a5..a822e30 100644
 -			}
 -			if (!loadable(&ph[i])) {
 -				continue;
+-			}
+-			if (ph[i].p_flags & MDT_RELOCATABLE) {
+-				relocate = true;
 +			if (loadable(&ph[i])) {
 +				min_a = MIN(min_a, ph[i].p_paddr);
 +				max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  			}
--			if (ph[i].p_flags & MDT_RELOCATABLE) {
--				relocate = true;
--			}
 -			min_a = MIN(min_a, ph[i].p_paddr);
 -			max_a = MAX(max_a, ph[i].p_paddr + ph[i].p_memsz);
  		}
@@ -3719,7 +3784,7 @@ index 821c3a5..a822e30 100644
 +			LOG("mba: PBL status %d", st);
 +			rmb_log("pbl");
 +			goto halt;
- 		}
++		}
 +		if (!rmb_wait(RMB_MBA_STATUS, 3000, st_nonzero, &st) || (st != 1 && st != 2)) {
 +			LOG("mba: MBA status %d", st);
 +			rmb_log("mba");
@@ -3735,7 +3800,7 @@ index 821c3a5..a822e30 100644
 +			LOG("mba: metadata not accepted, status %d", st);
 +			rmb_log("meta");
 +			goto halt;
-+		}
+ 		}
 +		LOG("mba: metadata authenticated");
  
 +		/* 4. pil_boot: carveout to HLOS+MSA, segments with verify_blob, reclaim to MSA */
@@ -3759,7 +3824,7 @@ index 821c3a5..a822e30 100644
  			}
  			uint8_t *dst = (uint8_t *)m->getVirtualAddress() + off;
  			int64_t got = 0;
-@@ -6204,7 +6556,7 @@ modem_boot(void)
+@@ -6204,7 +6599,7 @@ modem_boot(void)
  				if (got != (int64_t)ph[i].p_filesz) {
  					LOG("%s: %lld of %u bytes", name, got, ph[i].p_filesz);
  					m->release();
@@ -3768,7 +3833,7 @@ index 821c3a5..a822e30 100644
  				}
  			}
  			if (ph[i].p_memsz > got) {
-@@ -6212,21 +6564,46 @@ modem_boot(void)
+@@ -6212,21 +6607,46 @@ modem_boot(void)
  			}
  			mb();
  			m->release();
@@ -3822,7 +3887,7 @@ index 821c3a5..a822e30 100644
  	if (mdt != NULL) {
  		IOFree(mdt, mdt_size);
  	}
-@@ -6273,6 +6650,10 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -6273,6 +6693,10 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("wifi: no SMMU stream for WLAN, the radio stays off");
  		wifi_on = 0;
  	}
