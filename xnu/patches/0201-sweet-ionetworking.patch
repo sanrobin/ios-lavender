@@ -1,9 +1,9 @@
 diff --git a/iokit/Kernel/arm/SweetWlanController.cpp b/iokit/Kernel/arm/SweetWlanController.cpp
 new file mode 100644
-index 0000000..62664de
+index 0000000..8fc4ef0
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetWlanController.cpp
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,245 @@
 +/*
 + * lavender: the WCN3990 station as an IOKit Ethernet controller, so that iOS
 + * (configd's InterfaceNamer and IPConfiguration) finds and configures it like
@@ -232,6 +232,22 @@ index 0000000..62664de
 +		WC_LOG("in %u: %u bytes, type %02x%02x", c->in_count, (unsigned)length, frame[12], frame[13]);
 +	}
 +	c->netif->inputPacket(m, (UInt32)length);
++}
++
++/*
++ * <net/bpf.h> declares bpfattach() outside its C block in the kernel-private part,
++ * so the family (built in, includes unwrapped) calls the C++ symbol
++ * bpfattach(__ifnet*, unsigned int, unsigned int); the kernel's bpf.c defines the C
++ * one. Bridge the two by symbol name (no declaration of bpfattach here).
++ */
++struct ifnet;
++extern "C" void sweet_bpfattach_c(struct ifnet *, unsigned int, unsigned int) __asm__("_bpfattach");
++extern "C" void sweet_bpfattach_cxx(struct ifnet *ifp, unsigned int dlt, unsigned int hdrlen)
++__asm__("__Z9bpfattachP7__ifnetjj");
++extern "C" void
++sweet_bpfattach_cxx(struct ifnet *ifp, unsigned int dlt, unsigned int hdrlen)
++{
++	sweet_bpfattach_c(ifp, dlt, hdrlen);
 +}
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 index 92f3e26..c17c4be 100644
