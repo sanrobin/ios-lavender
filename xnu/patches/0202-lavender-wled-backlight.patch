@@ -1,5 +1,5 @@
 From: x <x@x>
-Subject: [PATCH] lavender-0202: LCD backlight through the PM660L WLED (sweetwled=1); display off turns the backlight off
+Subject: [PATCH] lavender-0202: LCD backlight through the PM660L WLED (sweetwled=1); display off turns the backlight off; IODisplayParameters for CoreBrightness
 
 ---
 diff --git a/bsd/conf/files b/bsd/conf/files
@@ -219,7 +219,7 @@ index 0000000..e1b5b1c
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index f68aefd..a63ca0a 100644
+index f68aefd..5535760 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -42,6 +42,8 @@ extern "C" void (*sweet_console_show_hook)(void);
@@ -239,7 +239,47 @@ index f68aefd..a63ca0a 100644
  	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
  	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
  	bool          dsiDcsLong(const uint8_t *payload, uint32_t len);
-@@ -365,6 +368,7 @@ AppleCLCD::start(IOService *provider)
+@@ -264,8 +267,39 @@ class AppleARMBacklight : public IOService {
+ public:
+ 	AppleCLCD *fFB;
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	void publishParams(uint32_t nits);
+ };
+ 
++static OSDictionary *
++sweet_bl_param(uint32_t min, uint32_t max, uint32_t value)
++{
++	OSDictionary *d = OSDictionary::withCapacity(3);
++	const char *k[3] = { "min", "max", "value" };
++	uint32_t v[3] = { min, max, value };
++	for (unsigned i = 0; d != NULL && i < 3; i++) {
++		OSNumber *n = OSNumber::withNumber((unsigned long long)v[i], 32);
++		d->setObject(k[i], n);
++		OSSafeReleaseNULL(n);
++	}
++	return d;
++}
++
++void
++AppleARMBacklight::publishParams(uint32_t nits)
++{
++	OSDictionary *p = OSDictionary::withCapacity(2);
++	OSDictionary *b = sweet_bl_param(0, 0x7ff, (uint32_t)((nits * 0x7ffull) / SWEET_FB_MAX_NITS));
++	OSDictionary *m = sweet_bl_param(1000, SWEET_FB_MAX_NITS * 1000, nits * 1000);
++	if (p != NULL && b != NULL && m != NULL) {
++		p->setObject("brightness", b);
++		p->setObject("BrightnessMilliNits", m);
++		setProperty("IODisplayParameters", p);
++	}
++	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(m);
++	OSSafeReleaseNULL(p);
++}
++
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
+ /*
+@@ -365,6 +399,7 @@ AppleCLCD::start(IOService *provider)
  		fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
  	} else {
  		IOLog("SWEET FB: no-mdp: copy into the boot framebuffer only\n");
@@ -247,7 +287,7 @@ index f68aefd..a63ca0a 100644
  	}
  	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
  	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
-@@ -373,8 +377,12 @@ AppleCLCD::start(IOService *provider)
+@@ -373,8 +408,12 @@ AppleCLCD::start(IOService *provider)
  	fBlLevel = 0x133;                       /* panel init level (stock DT) */
  	fBlSent = ~0u;
  	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
@@ -262,7 +302,21 @@ index f68aefd..a63ca0a 100644
  		setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
  		/*
  		 * Off unless sweetbl=1: with a backlight service CoreBrightness also
-@@ -724,6 +732,13 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+@@ -389,6 +428,13 @@ AppleCLCD::start(IOService *provider)
+ 			bl->setProperty("backlight-control", true);
+ 			bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+ 			bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++			/*
++			 * CoreBrightness (BCAppleBacklightBrtControl) reads the driver
++			 * parameters from IODisplayParameters: "brightness" and
++			 * "BrightnessMilliNits", each {min, max, value}; without them
++			 * "Unable to read properties from backlight service" (0202).
++			 */
++			bl->publishParams(200);
+ 			if (bl->attach(this)) {
+ 				bl->registerService();
+ 				IOLog("SWEET FB: AppleARMBacklight published\n");
+@@ -724,6 +770,13 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
  void
  AppleCLCD::setPanelOn(bool on)
  {
@@ -276,7 +330,7 @@ index f68aefd..a63ca0a 100644
  	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
  	IOLockLock(fBlLock);
  	bool done = dsiSend(hdr, NULL, 0);
-@@ -734,6 +749,10 @@ AppleCLCD::setPanelOn(bool on)
+@@ -734,6 +787,10 @@ AppleCLCD::setPanelOn(bool on)
  void
  AppleCLCD::setPanelLevel(uint32_t level)
  {
@@ -287,7 +341,7 @@ index f68aefd..a63ca0a 100644
  	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
  	IOLockLock(fBlLock);
  	bool done = dsiDcsLong(cmd, sizeof(cmd));
-@@ -755,7 +774,7 @@ AppleCLCD::setProperties(OSObject *properties)
+@@ -755,7 +812,7 @@ AppleCLCD::setProperties(OSObject *properties)
  	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
  	sweet_bl_log("iomfb", d);
  	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
@@ -296,7 +350,36 @@ index f68aefd..a63ca0a 100644
  		return kIOReturnUnsupported;
  	}
  	uint64_t v = n->unsigned64BitValue();
-@@ -1378,7 +1397,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -822,6 +879,20 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("backlight", d);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
++	/* the IODisplayParameters way: "brightness" 0..0x7ff or "BrightnessMilliNits" (0202) */
++	OSNumber *dbv = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
++	OSNumber *mn = d ? OSDynamicCast(OSNumber, d->getObject("BrightnessMilliNits")) : NULL;
++	OSNumber *conv = NULL;
++	if (n == NULL && (dbv != NULL || mn != NULL)) {
++		uint64_t nits = mn != NULL ? mn->unsigned64BitValue() / 1000 :
++		    (dbv->unsigned64BitValue() * SWEET_FB_MAX_NITS) / 0x7ff;
++		if (nits > SWEET_FB_MAX_NITS) {
++			nits = SWEET_FB_MAX_NITS;
++		}
++		conv = OSNumber::withNumber(nits, 32);
++		n = conv;
++		publishParams((uint32_t)nits);
++	}
+ 	if (n != NULL && fFB != NULL) {
+ 		OSDictionary *m = OSDictionary::withCapacity(1);
+ 		/* same 16.16 nits scale as IOMFBBrightnessLevel */
+@@ -836,6 +907,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 		m->release();
+ 		setProperty("brightness-nits", n);
+ 	}
++	OSSafeReleaseNULL(conv);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -1378,7 +1450,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			}
  			uint32_t level = fFB->fBlLevel;
  			IOLockUnlock(fFB->fLock);
