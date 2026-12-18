@@ -336,6 +336,23 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   TX completion and DHCP reply logs. If it still hangs, boot 96 uses the same kernel
   with `wlanif=2` (received frames not handed to the stack).
 
+## Boots 95-96: the hang is ifnet_input on the radio thread; DHCP works
+
+- Boot 95 (no protected bit): joined, IFF_UP, "rx frames go to the stack now",
+  then the phone hung again before the DHCP discover went out.
+- Boot 96 (same kernel, `wlanif=2`: received frames not handed to the stack): no
+  hang for the whole 240 s. Data TX without the protected bit works (TX completion
+  status 0, the AP answers): **DHCP over raw frames got an address from the hotspot**
+  (OFFER 43 ms after the discover, ACK 44 ms after the request, /24, router and DNS
+  the hotspot, lease 3599 s); en0 configured (SIOCAIFADDR err 0), default route
+  added (err 0). The ping and the DNS query timed out (err 35): their replies were
+  not handed to the stack, as asked; ARP requests went out.
+- So calling ifnet_input from the radio thread (deep call chain, 1.6 KB frame buffer
+  on its stack) hangs the phone; which frame or why is not known.
+- Boot 97 (CI 50224375523): the radio thread only queues received frames (IPv4 and
+  ARP only), an rx thread hands them to the stack, the first 6 are logged first.
+  `wlanif=7` restores the old way.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
