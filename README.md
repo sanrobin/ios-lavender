@@ -15,6 +15,7 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Storage | SD host driver for the microSD slot (SDCC2, 50 MHz high speed, ADMA2, read/write); the iOS root is a journaled HFS+ partition on the card |
 | GUI | Lock screen, home screen, Settings and other apps (CPU rendering, no GPU) |
 | Input | Touch and the power/volume keys |
+| Brightness | The Control Center slider sets the LCD backlight (PM660L WLED, `lavender-wifi` branch, boot-arg `sweetwled=1`), and the backlight turns off with the display. No auto-brightness yet (the light sensor is behind the ADSP) |
 | Battery | Real level, voltage, current, temperature and charging state from the PM660 fuel gauge |
 | USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands |
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
