@@ -74,6 +74,7 @@
 - **Boot 109: RX path is fine; the replies stop because nothing answers the hotspot's ARP requests in the raw test (no stack).** Boot 110 (CI 50269326691): raw test answers ARP. Then retry with the stack (all hard stops were with the stack; none since 105).
 - **Boot 110: 300/300 raw pings answered, no stop: the radio data path works.** Boot 111 (same kernel 0199ac, wlanif=3): the iOS stack again.
 - **Boots 111-113: 111 (wlanif=3) stalls ~1 s after rx-to-stack; 112 (wlanif=67, mbufs freed instead of ifnet_input) runs clean; 113 (net_affinity=0) stalls.** The stall follows ifnet_input of our mbufs. Boot 114 (CI 50275987283, wlanif=1027): DLIL bypass (proto_input + inet_arp_handle_input).
+- Boot 114: stalls the same with DLIL bypassed (IPv4/UDP input or what reacts to it). The pstore console mirror (0141) now wraps so the last lines before a stall survive. Boot 115 (CI 50279563380, wlanif=3).
 - **Handoff (2026-12-18 ~08:45): phone in recovery.** Next for Wi-Fi: an iOS-facing interface (IOEthernetController over topaz_wlan_transmit/RX, then DHCP from iOS); no periodic scans while joined; SAE for WPA3-only networks; MAC address from persist.
 - CI artifact downloads were very slow (~150 KB/s, gh run download hung twice): fetch the artifact zip with curl -C - (resumable) instead. It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
 - Haptics: untested (the test phone's motor is broken).
