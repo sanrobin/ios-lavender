@@ -444,6 +444,20 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   48 bits; those still not ours are logged (raw value), with counts of offload and
   frag indications and of every other T2H type, in the heartbeat (now 120 s).
 
+## Boot 106: the lost frames are offload indications (no stop this time)
+
+- No in-order entry was outside our buffers (skipped 0), so the ring does not leak.
+- But 138 of the 185 MSDUs came in in-order indications with the **offload** bit
+  (info bit 0); from ~10 s on, almost all of them, the ping replies included (again
+  42 replies, then none). ath10k: offloaded MSDUs have no rx descriptor; the buffer
+  starts with htt_rx_offload_msdu (le16 msdu_len, le16 peer_id, u8 vdev_id, tid,
+  fw_desc: 7 bytes) and then the decrypted 802.11 frame (QoS control still in it).
+  Our code parsed them as descriptor + native-wifi frame and dropped them all.
+- This boot did not stop: the heartbeat ran its 120 s, the reboot command worked.
+  Other T2H types: 0x03 PEER_MAP x3, 0x0b SEC_IND x2, 0x18 x1.
+- Boot 107 (CI 50248259055, `wlanif=514`): offload MSDUs decoded (7-byte header,
+  802.11 header length with QoS/HTC) and handed on like native-wifi ones.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
