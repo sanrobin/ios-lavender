@@ -536,6 +536,18 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Boot 116 (CI 50282450027, `wlanif=3`): one packet-header mbuf with a 2 KB
   cluster (mbuf_getpacket), the whole frame copied in, lengths set explicitly.
 
+## Boot 116: en0 works through the iOS stack
+
+- `wlanif=3`, kernel 0199af: DHCP, en0 configured with the default route; ping of
+  the gateway through an ICMP socket answered (212 ms); DNS for captive.apple.com
+  through a UDP socket answered (A record); TCP connect to it on port 80 CONNECTED
+  in 204 ms. No panic (pstore clean), heartbeat 120 s, the reboot command worked.
+- 166 frames into the stack; iOS itself sent on en0 (IGMP, mDNS from mDNSResponder
+  on 5353). 20 TX, all completed ok.
+- Next: iOS-side configuration (configd/IPConfiguration doing DHCP itself instead
+  of the kernel), WPA3-SAE, the real MAC from persist, no SSID/passphrase in
+  boot-args.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
