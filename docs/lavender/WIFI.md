@@ -458,6 +458,16 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Boot 107 (CI 50248259055, `wlanif=514`): offload MSDUs decoded (7-byte header,
   802.11 header length with QoS/HTC) and handed on like native-wifi ones.
 
+## Boot 107: the offload header is not where ath10k puts it
+
+- 106 of 108 MSDUs were offload indications this time, from the start; the 7-byte
+  header read as length 0 every time (desc length 99/119, "vdev" 0x47, bytes 7-8
+  `80 00`), so nothing was decoded; DHCP never finished (6 TX), no pings. No stop:
+  the heartbeat ran 120 s and the reboot command worked.
+- Boot 108 (CI 50250200392): hex dumps of the first 8 offload buffers (first 128
+  bytes and the payload offset); with header length 0 the frame is tried with the
+  descriptor layout (payload at OFF_MSDU_PAYLOAD).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
