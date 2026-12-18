@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,818 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -64,7 +64,8 @@ new file mode 100644
 +static uint32_t wl_mode = 3;                    /* boot-arg wlanif: bit 0 hand frames to the stack, bit 1 DHCP, bit 2 ifnet_input on the radio thread,
 +                                                 * tests: bit 3 no multicast in, bit 4 not our own frames in, bit 5 no stack output,
 +                                                 * bit 6 mbufs freed instead of ifnet_input, bit 7 only ARP and unicast to us in,
-+                                                 * bit 8 DNS replies (UDP from port 53) dumped and dropped */
++                                                 * bit 8 DNS replies (UDP from port 53) dumped and dropped,
++                                                 * bit 9 after DHCP only raw unicast pings to the gateway (no en0 address) */
 +#define STEP(fmt, ...) do { WL_LOG("step: " fmt, ##__VA_ARGS__); wl_sleep(1500); } while (0)
 +static void wl_sleep(int ms);
 +static volatile uint32_t wl_rx, wl_rx_drop, wl_tx, wl_tx_drop;
@@ -73,6 +74,8 @@ new file mode 100644
 +static uint32_t dh_xid;
 +static volatile int dh_got;                     /* 2 offer, 5 ack, 6 nak */
 +static volatile uint32_t dh_yiaddr, dh_server, dh_mask, dh_router, dh_dns, dh_lease;
++static uint8_t dh_srcmac[6];
++static volatile uint32_t rp_replies;            /* raw ping test (wlanif bit 9) */
 +
 +/* ---------------------------------------------------------------- ifnet */
 +
@@ -181,6 +184,12 @@ new file mode 100644
 +		return;
 +	}
 +	dh_sniff(frame, length);
++	if (length >= 14 + 20 + 8 && frame[12] == 0x08 && frame[13] == 0 && frame[14 + 9] == 1) {
++		size_t ihl = (size_t)(frame[14] & 15) * 4;
++		if (length >= 14 + ihl + 8 && frame[14 + ihl] == 0 && frame[14 + ihl + 4] == 0x52) {
++			rp_replies++;
++		}
++	}
 +	if (!wl_deliver) {
 +		return;
 +	}
@@ -419,6 +428,9 @@ new file mode 100644
 +		o += 2 + l;
 +	}
 +	WL_LOG("dhcp: reply type %d seen (radio thread)", type);
++	if (type == 5) {
++		memcpy(dh_srcmac, f + 6, 6);            /* the server's MAC (the hotspot is the router) */
++	}
 +	if ((type == 2 && dh_got == 0) || ((type == 5 || type == 6) && dh_got == 2)) {
 +		dh_yiaddr = get32(b + 16);
 +		if (server != 0) {
@@ -673,6 +685,40 @@ new file mode 100644
 +	sock_close(so);
 +}
 +
++/* test: unicast ICMP echo requests as raw frames, no stack (wlanif bit 9) */
++static void
++wl_raw_ping(void)
++{
++	uint8_t f[14 + 20 + 8 + 32];
++	uint32_t sent = 0;
++	for (uint32_t n = 1; n <= 300 && wl_link; n++) {
++		bzero(f, sizeof(f));
++		memcpy(f, dh_srcmac, 6);
++		memcpy(f + 6, wl_mac, 6);
++		f[12] = 0x08;
++		uint8_t *ip = f + 14, *ic = ip + 20;
++		size_t iplen = 20 + 8 + 32;
++		ip[0] = 0x45; ip[2] = (uint8_t)(iplen >> 8); ip[3] = (uint8_t)iplen;
++		ip[4] = (uint8_t)(n >> 8); ip[5] = (uint8_t)n; ip[8] = 64; ip[9] = 1;
++		put32(ip + 12, dh_yiaddr);
++		put32(ip + 16, dh_router);
++		uint16_t c = ip_csum(ip, 20);
++		ip[10] = (uint8_t)(c >> 8); ip[11] = (uint8_t)c;
++		ic[0] = 8; ic[4] = 0x52; ic[5] = 0x50; ic[6] = (uint8_t)(n >> 8); ic[7] = (uint8_t)n;
++		memset(ic + 8, 0x61, 32);
++		c = ip_csum(ic, 8 + 32);
++		ic[2] = (uint8_t)(c >> 8); ic[3] = (uint8_t)c;
++		if (topaz_wlan_transmit(f, sizeof(f))) {
++			sent++;
++		}
++		if (n % 25 == 0) {
++			WL_LOG("raw ping: %u sent, %u replies", sent, rp_replies);
++		}
++		delay(200 * 1000);
++	}
++	WL_LOG("raw ping: done, %u sent, %u replies", sent, rp_replies);
++}
++
 +static void
 +wl_rx_thread(void *arg __unused, wait_result_t wr __unused)
 +{
@@ -701,6 +747,9 @@ new file mode 100644
 +			WL_LOG("dhcp: off (wlanif=%u)", wl_mode);
 +		} else if (!dh_run()) {
 +			WL_LOG("dhcp: FAILED");
++		} else if (wl_mode & 512) {
++			WL_LOG("raw ping test: gateway %02x:..:%02x, no stack", dh_srcmac[0], dh_srcmac[5]);
++			wl_raw_ping();
 +		} else {
 +			STEP("configuring en0");
 +			errno_t err = wl_configure();
