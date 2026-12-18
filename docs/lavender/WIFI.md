@@ -260,6 +260,20 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   the NV/persist via WLFW MAC_ADDR); no iOS-facing interface yet (no
   IO80211/ifnet: the scan results only reach the kernel log).
 
+## Boot 90 (CI 50206766286): RSN logging, join test code
+
+- Change: each new BSS also logs its RSN IE (group/pairwise/AKM suites, MFPR/MFPC),
+  and an optional WPA2-PSK join test runs after the first scan when the boot-args
+  `wlan_ssid=` and `wlan_pass=` are given (local boot image only; the passphrase is
+  never logged). Boot 90 ran without them, so no join was tried.
+- Result: firmware ready at 2435 ms, 3 scans, no FATAL, reboot to recovery fine.
+  The scans heard 2 other networks (same vendor OUI, ch 6 at -66 dBm and ch 36 at
+  -89 dBm, the same 4-character name), both with no RSN IE and the capability
+  privacy bit clear, i.e. open networks. The owner's AP (ch 149) was not heard this
+  time, so its AKM list (WPA2 + WPA3 transition, or SAE only) is still unknown.
+- The station code supports open networks, but joining someone else's open network
+  is not done. Next: repeat near the owner's AP to read its RSN IE.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
