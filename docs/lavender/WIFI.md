@@ -427,6 +427,23 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   requests to the gateway (300, every 200 ms), nothing to the stack; TopazModem logs
   unhandled WMI events and HTT messages and a radio heartbeat every second.
 
+## Boot 105: raw pings without the stack; RX starves, then the stop
+
+- 300 raw unicast ICMP echo requests (200 ms apart), nothing given to the stack:
+  every TX completed with status 0, the **first 42 got replies, then no more**
+  (~10 s in); received MSDUs slowed to ~1/s; the radio heartbeat ran to beat 48
+  (~47 s after the join), then the phone stopped.
+- So unicast TX alone does not stop the phone at once; the receive side starves
+  first. The RX ring code recycles only in-order entries whose address is one of our
+  buffers (`continue` otherwise, the buffer is never posted again), so any entry it
+  does not recognise leaks a ring slot. More traffic, faster leak: that fits the
+  instant stops with multicast into the stack and the long runs of boots 92 and 96.
+  (Guess, to be checked.)
+- HTT T2H seen around the join: 0x18 (24 bytes), 0x03 PEER_MAP, 0x0b SEC_IND.
+- Boot 106 (CI 50245547327, `wlanif=514` again): in-order entries are masked to
+  48 bits; those still not ours are logged (raw value), with counts of offload and
+  frag indications and of every other T2H type, in the heartbeat (now 120 s).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
