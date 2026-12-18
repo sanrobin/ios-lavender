@@ -16,7 +16,7 @@ index 7928f98..7b85726 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/lavender_wled.c b/bsd/dev/lavender_wled.c
 new file mode 100644
-index 0000000..e1b5b1c
+index 0000000..6715539
 --- /dev/null
 +++ b/bsd/dev/lavender_wled.c
 @@ -0,0 +1,198 @@
@@ -206,7 +206,7 @@ index 0000000..e1b5b1c
 +		}
 +	}
 +	uint8_t lo = 0, hi = 0;
-+	bool log = wl_sets++ < 12 || e;
++	bool log = wl_sets++ < 200 || e;
 +	if (log) {
 +		(void)wl_read(&wl_sink, WL_BRIGHT(0), &lo);
 +		(void)wl_read(&wl_sink, WL_BRIGHT(0) + 1, &hi);
@@ -219,7 +219,7 @@ index 0000000..e1b5b1c
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index f68aefd..5535760 100644
+index f68aefd..58d0951 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -42,6 +42,8 @@ extern "C" void (*sweet_console_show_hook)(void);
@@ -350,6 +350,24 @@ index f68aefd..5535760 100644
  		return kIOReturnUnsupported;
  	}
  	uint64_t v = n->unsigned64BitValue();
+@@ -800,7 +857,7 @@ static void
+ sweet_bl_log(const char *who, OSDictionary *d)
+ {
+ 	static uint32_t logs;
+-	if (d == NULL || logs >= 24) {
++	if (d == NULL || logs >= 300) {      /* 0202: room for slider tests */
+ 		return;
+ 	}
+ 	OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
+@@ -808,7 +865,7 @@ sweet_bl_log(const char *who, OSDictionary *d)
+ 	while (it != NULL && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
+ 		OSObject *v = d->getObject(k);
+ 		OSNumber *n = OSDynamicCast(OSNumber, v);
+-		if (logs++ < 24) {
++		if (logs++ < 300) {
+ 			IOLog("SWEET BL: %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
+ 			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0);
+ 		}
 @@ -822,6 +879,20 @@ AppleARMBacklight::setProperties(OSObject *properties)
  	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
  	sweet_bl_log("backlight", d);
