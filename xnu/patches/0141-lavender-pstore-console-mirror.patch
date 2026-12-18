@@ -12,7 +12,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 + * /sys/fs/pstore/console-ramoops-0 after a warm reset. The layout is struct
 + * persistent_ram_buffer: "DBGC" sig, u32 start, u32 size, then data. The
 + * loader (shim/console.c) starts the zone and xnu continues after its text.
-+ * No wrap: the zone holds megabytes, and the first lines of a boot matter most.
++ * Wraps (2026-12-18, Wi-Fi stalls): the last lines before a stop matter most.
 + */
 +struct sweet_pstore_buf {
 +	uint32_t sig, start, size;
@@ -25,12 +25,12 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 +pstore_putc(uint8_t c)
 +{
 +	volatile struct sweet_pstore_buf *b = pstore_buf;
-+	if (b == NULL || b->start >= pstore_cap) {
++	if (b == NULL || pstore_cap == 0) {
 +		return;
 +	}
 +	b->data[b->start] = c;
-+	b->start = b->start + 1;
-+	b->size = b->start;
++	b->start = (b->start + 1 >= pstore_cap) ? 0 : b->start + 1;
++	b->size = (b->size >= pstore_cap) ? pstore_cap : b->size + 1;
 +}
 +
 +static void
@@ -50,9 +50,9 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 +		return;
 +	}
 +	pstore_cap = (uint32_t)reg[1] - 12;
-+	if (b->sig != 0x43474244 || b->start > pstore_cap) {
++	if (b->sig != 0x43474244 || b->start >= pstore_cap || b->size > pstore_cap) {
 +		b->sig = 0x43474244;
-+		b->start = 0;
++		b->start = 0, b->size = 0;
 +	}
 +	pstore_buf = b;
 +	const char *hello = "\n[xnu] console mirror on\n";

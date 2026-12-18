@@ -48,7 +48,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
  		pstore_putc('I');
 @@ -863,6 +868,7 @@
  		b->sig = 0x43474244;
- 		b->start = 0;
+ 		b->start = 0, b->size = 0;
  	}
 +	PE_parse_boot_argn("pstoreirqpc", &pstore_irq_pc, sizeof(pstore_irq_pc));
  	pstore_buf = b;

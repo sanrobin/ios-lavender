@@ -21,7 +21,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
 @@ -786,6 +786,44 @@
- 	b->size = b->start;
+ 	b->size = (b->size >= pstore_cap) ? pstore_cap : b->size + 1;
  }
  
 +/*
