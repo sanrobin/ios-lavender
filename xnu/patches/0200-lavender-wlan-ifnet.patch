@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,751 @@
+@@ -0,0 +1,769 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -63,7 +63,8 @@ new file mode 100644
 +static volatile bool wl_link, wl_deliver;
 +static uint32_t wl_mode = 3;                    /* boot-arg wlanif: bit 0 hand frames to the stack, bit 1 DHCP, bit 2 ifnet_input on the radio thread,
 +                                                 * tests: bit 3 no multicast in, bit 4 not our own frames in, bit 5 no stack output,
-+                                                 * bit 6 mbufs freed instead of ifnet_input, bit 7 only ARP and unicast to us in */
++                                                 * bit 6 mbufs freed instead of ifnet_input, bit 7 only ARP and unicast to us in,
++                                                 * bit 8 DNS replies (UDP from port 53) dumped and dropped */
 +#define STEP(fmt, ...) do { WL_LOG("step: " fmt, ##__VA_ARGS__); wl_sleep(1500); } while (0)
 +static void wl_sleep(int ms);
 +static volatile uint32_t wl_rx, wl_rx_drop, wl_tx, wl_tx_drop;
@@ -190,6 +191,23 @@ new file mode 100644
 +	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 +	if ((wl_mode & 8) && (frame[0] & 1) && memcmp(frame, bcast, 6) != 0) {
 +		return;                                 /* test: no multicast */
++	}
++	if ((wl_mode & 256) && type == 0x0800 && length >= 14 + 20 + 8 && frame[14 + 9] == 17) {
++		size_t ihl = (size_t)(frame[14] & 15) * 4;
++		unsigned sp = length >= 14 + ihl + 2 ? (unsigned)(frame[14 + ihl] << 8 | frame[14 + ihl + 1]) : 0;
++		if (sp == 53) {
++			/* test: DNS replies are dumped (radio thread) and dropped */
++			char hex[3 * 48 + 1];
++			for (unsigned k = 0; k < 2; k++) {
++				size_t o = 14 + k * 48, n = 0;
++				for (size_t i = o; i < o + 48 && i < length; i++) {
++					n += (size_t)snprintf(hex + n, sizeof(hex) - n, "%02x ", frame[i]);
++				}
++				hex[n] = 0;
++				WL_LOG("dns reply %u bytes (dropped) +%u: %s", (unsigned)length, (unsigned)(o - 14), hex);
++			}
++			return;
++		}
 +	}
 +	if ((wl_mode & 128) && type != 0x0806 && memcmp(frame, wl_mac, 6) != 0) {
 +		return;                                 /* test: only ARP and frames sent to us */
