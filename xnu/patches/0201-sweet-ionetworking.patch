@@ -251,10 +251,10 @@ index 92f3e26..c17c4be 100644
      "     'IOClass'         = SweetPlatformExpert;"
      "     'IOProviderClass' = IOPlatformExpertDevice;"
 diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
-index 7613d9b..efd5361 100644
+index 7613d9b..77c3afa 100644
 --- a/iokit/conf/Makefile.template
 +++ b/iokit/conf/Makefile.template
-@@ -199,6 +199,16 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+@@ -199,6 +199,15 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  Tests.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  IODMACommand.iig.cpo_CXXWARNFLAGS_ADD += -Wno-duplicate-decl-specifier
  
@@ -264,9 +264,8 @@ index 7613d9b..efd5361 100644
 +$(foreach o,$(SWEET_NET_OBJS),$(eval $(o)_CXXWARNFLAGS_ADD += -w))
 +SweetWlanController.cpo_CFLAGS_ADD += -D__PRIVATE_SPI__
 +SweetWlanController.cpo_CXXWARNFLAGS_ADD += -Wno-error
-+# Compiled with the kext view of the kernel headers (the private one pulls in
-+# headers and C++ templates the family was never built against).
-+$(foreach o,$(SWEET_NET_OBJS) SweetWlanController.cpo,$(eval $(o)_CFLAGS_RM += -DXNU_KERNEL_PRIVATE -DIOKIT_KERNEL_PRIVATE))
++# The private <net/dlil.h> needs bsd headers that are not exported (net/classq/...).
++$(foreach o,$(SWEET_NET_OBJS) SweetWlanController.cpo,$(eval $(o)_CFLAGS_ADD += -idirafter $(SRCROOT)/bsd))
 +
  # Rebuild if per-file overrides change
  ${OBJS}: $(firstword $(MAKEFILE_LIST))

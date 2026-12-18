@@ -30,6 +30,43 @@ if [[ -e "$target" || -e "$headers" ]]; then
 fi
 mkdir -p "$target" "$headers"
 # Preserve upstream copyright/license headers; no downloaded sources in git.
+# The family wraps its BSD #includes in extern "C" { } / __BEGIN_DECLS. Built
+# into xnu those headers are the kernel's own (with C++ templates under
+# XNU_KERNEL_PRIVATE), so move the preprocessor lines of such blocks in front of
+# them; only the declarations keep C linkage.
+python3 - "$net_tmp" <<'PY'
+import re, sys
+from pathlib import Path
+start = re.compile(r'^(extern "C"\s*\{\s*$|__BEGIN_DECLS)')
+end = re.compile(r'^(\}\s*(//.*|/\*.*)?$|__END_DECLS)')
+for f in sorted(Path(sys.argv[1]).glob('*.[ch]*')):
+    if f.suffix not in ('.cpp', '.h'):
+        continue
+    lines = f.read_text(encoding='latin-1').split('\n')
+    out, i, moved = [], 0, 0
+    while i < len(lines):
+        if not start.match(lines[i]):
+            out.append(lines[i]); i += 1; continue
+        j = i + 1
+        while j < len(lines) and not end.match(lines[j]):
+            j += 1
+        pp, keep, k = [], [], i + 1
+        while k < j:
+            unit = [lines[k]]
+            while unit[-1].endswith('\\') and k + 1 < j:
+                k += 1; unit.append(lines[k])
+            (pp if unit[0].startswith('#') else keep).extend(unit)
+            k += 1
+        if any(l.startswith('#include') for l in pp):
+            out += pp + [lines[i]] + keep + ([lines[j]] if j < len(lines) else [])
+            moved += 1
+        else:
+            out += lines[i:j + 1]
+        i = j + 1
+    if moved:
+        f.write_text('\n'.join(out), encoding='latin-1')
+        print(f'{f.name}: {moved} extern "C" include block(s) unwrapped')
+PY
 cp "$net_tmp"/*.cpp "$net_tmp"/*.h "$target"/
 cp "$net_tmp"/*.h "$headers"/
 
