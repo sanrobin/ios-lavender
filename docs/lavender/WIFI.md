@@ -468,6 +468,17 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   bytes and the payload offset); with header length 0 the frame is tried with the
   descriptor layout (payload at OFF_MSDU_PAYLOAD).
 
+## Boot 108: "offload" buffers are ordinary; replies still stop after 41
+
+- The offload-flagged buffers hold the normal rx descriptor and a native-wifi frame
+  at OFF_MSDU_PAYLOAD (multicast to 33:33:.. and 01:00:5e:.. from the hotspot), so
+  info bit 0 does not mean the ath10k offload layout on this firmware. Decoded that
+  way: DHCP ok, 300 raw pings sent, all TX ok, but again only 41 replies (all in the
+  first ~10 s). No stop; heartbeat 120 s; reboot command worked.
+- Boot 109 (CI 50252484574): one log line per received MSDU 36-135 (in-order info,
+  length, descriptor words 1/4/7/13, first 40 payload bytes) to see what arrives
+  once the replies stop.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
