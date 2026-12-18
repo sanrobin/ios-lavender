@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,585 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -59,7 +59,9 @@ new file mode 100644
 +
 +static ifnet_t wl_ifp;
 +static uint8_t wl_mac[6];
-+static volatile bool wl_link;
++static volatile bool wl_link, wl_deliver;
++static uint32_t wl_mode = 3;                    /* boot-arg wlanif: bit 0 hand frames to the stack, bit 1 DHCP */
++#define STEP(fmt, ...) do { WL_LOG("step: " fmt, ##__VA_ARGS__); delay(1500 * 1000); } while (0)
 +static volatile uint32_t wl_rx, wl_rx_drop, wl_tx, wl_tx_drop;
 +
 +/* DHCP state (written by the radio thread, read by the DHCP thread) */
@@ -121,6 +123,9 @@ new file mode 100644
 +		return;
 +	}
 +	dh_sniff(frame, length);
++	if (!wl_deliver) {
++		return;
++	}
 +	mbuf_t m = NULL;
 +	if (mbuf_allocpacket(MBUF_DONTWAIT, length, NULL, &m) != 0 ||
 +	    mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
@@ -144,11 +149,8 @@ new file mode 100644
 +static void
 +wl_link_hook(bool up)
 +{
-+	wl_link = up;
-+	if (wl_ifp != NULL) {
-+		ifnet_set_flags(wl_ifp, up ? (IFF_UP | IFF_RUNNING) : 0, IFF_RUNNING | (up ? IFF_UP : 0));
-+	}
-+	WL_LOG("link %s", up ? "up" : "down");
++	WL_LOG("link %s (hook)", up ? "up" : "down");
++	wl_link = up;                               /* the flags are set on our thread */
 +}
 +
 +/* ---------------------------------------------------------------- DHCP on raw frames */
@@ -288,6 +290,7 @@ new file mode 100644
 +	for (int attempt = 0; attempt < 4; attempt++) {
 +		read_random(&dh_xid, sizeof(dh_xid));
 +		dh_got = 0;
++		STEP("dhcp: sending discover %d", attempt + 1);
 +		if (!dh_send(1)) {
 +			WL_LOG("dhcp: discover not queued");
 +			delay(500 * 1000);
@@ -509,14 +512,25 @@ new file mode 100644
 +		while (!wl_link) {
 +			delay(200 * 1000);
 +		}
-+		WL_LOG("dhcp: start");
-+		if (!dh_run()) {
++		STEP("link up seen on the thread");
++		ifnet_set_flags(wl_ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++		STEP("flags UP|RUNNING set");
++		if (wl_mode & 1) {
++			wl_deliver = true;
++			STEP("rx frames go to the stack now");
++		}
++		if ((wl_mode & 2) == 0) {
++			WL_LOG("dhcp: off (wlanif=%u)", wl_mode);
++		} else if (!dh_run()) {
 +			WL_LOG("dhcp: FAILED");
 +		} else {
++			STEP("configuring en0");
 +			errno_t err = wl_configure();
 +			WL_LOG("en0 %u.%u.%u.%u %s (err %d)", IP4(dh_yiaddr), err ? "NOT configured" : "configured", err);
 +			if (err == 0) {
++				STEP("ping");
 +				wl_check_ping();
++				STEP("dns");
 +				uint32_t a = wl_check_dns("captive.apple.com");
 +				if (a != 0) {
 +					wl_check_tcp(a, 80);
@@ -527,6 +541,8 @@ new file mode 100644
 +		while (wl_link) {
 +			delay(500 * 1000);
 +		}
++		wl_deliver = false;
++		ifnet_set_flags(wl_ifp, 0, IFF_RUNNING);
 +	}
 +}
 +
@@ -541,6 +557,7 @@ new file mode 100644
 +		return;
 +	}
 +	topaz_wlan_address(wl_mac);
++	(void)PE_parse_boot_argn("wlanif", &wl_mode, sizeof(wl_mode));
 +	bzero(&init, sizeof(init));
 +	init.ver = IFNET_INIT_CURRENT_VERSION;
 +	init.len = sizeof(init);
