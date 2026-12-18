@@ -328,10 +328,10 @@ index 0000000..3da7e2b
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
 new file mode 100644
-index 0000000..61685c9
+index 0000000..8237745
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetCamIn.cpp
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,158 @@
 +/*
 + * lavender: a stand-in AppleH10CamIn for the flashlight (boot-arg sweetcam=1).
 + *
@@ -352,6 +352,7 @@ index 0000000..61685c9
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IOMemoryDescriptor.h>
 +#include <pexpert/pexpert.h>
