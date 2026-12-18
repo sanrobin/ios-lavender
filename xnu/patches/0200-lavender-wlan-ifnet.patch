@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,751 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -62,7 +62,8 @@ new file mode 100644
 +static uint8_t wl_mac[6];
 +static volatile bool wl_link, wl_deliver;
 +static uint32_t wl_mode = 3;                    /* boot-arg wlanif: bit 0 hand frames to the stack, bit 1 DHCP, bit 2 ifnet_input on the radio thread,
-+                                                 * tests: bit 3 no multicast in, bit 4 not our own frames in, bit 5 no stack output */
++                                                 * tests: bit 3 no multicast in, bit 4 not our own frames in, bit 5 no stack output,
++                                                 * bit 6 mbufs freed instead of ifnet_input, bit 7 only ARP and unicast to us in */
 +#define STEP(fmt, ...) do { WL_LOG("step: " fmt, ##__VA_ARGS__); wl_sleep(1500); } while (0)
 +static void wl_sleep(int ms);
 +static volatile uint32_t wl_rx, wl_rx_drop, wl_tx, wl_tx_drop;
@@ -190,6 +191,9 @@ new file mode 100644
 +	if ((wl_mode & 8) && (frame[0] & 1) && memcmp(frame, bcast, 6) != 0) {
 +		return;                                 /* test: no multicast */
 +	}
++	if ((wl_mode & 128) && type != 0x0806 && memcmp(frame, wl_mac, 6) != 0) {
++		return;                                 /* test: only ARP and frames sent to us */
++	}
 +	if ((wl_mode & 16) && memcmp(frame + 6, wl_mac, 6) == 0) {
 +		return;                                 /* test: not our own frames echoed by the AP */
 +	}
@@ -275,6 +279,10 @@ new file mode 100644
 +	st.packets_in = 1;
 +	st.bytes_in = (uint32_t)length;
 +	wl_rx++;
++	if (wl_mode & 64) {
++		mbuf_freem(m);                          /* test: the mbuf is made, the stack never sees it */
++		return;
++	}
 +	ifnet_input(wl_ifp, m, &st);
 +}
 +
