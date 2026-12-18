@@ -392,6 +392,21 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
 - Boot 101: same kernel, `debug=0xd sweetfb_noconsole=0` so a panic halts with its
   text on the display (the owner photographs it).
 
+## Boots 101-102: no panic; multicast/echoes and then DNS
+
+- Boot 101 (`debug=0xd`, console on the display): the boot took ~7 min (console
+  drawing), the same stop after "rx frames go to the stack", no panic on the screen
+  (the owner watched), and the phone rebooted to recovery by itself: a hard stall
+  and a watchdog reset rather than a panic.
+- Recovery's /proc/iomem: System RAM 0x95000000 and up, every fixed carve-out below
+  it, so kernel buffers do not land in protected memory.
+- Boot 102 (`wlanif=27`: no multicast in, not our own echoed broadcasts in): DHCP,
+  en0 configured, **ping through the iOS stack ok (113 ms)**, then the stop at the
+  DNS step, as in boot 97; no frame was logged in between. In boot 96 the DNS reply
+  could not arrive (nothing was handed to the stack) and there was no stop.
+- Boot 103 (CI 50236287583, `wlanif=283`): as boot 102 plus DNS replies (UDP from
+  port 53) dumped in hex on the radio thread and dropped.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
