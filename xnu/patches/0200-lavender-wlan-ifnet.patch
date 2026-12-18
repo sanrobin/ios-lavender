@@ -191,7 +191,7 @@ new file mode 100644
 +static void
 +wl_rx_hook(const uint8_t *frame, size_t length)
 +{
-+	if (length < 14 || length > 1514 || wl_ifp == NULL) {
++	if (length < 14 || length > 1514 || (wl_ifp == NULL && !(wl_mode & 2048))) {   /* IOKit mode: no bare ifnet */
 +		return;
 +	}
 +	dh_sniff(frame, length);
