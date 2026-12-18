@@ -16,10 +16,10 @@ index 7928f98..7b85726 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/lavender_wled.c b/bsd/dev/lavender_wled.c
 new file mode 100644
-index 0000000..302f883
+index 0000000..a598190
 --- /dev/null
 +++ b/bsd/dev/lavender_wled.c
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,231 @@
 +/*
 + * lavender: LCD backlight through the PM660L WLED (SPMI slave 3, control
 + * 0xd800, sink 0xd900, strings 0 and 1, 12-bit level, as in the stock DT
@@ -190,6 +190,23 @@ index 0000000..302f883
 +	if ((v[10] & 0xf0) || (v[15] & 0xf0)) {
 +		printf("SWEET WLED: brightness registers do not look 12-bit: read only\n");
 +		return -1;
++	}
++	/* flashlight prep: dump the PM660L flash LED block (0xd300), reads only */
++	struct wl_chan fl;
++	if (wl_open(core, cnfg, 0xd3, &fl) == 0) {
++		for (unsigned row = 0; row < 0x80; row += 0x10) {
++			uint8_t b[16];
++			int fe = 0;
++			for (unsigned i = 0; i < 16; i++) {
++				fe |= wl_read(&fl, row + i, &b[i]);
++			}
++			printf("SWEET FLASH: apid %u owner %u %02x: %02x %02x %02x %02x %02x %02x %02x %02x "
++			    "%02x %02x %02x %02x %02x %02x %02x %02x (read %d)\n", fl.apid, fl.owner, row,
++			    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
++			    b[12], b[13], b[14], b[15], fe);
++		}
++	} else {
++		printf("SWEET FLASH: no channel for 0xd300\n");
 +	}
 +	wl_level = (v[10] << 8) | v[9];
 +	wl_ready = true;
