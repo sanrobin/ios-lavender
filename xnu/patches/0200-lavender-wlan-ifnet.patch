@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,903 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -48,6 +48,8 @@ new file mode 100644
 +#include <net/kpi_protocol.h>
 +#include <net/route.h>
 +#include <netinet/in.h>
++#include <net/if_dl.h>
++#include <netinet/in_arp.h>
 +#include <pexpert/pexpert.h>
 +
 +extern void (*topaz_wlan_rx_hook)(const uint8_t *frame, size_t length);
@@ -65,7 +67,8 @@ new file mode 100644
 +                                                 * tests: bit 3 no multicast in, bit 4 not our own frames in, bit 5 no stack output,
 +                                                 * bit 6 mbufs freed instead of ifnet_input, bit 7 only ARP and unicast to us in,
 +                                                 * bit 8 DNS replies (UDP from port 53) dumped and dropped,
-+                                                 * bit 9 after DHCP only raw unicast pings to the gateway (no en0 address) */
++                                                 * bit 9 after DHCP only raw unicast pings to the gateway (no en0 address),
++                                                 * bit 10 bypass DLIL: IPv4 via proto_input, ARP via inet_arp_handle_input */
 +#define STEP(fmt, ...) do { WL_LOG("step: " fmt, ##__VA_ARGS__); wl_sleep(1500); } while (0)
 +static void wl_sleep(int ms);
 +static volatile uint32_t wl_rx, wl_rx_drop, wl_tx, wl_tx_drop;
@@ -164,6 +167,7 @@ new file mode 100644
 +}
 +
 +static void dh_sniff(const uint8_t *f, size_t len);
++static void wl_arp_in(const uint8_t *f, size_t length);
 +
 +/*
 + * Received frames: the radio thread only queues them (boot 95 hung the phone when it
@@ -195,6 +199,10 @@ new file mode 100644
 +		wl_raw_arp(frame);                      /* no stack in the raw test: answer ARP here */
 +	}
 +	if (!wl_deliver) {
++		return;
++	}
++	if (length < ETHER_HDR_LEN || length > sizeof(rxq[0].d)) {
++		wl_rx_drop++;                           /* the rx queue slots hold 1514 bytes */
 +		return;
 +	}
 +	uint16_t type = (uint16_t)(frame[12] << 8 | frame[13]);
@@ -314,7 +322,52 @@ new file mode 100644
 +		mbuf_freem(m);                          /* test: the mbuf is made, the stack never sees it */
 +		return;
 +	}
++	if (wl_mode & 1024) {
++		/*
++		 * test (boot 112: freeing the mbufs instead of ifnet_input never stopped):
++		 * skip DLIL and the en0 input thread, as the protocol input would see it
++		 */
++		ifnet_stat_increment_in(wl_ifp, 1, (uint32_t)length, 0);
++		if (frame[0] & 1) {
++			mbuf_setflags_mask(m, memcmp(frame, etherbroadcastaddr, 6) == 0 ? MBUF_BCAST : MBUF_MCAST,
++			    MBUF_BCAST | MBUF_MCAST);
++		}
++		if (frame[12] == 0x08 && frame[13] == 0x06) {
++			wl_arp_in(frame, length);
++			mbuf_freem(m);
++		} else if (proto_input(PF_INET, m) != 0) {
++			mbuf_freem(m);
++		}
++		return;
++	}
 +	ifnet_input(wl_ifp, m, &st);
++}
++
++/* ARP request/reply into the stack without DLIL (wlanif bit 10) */
++static void
++wl_arp_in(const uint8_t *f, size_t length)
++{
++	const uint8_t *a = f + 14;
++	if (length < 42 || a[0] != 0 || a[1] != 1 || a[2] != 8 || a[3] != 0 || a[4] != 6 || a[5] != 4) {
++		return;
++	}
++	struct sockaddr_dl sdl = {};
++	struct sockaddr_in sip = {}, tip = {};
++	sdl.sdl_len = sizeof(sdl);
++	sdl.sdl_family = AF_LINK;
++	sdl.sdl_index = (u_short)ifnet_index(wl_ifp);
++	sdl.sdl_type = IFT_ETHER;
++	sdl.sdl_alen = ETHER_ADDR_LEN;
++	memcpy(LLADDR(&sdl), a + 8, 6);
++	sip.sin_len = tip.sin_len = sizeof(sip);
++	sip.sin_family = tip.sin_family = AF_INET;
++	memcpy(&sip.sin_addr, a + 14, 4);
++	memcpy(&tip.sin_addr, a + 24, 4);
++	errno_t err = inet_arp_handle_input(wl_ifp, (u_int16_t)(a[6] << 8 | a[7]), &sdl, &sip, &tip);
++	static unsigned n;
++	if (n++ < 10) {
++		WL_LOG("arp in: op %u -> err %d", a[7], err);
++	}
 +}
 +
 +static void
