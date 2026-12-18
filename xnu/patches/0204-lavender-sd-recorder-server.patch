@@ -1,0 +1,110 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0204: sdrecorder=1/2 sets MediaToolbox StartRecorderServer true/false on the SD root
+
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 981a875..b6fa9d7 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1379,6 +1379,90 @@ static const struct {
+ 
+ #define MG_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+ 
++/*
++ * 0204: sdrecorder=1 sets StartRecorderServer to true in MediaToolbox's
++ * SubServerConfiguration.plist files, sdrecorder=2 back to false (the value
++ * tools/sweet-root-tweaks.py writes). With it true, mediaserverd runs
++ * FigStartCaptureServers, which includes the flashlight server
++ * (com.apple.coremedia.flashlight). SpringBoard waits for that server
++ * when MobileGestalt says the phone has a camera flash.
++ */
++static const char *const sdrecorder_files[] = {
++	"/System/Library/Frameworks/MediaToolbox.framework/D22/SubServerConfiguration.plist",
++	"/System/Library/Frameworks/MediaToolbox.framework/D221/SubServerConfiguration.plist",
++	"/System/Library/Frameworks/MediaToolbox.framework/Default/SubServerConfiguration.plist",
++};
++
++static char *
++sdrecorder_find(char *buf, int len, const char *key)
++{
++	int kl = (int)strlen(key);
++	for (int i = 0; i + kl <= len; i++) {
++		if (memcmp(buf + i, key, kl) == 0) {
++			return buf + i;
++		}
++	}
++	return NULL;
++}
++
++static void
++sdrecorder_set(vfs_context_t ctx, int on)
++{
++	static char buf[1024], out[1024];
++	const char *key = "<key>StartRecorderServer</key>";
++	for (unsigned i = 0; i < sizeof(sdrecorder_files) / sizeof(sdrecorder_files[0]); i++) {
++		const char *path = sdrecorder_files[i];
++		vnode_t vp = NULLVP;
++		int resid = 0, error = vnode_open(path, FREAD | FWRITE, 0, 0, &vp, ctx);
++		if (error) {
++			printf("SWEET SDHC: recorder %s open: %d\n", path, error);
++			continue;
++		}
++		bzero(buf, sizeof(buf));
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, sizeof(buf) - 1, 0, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		int len = (int)(sizeof(buf) - 1) - resid;
++		char *k = error ? NULL : sdrecorder_find(buf, len, key);
++		char *v = k ? k + strlen(key) : NULL;
++		while (v && (*v == '\n' || *v == '\t' || *v == ' ' || *v == '\r')) {
++			v++;
++		}
++		int vlen = 0;
++		if (v && strncmp(v, "<true/>", 7) == 0) {
++			vlen = 7;
++		} else if (v && strncmp(v, "<false/>", 8) == 0) {
++			vlen = 8;
++		}
++		if (error || vlen == 0 || len >= (int)sizeof(buf) - 1) {
++			printf("SWEET SDHC: recorder %s: read %d len %d, key %s\n", path, error, len, vlen ? "too long" : "not found");
++			vnode_close(vp, FREAD | FWRITE, ctx);
++			continue;
++		}
++		const char *nv = on ? "<true/>" : "<false/>";
++		int head = (int)(v - buf), nlen = (int)strlen(nv);
++		if (vlen == nlen) {
++			printf("SWEET SDHC: recorder %s already %s\n", path, on ? "true" : "false");
++			vnode_close(vp, FREAD | FWRITE, ctx);
++			continue;
++		}
++		memcpy(out, buf, head);
++		memcpy(out + head, nv, nlen);
++		memcpy(out + head + nlen, v + vlen, len - head - vlen);
++		int olen = len - vlen + nlen;
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)out, olen, 0, UIO_SYSSPACE, IO_NOAUTH | IO_SYNC,
++		    vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
++		if (error == 0 && olen < len) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_data_size, olen);
++			error = vnode_setattr(vp, &va, ctx);
++		}
++		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		vnode_close(vp, FREAD | FWRITE, ctx);
++		printf("SWEET SDHC: recorder %s -> %s (%d -> %d bytes): %d\n", path, on ? "true" : "false", len, olen, error);
++	}
++}
++
+ static void
+ sdseed_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -1404,6 +1488,11 @@ sdseed_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		printf("SWEET SDHC: MobileGestalt cache (was %lld bytes) emptied: %d\n", (long long)size, error);
+ 	}
++	uint32_t recorder = 0;
++	PE_parse_boot_argn("sdrecorder", &recorder, sizeof(recorder));
++	if (recorder == 1 || recorder == 2) {
++		sdrecorder_set(ctx, recorder == 1);
++	}
+ 	for (unsigned i = 0; i < sizeof(sdseed_files) / sizeof(sdseed_files[0]); i++) {
+ 		vnode_t vp = NULLVP;
+ 		const char *path = sdseed_files[i].path;
