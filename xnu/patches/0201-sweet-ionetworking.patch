@@ -1,0 +1,291 @@
+diff --git a/iokit/Kernel/arm/SweetWlanController.cpp b/iokit/Kernel/arm/SweetWlanController.cpp
+new file mode 100644
+index 0000000..b1d038c
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetWlanController.cpp
+@@ -0,0 +1,227 @@
++/*
++ * lavender: the WCN3990 station as an IOKit Ethernet controller, so that iOS
++ * (configd's InterfaceNamer and IPConfiguration) finds and configures it like
++ * any other built-in interface. Needs the staged IONetworkingFamily
++ * (xnu/patches/0201-stage-ionetworking.sh).
++ *
++ * The radio, the WPA2 station and the frame API are in TopazModem.cpp (patch
++ * 0199). bsd/dev/sweet_wlan.c keeps the receive queue and its thread (frames
++ * arrive on the radio thread) and calls in here instead of using its own bare
++ * ifnet when boot-arg wlanif has bit 11 (2048).
++ */
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/network/IOEthernetController.h>
++#include <IOKit/network/IOEthernetInterface.h>
++#include <IOKit/network/IONetworkMedium.h>
++#include <sys/kpi_mbuf.h>
++
++extern "C" bool topaz_wlan_transmit(const uint8_t *frame, size_t length);
++extern "C" void sweet_wlanc_start(const uint8_t mac[6]);
++extern "C" void sweet_wlanc_link(bool up);
++extern "C" void sweet_wlanc_input(const uint8_t *frame, size_t length);
++
++#define WC_LOG(fmt, ...) IOLog("SWEET WLANC: " fmt "\n", ##__VA_ARGS__)
++
++/* the provider: carries "built-in", so the interface is IOBuiltin like a phone's Wi-Fi */
++class SweetWlanNub : public IOService
++{
++	OSDeclareDefaultStructors(SweetWlanNub);
++};
++OSDefineMetaClassAndStructors(SweetWlanNub, IOService);
++
++class SweetWlanController : public IOEthernetController
++{
++	OSDeclareDefaultStructors(SweetWlanController);
++
++public:
++	uint8_t mac[6];
++	IOEthernetInterface *netif;
++	IOWorkLoop *wl;
++	const IONetworkMedium *medium;
++	volatile bool enabled, link;
++	uint32_t in_count, out_count, out_drop;
++
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual bool createWorkLoop() APPLE_KEXT_OVERRIDE;
++	virtual IOWorkLoop *getWorkLoop() const APPLE_KEXT_OVERRIDE;
++	virtual IOReturn enable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn disable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn getHardwareAddress(IOEthernetAddress *address) APPLE_KEXT_OVERRIDE;
++	virtual UInt32 outputPacket(mbuf_t m, void *param) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn getMaxPacketSize(UInt32 *maxSize) const APPLE_KEXT_OVERRIDE;
++	void updateLink();
++};
++OSDefineMetaClassAndStructors(SweetWlanController, IOEthernetController);
++
++static SweetWlanController *wc;
++
++bool
++SweetWlanController::createWorkLoop()
++{
++	wl = IOWorkLoop::workLoop();
++	return wl != NULL;
++}
++
++IOWorkLoop *
++SweetWlanController::getWorkLoop() const
++{
++	return wl;
++}
++
++bool
++SweetWlanController::start(IOService *provider)
++{
++	if (!super::start(provider)) {
++		WC_LOG("IOEthernetController::start failed");
++		return false;
++	}
++	OSDictionary *media = OSDictionary::withCapacity(1);
++	medium = IONetworkMedium::medium(kIOMediumEthernetAuto, 433000000ULL);
++	if (media == NULL || medium == NULL || !IONetworkMedium::addMedium(media, medium) ||
++	    !publishMediumDictionary(media)) {
++		WC_LOG("medium dictionary failed");
++		OSSafeReleaseNULL(media);
++		return false;
++	}
++	media->release();
++	setCurrentMedium(medium);
++	if (!attachInterface((IONetworkInterface **)&netif, true)) {
++		WC_LOG("attachInterface failed");
++		return false;
++	}
++	WC_LOG("controller started, interface %p registered (BSD name comes from configd's InterfaceNamer)", netif);
++	return true;
++}
++
++void
++SweetWlanController::updateLink()
++{
++	if (link) {
++		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 433000000ULL);
++	} else {
++		setLinkStatus(kIONetworkLinkValid, NULL);
++	}
++}
++
++IOReturn
++SweetWlanController::enable(IONetworkInterface *interface __unused)
++{
++	enabled = true;
++	WC_LOG("enable (link %s)", link ? "up" : "down");
++	updateLink();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetWlanController::disable(IONetworkInterface *interface __unused)
++{
++	enabled = false;
++	WC_LOG("disable");
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetWlanController::getHardwareAddress(IOEthernetAddress *address)
++{
++	memcpy(address->bytes, mac, 6);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetWlanController::getMaxPacketSize(UInt32 *maxSize) const
++{
++	*maxSize = kIOEthernetMaxPacketSize;
++	return kIOReturnSuccess;
++}
++
++UInt32
++SweetWlanController::outputPacket(mbuf_t m, void *param __unused)
++{
++	uint8_t frame[kIOEthernetMaxPacketSize];
++	size_t len = mbuf_pkthdr_len(m);
++	if (!link || len < 14 || len > sizeof(frame) || mbuf_copydata(m, 0, len, frame) != 0 ||
++	    !topaz_wlan_transmit(frame, len)) {
++		out_drop++;
++	} else if (++out_count <= 20) {
++		WC_LOG("out %u: %u bytes, type %02x%02x", out_count, (unsigned)len, frame[12], frame[13]);
++	}
++	freePacket(m);
++	return kIOReturnOutputSuccess;
++}
++
++IOReturn SweetWlanController::setPromiscuousMode(bool active __unused) { return kIOReturnSuccess; }
++IOReturn SweetWlanController::setMulticastMode(bool active __unused) { return kIOReturnSuccess; }
++IOReturn SweetWlanController::setMulticastList(IOEthernetAddress *addrs __unused, UInt32 count __unused) { return kIOReturnSuccess; }
++
++/* from sweet_wlan.c once the radio is ready */
++extern "C" void
++sweet_wlanc_start(const uint8_t m[6])
++{
++	if (wc != NULL) {
++		return;
++	}
++	IOService *res = IOService::getResourceService();
++	SweetWlanNub *nub = OSTypeAlloc(SweetWlanNub);
++	if (res == NULL || nub == NULL || !nub->init()) {
++		WC_LOG("nub alloc failed");
++		return;
++	}
++	nub->setName("sweet-wlan");
++	nub->setProperty("built-in", true);
++	if (!nub->attach(res)) {
++		WC_LOG("nub attach failed");
++		return;
++	}
++	nub->registerService();
++	SweetWlanController *c = OSTypeAlloc(SweetWlanController);
++	if (c == NULL || !c->init()) {
++		WC_LOG("controller alloc failed");
++		return;
++	}
++	memcpy(c->mac, m, 6);
++	if (!c->attach(nub) || !c->start(nub)) {
++		WC_LOG("controller start failed");
++		c->detach(nub);
++		return;
++	}
++	c->registerService();
++	wc = c;
++}
++
++extern "C" void
++sweet_wlanc_link(bool up)
++{
++	if (wc == NULL) {
++		return;
++	}
++	wc->link = up;
++	WC_LOG("link %s", up ? "up" : "down");
++	wc->updateLink();
++}
++
++/* frames from the radio, on sweet_wlan.c's rx thread (one thread: inputPacket is serialized) */
++extern "C" void
++sweet_wlanc_input(const uint8_t *frame, size_t length)
++{
++	SweetWlanController *c = wc;
++	if (c == NULL || c->netif == NULL || !c->enabled || length < 14 || length > kIOEthernetMaxPacketSize) {
++		return;
++	}
++	mbuf_t m = c->allocatePacket((UInt32)length);
++	if (m == NULL) {
++		return;
++	}
++	/* the chain may have more than one mbuf; inputPacket sets the lengths along it */
++	if (mbuf_copyback(m, 0, length, frame, MBUF_WAITOK) != 0) {
++		c->freePacket(m);
++		return;
++	}
++	if (++c->in_count <= 20) {
++		WC_LOG("in %u: %u bytes, type %02x%02x", c->in_count, (unsigned)length, frame[12], frame[13]);
++	}
++	c->netif->inputPacket(m, (UInt32)length);
++}
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 92f3e26..c17c4be 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -35,6 +35,12 @@
+ const char * gIOKernelConfigTables =
+     "("
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++    "   {"
++    "     'IOClass'         = IONetworkStack;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOMatchCategory' = IONetworkStack;"
++    "   },"
+     "   {"
+     "     'IOClass'         = SweetPlatformExpert;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 7613d9b..bb2814e 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -199,6 +199,13 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+ Tests.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+ IODMACommand.iig.cpo_CXXWARNFLAGS_ADD += -Wno-duplicate-decl-specifier
+ 
++# SWEET: Apple OSS IONetworkingFamily built in, compiled like the kext (warnings off).
++SWEET_NET_OBJS = IOEthernetController.cpo IOEthernetInterface.cpo IOKernelDebugger.cpo IOMbufMemoryCursor.cpo IONetworkController.cpo IONetworkData.cpo IONetworkInterface.cpo IONetworkMedium.cpo IONetworkStack.cpo IONetworkUserClient.cpo IOOutputQueue.cpo IOPacketQueue.cpo
++$(foreach o,$(SWEET_NET_OBJS),$(eval $(o)_CFLAGS_ADD += -D__PRIVATE_SPI__ -I$(SRCROOT)/iokit/Families/IONetworking))
++$(foreach o,$(SWEET_NET_OBJS),$(eval $(o)_CXXWARNFLAGS_ADD += -w))
++SweetWlanController.cpo_CFLAGS_ADD += -D__PRIVATE_SPI__
++SweetWlanController.cpo_CXXWARNFLAGS_ADD += -Wno-error
++
+ # Rebuild if per-file overrides change
+ ${OBJS}: $(firstword $(MAKEFILE_LIST))
+ 
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 5fb0a52..5f16440 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -148,3 +148,18 @@ iokit/Kernel/IOWorkloadConfig.cpp			optional iokitcpp
+ 
+ # Skywalk
+ iokit/bsddev/skywalk/IOSkywalkSupport.cpp		optional iokitcpp skywalk
++
++# Apple OSS IONetworkingFamily-170.140.2, staged by xnu/patches/0201-stage-ionetworking.sh (SWEET Wi-Fi)
++iokit/Families/IONetworking/IOEthernetController.cpp		optional iokitcpp
++iokit/Families/IONetworking/IOEthernetInterface.cpp		optional iokitcpp
++iokit/Families/IONetworking/IOKernelDebugger.cpp		optional iokitcpp
++iokit/Families/IONetworking/IOMbufMemoryCursor.cpp		optional iokitcpp
++iokit/Families/IONetworking/IONetworkController.cpp		optional iokitcpp
++iokit/Families/IONetworking/IONetworkData.cpp		optional iokitcpp
++iokit/Families/IONetworking/IONetworkInterface.cpp		optional iokitcpp
++iokit/Families/IONetworking/IONetworkMedium.cpp		optional iokitcpp
++iokit/Families/IONetworking/IONetworkStack.cpp		optional iokitcpp
++iokit/Families/IONetworking/IONetworkUserClient.cpp		optional iokitcpp
++iokit/Families/IONetworking/IOOutputQueue.cpp		optional iokitcpp
++iokit/Families/IONetworking/IOPacketQueue.cpp		optional iokitcpp
++iokit/Kernel/arm/SweetWlanController.cpp		optional iokitcpp
