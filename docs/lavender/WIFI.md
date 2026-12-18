@@ -581,6 +581,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   No panic.
 - Boot 119 (CI 50302628470): rx hook fixed.
 
+## Boot 119: iOS configures and uses Wi-Fi itself
+
+- `wlanif=2048`, kernel 0199ah: configd named the interface en0; iOS ran DHCP
+  itself (discover, the hotspot's offer and ACK to our MAC, request), then ARP
+  probes for the address (IPv4 conflict detection), IPv6 router/neighbour
+  discovery, mDNS. No kernel DHCP, no boot-arg address.
+- Then iOS used the link heavily: in the 2 minutes after the join the radio counted
+  37944 received MSDUs and 18418 transmitted frames (all completed ok), mostly
+  unicast IPv6 to and from the hotspot. No panic; the reboot command worked.
+- Remaining for Wi-Fi: the SSID/passphrase still come from boot-args (tmp/wlan.args,
+  local only); WPA3-SAE; the real MAC; iOS's Wi-Fi UI (it sees an Ethernet port,
+  not 802.11). Beware: iOS downloads a lot on first contact (hotspot data).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
