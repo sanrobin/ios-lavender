@@ -291,6 +291,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   so the numeric passphrase reached the code as an empty string and the PMK was
   wrong. Fix: PE_parse_boot_arg_str for wlan_ssid/wlan_pass (boot 92, CI 50212401806).
 
+## Boot 92 (CI 50212401806): joined (WPA2-PSK)
+
+- 7576 ms join started; auth status 0; assoc status 0 (AID 2); 4-way handshake
+  message 1 -> message 2 -> keys: "WPA2 keys installed (group key yes, idx 1)" and
+  "joined" at 7620 ms, 44 ms after the start. The kernel did PBKDF2, the EAPOL MIC
+  and the GTK key unwrap; the firmware does the CCMP.
+- The link stayed up through scans 2 and 3 (no deauth or disassoc); HTT delivered
+  61 and then 99 received data MSDUs from the AP (broadcast traffic, decrypted).
+  No FATAL; the reboot to recovery worked.
+- Next: an iOS-facing network interface (an IOEthernetController on top of
+  topaz_wlan_transmit and the RX path), then DHCP from iOS; and stop the periodic
+  scans while joined. WPA3-SAE-only networks still need SAE.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
