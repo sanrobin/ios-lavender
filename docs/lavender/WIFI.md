@@ -366,6 +366,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   fragment bits), with "ifnet_input returned" after each received one, and the
   query steps.
 
+## Boot 98 (CI 50227427110): hung before the first frame line
+
+- Joined, IFF_UP, "rx frames go to the stack now", then nothing: the phone hung
+  before even the first frame line (boot 97 had run for seconds). So the hang is not
+  tied to one frame type; it starts once frames go to the stack, at a random time.
+  No panic in pstore.
+- One real flaw found: wl_output used one static buffer while the stack can call
+  if_output from several threads at once (a torn frame could crash the firmware,
+  and a firmware crash stalls the whole phone, as in boot 94).
+- Boot 99 (CI 50230023026): output mbufs are queued and the io thread copies and
+  sends them one at a time (as the USB driver does). Test bits in `wlanif`:
+  8 no multicast in, 16 not our own echoed frames in, 32 no stack output.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
