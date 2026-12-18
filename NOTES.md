@@ -70,6 +70,7 @@
 - **Boot 105: raw pings without the stack: first 42 replies, then RX starves (~10 s); TX all ok; the stop ~47 s after the join.** Lead: the HTT RX ring leaks slots (entries not recognised are skipped, never reposted). Boot 106 (CI 50245547327): in-order accounting in the heartbeat.
 - **Boot 106: no ring leak; 138/185 MSDUs were in-order *offload* indications (7-byte htt_rx_offload_msdu header + 802.11 frame, ath10k), which our code dropped; no stop this run.** Boot 107 (CI 50248259055): offload decoding.
 - Boot 107: almost every MSDU was offload; the ath10k 7-byte header reads as length 0, so nothing decoded, DHCP never finished; no stop (120 s heartbeat). Boot 108 (CI 50250200392): offload buffer hex dumps, descriptor-layout fallback.
+- Boot 108: offload-flagged buffers are normal descriptor + native-wifi frames; decoded, DHCP works, but ping replies still stop after 41 (~10 s); no stop. Boot 109 (CI 50252484574): per-MSDU trace 36-135.
 - **Handoff (2026-12-18 ~08:45): phone in recovery.** Next for Wi-Fi: an iOS-facing interface (IOEthernetController over topaz_wlan_transmit/RX, then DHCP from iOS); no periodic scans while joined; SAE for WPA3-only networks; MAC address from persist.
 - CI artifact downloads were very slow (~150 KB/s, gh run download hung twice): fetch the artifact zip with curl -C - (resumable) instead. It can now use the RPM client (rpm_vote/rpm_req in sweet_usb.c, 0190) for the WCN3990 regulators listed in docs/lavender/WIFI.md on that branch.
 - Haptics: untested (the test phone's motor is broken).
