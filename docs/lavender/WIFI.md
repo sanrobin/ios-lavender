@@ -353,6 +353,19 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   ARP only), an rx thread hands them to the stack, the first 6 are logged first.
   `wlanif=7` restores the old way.
 
+## Boot 97 (CI 50224375523): ping through the iOS stack, then a hang during DNS
+
+- With the rx thread, received frames reached the stack without trouble (mDNS
+  multicast, broadcasts, our own DHCP broadcasts echoed by the AP, ARP). DHCP again;
+  en0 configured; **ping of the gateway through a kernel ICMP socket: reply in
+  9.2 ms** (ARP resolved over the air, echo request and reply through ip_input).
+- Then the DNS query (UDP to the hotspot, port 53) went out and the phone hung
+  before the result was logged (the watchdog rebooted it). Only the first 6 received
+  frames were logged, so the frame that arrived last is unknown.
+- Boot 98 (CI 50226494131): every frame each way logged (type, IP protocol, ports,
+  fragment bits), with "ifnet_input returned" after each received one, and the
+  query steps.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
