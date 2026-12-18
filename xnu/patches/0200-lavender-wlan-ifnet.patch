@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,586 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -260,6 +260,7 @@ new file mode 100644
 +		}
 +		o += 2 + l;
 +	}
++	WL_LOG("dhcp: reply type %d seen (radio thread)", type);
 +	if ((type == 2 && dh_got == 0) || ((type == 5 || type == 6) && dh_got == 2)) {
 +		dh_yiaddr = get32(b + 16);
 +		if (server != 0) {
