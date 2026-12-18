@@ -1,0 +1,588 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0200: the WCN3990 station as an iOS network interface (en0): ifnet over the TopazModem frame API, DHCP, default route, stack checks
+
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_wlan.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_wlan.c
+@@ -0,0 +1,568 @@
++/*
++ * lavender: the WCN3990 station as an iOS network interface (en0).
++ *
++ * TopazModem.cpp (patch 0199) runs the radio and the WPA2 station and offers an
++ * Ethernet frame API: topaz_wlan_transmit() for frames out, topaz_wlan_rx_hook for
++ * frames in (called on the radio thread) and topaz_wlan_link_hook for join/leave.
++ * This file puts an Ethernet ifnet on top of it, and when the link comes up runs a
++ * minimal DHCP client on raw frames, configures the address and the default route,
++ * then checks the stack (ping of the gateway, a DNS query, a TCP connect).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/kpi_socket.h>
++#include <sys/sockio.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/random.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/ether_if_module.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <net/route.h>
++#include <netinet/in.h>
++#include <pexpert/pexpert.h>
++
++extern void (*topaz_wlan_rx_hook)(const uint8_t *frame, size_t length);
++extern void (*topaz_wlan_link_hook)(bool up);
++extern bool topaz_wlan_transmit(const uint8_t *frame, size_t length);
++extern void topaz_wlan_address(uint8_t address[6]);
++void sweet_wlan_attach(void);
++
++#define WL_LOG(fmt, ...) printf("SWEET WLAN: " fmt "\n", ##__VA_ARGS__)
++
++static ifnet_t wl_ifp;
++static uint8_t wl_mac[6];
++static volatile bool wl_link;
++static volatile uint32_t wl_rx, wl_rx_drop, wl_tx, wl_tx_drop;
++
++/* DHCP state (written by the radio thread, read by the DHCP thread) */
++static uint32_t dh_xid;
++static volatile int dh_got;                     /* 2 offer, 5 ack, 6 nak */
++static volatile uint32_t dh_yiaddr, dh_server, dh_mask, dh_router, dh_dns, dh_lease;
++
++/* ---------------------------------------------------------------- ifnet */
++
++static errno_t
++wl_output(ifnet_t ifp, mbuf_t m)
++{
++	static uint8_t buf[1514];
++	size_t len = mbuf_pkthdr_len(m);
++	bool ok = false;
++	if (wl_link && len >= 14 && len <= sizeof(buf) && mbuf_copydata(m, 0, len, buf) == 0) {
++		ok = topaz_wlan_transmit(buf, len);     /* copies into its queue */
++	}
++	mbuf_freem(m);
++	if (ok) {
++		wl_tx++;
++		ifnet_stat_increment_out(ifp, 1, len, 0);
++	} else {
++		wl_tx_drop++;
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++	}
++	return 0;
++}
++
++static errno_t
++wl_ioctl(ifnet_t ifp, unsigned long cmd, void *data __unused)
++{
++	switch (cmd) {
++	case SIOCSIFADDR:
++	case SIOCAIFADDR:
++		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		return 0;
++	case SIOCSIFFLAGS:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static void
++wl_detach(ifnet_t ifp __unused)
++{
++}
++
++static void dh_sniff(const uint8_t *f, size_t len);
++
++/* radio thread */
++static void
++wl_rx_hook(const uint8_t *frame, size_t length)
++{
++	if (length < 14 || length > 1514 || wl_ifp == NULL) {
++		return;
++	}
++	dh_sniff(frame, length);
++	mbuf_t m = NULL;
++	if (mbuf_allocpacket(MBUF_DONTWAIT, length, NULL, &m) != 0 ||
++	    mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
++		if (m != NULL) {
++			mbuf_freem(m);
++		}
++		wl_rx_drop++;
++		return;
++	}
++	struct ifnet_stat_increment_param st = {};
++	mbuf_pkthdr_setrcvif(m, wl_ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++	(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
++	st.packets_in = 1;
++	st.bytes_in = (uint32_t)length;
++	wl_rx++;
++	ifnet_input(wl_ifp, m, &st);
++}
++
++static void
++wl_link_hook(bool up)
++{
++	wl_link = up;
++	if (wl_ifp != NULL) {
++		ifnet_set_flags(wl_ifp, up ? (IFF_UP | IFF_RUNNING) : 0, IFF_RUNNING | (up ? IFF_UP : 0));
++	}
++	WL_LOG("link %s", up ? "up" : "down");
++}
++
++/* ---------------------------------------------------------------- DHCP on raw frames */
++
++static uint16_t
++ip_csum(const uint8_t *p, size_t n)
++{
++	uint32_t s = 0;
++	for (size_t i = 0; i + 1 < n; i += 2) {
++		s += (uint32_t)(p[i] << 8 | p[i + 1]);
++	}
++	if (n & 1) {
++		s += (uint32_t)(p[n - 1] << 8);
++	}
++	while (s >> 16) {
++		s = (s & 0xffff) + (s >> 16);
++	}
++	return (uint16_t)~s;
++}
++
++static uint8_t *
++put32(uint8_t *p, uint32_t v)                   /* network order */
++{
++	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++	return p + 4;
++}
++
++static uint32_t
++get32(const uint8_t *p)
++{
++	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++}
++
++static bool
++dh_send(int type)
++{
++	uint8_t f[14 + 20 + 8 + 300];
++	bzero(f, sizeof(f));
++	memset(f, 0xff, 6);
++	memcpy(f + 6, wl_mac, 6);
++	f[12] = 0x08; f[13] = 0x00;
++	uint8_t *ip = f + 14, *udp = ip + 20, *b = udp + 8;
++	b[0] = 1; b[1] = 1; b[2] = 6;                   /* BOOTREQUEST, Ethernet */
++	put32(b + 4, dh_xid);
++	b[10] = 0x80;                                   /* broadcast flag */
++	memcpy(b + 28, wl_mac, 6);
++	uint8_t *o = put32(b + 236, 0x63825363);        /* magic cookie */
++	*o++ = 53; *o++ = 1; *o++ = (uint8_t)type;
++	*o++ = 61; *o++ = 7; *o++ = 1; memcpy(o, wl_mac, 6); o += 6;
++	if (type == 3) {
++		*o++ = 50; *o++ = 4; o = put32(o, dh_yiaddr);
++		*o++ = 54; *o++ = 4; o = put32(o, dh_server);
++	}
++	*o++ = 55; *o++ = 4; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 51;
++	*o++ = 255;
++	size_t blen = (size_t)(o - b);
++	if (blen < 300) {
++		blen = 300;
++	}
++	size_t ulen = 8 + blen, iplen = 20 + ulen;
++	ip[0] = 0x45; ip[2] = (uint8_t)(iplen >> 8); ip[3] = (uint8_t)iplen;
++	ip[8] = 64; ip[9] = 17;
++	memset(ip + 16, 0xff, 4);                       /* 0.0.0.0 -> 255.255.255.255 */
++	uint16_t c = ip_csum(ip, 20);
++	ip[10] = (uint8_t)(c >> 8); ip[11] = (uint8_t)c;
++	udp[1] = 68; udp[3] = 67;
++	udp[4] = (uint8_t)(ulen >> 8); udp[5] = (uint8_t)ulen;   /* checksum 0: none */
++	return topaz_wlan_transmit(f, 14 + iplen);
++}
++
++/* radio thread: a DHCP reply for our xid */
++static void
++dh_sniff(const uint8_t *f, size_t len)
++{
++	if (len < 14 + 20 + 8 + 240 || f[12] != 0x08 || f[13] != 0x00) {
++		return;
++	}
++	const uint8_t *ip = f + 14;
++	size_t ihl = (size_t)(ip[0] & 15) * 4;
++	if ((ip[0] >> 4) != 4 || ip[9] != 17 || len < 14 + ihl + 8 + 240) {
++		return;
++	}
++	const uint8_t *udp = ip + ihl, *b = udp + 8;
++	if (udp[2] != 0 || udp[3] != 68 || b[0] != 2 || get32(b + 4) != dh_xid || get32(b + 236) != 0x63825363) {
++		return;
++	}
++	int type = 0;
++	uint32_t server = 0, mask = 0, router = 0, dns = 0, lease = 0;
++	const uint8_t *end = f + len;
++	for (const uint8_t *o = b + 240; o < end && *o != 255;) {
++		if (*o == 0) {
++			o++;
++			continue;
++		}
++		if (o + 2 > end || o + 2 + o[1] > end) {
++			break;
++		}
++		const uint8_t *v = o + 2;
++		uint8_t l = o[1];
++		switch (o[0]) {
++		case 53: if (l >= 1) { type = v[0]; } break;
++		case 54: if (l >= 4) { server = get32(v); } break;
++		case 1:  if (l >= 4) { mask = get32(v); } break;
++		case 3:  if (l >= 4) { router = get32(v); } break;
++		case 6:  if (l >= 4) { dns = get32(v); } break;
++		case 51: if (l >= 4) { lease = get32(v); } break;
++		}
++		o += 2 + l;
++	}
++	if ((type == 2 && dh_got == 0) || ((type == 5 || type == 6) && dh_got == 2)) {
++		dh_yiaddr = get32(b + 16);
++		if (server != 0) {
++			dh_server = server;
++		}
++		dh_mask = mask; dh_router = router; dh_dns = dns; dh_lease = lease;
++		dh_got = type;
++	}
++}
++
++static bool
++dh_wait(int want, int ms)
++{
++	for (int i = 0; i < ms / 50; i++) {
++		if (dh_got == want || dh_got == 6) {
++			return dh_got == want;
++		}
++		delay(50 * 1000);
++	}
++	return false;
++}
++
++#define IP4(a) (a) >> 24, ((a) >> 16) & 255, ((a) >> 8) & 255, (a) & 255
++
++static bool
++dh_run(void)
++{
++	for (int attempt = 0; attempt < 4; attempt++) {
++		read_random(&dh_xid, sizeof(dh_xid));
++		dh_got = 0;
++		if (!dh_send(1)) {
++			WL_LOG("dhcp: discover not queued");
++			delay(500 * 1000);
++			continue;
++		}
++		if (!dh_wait(2, 3000)) {
++			WL_LOG("dhcp: no offer (attempt %d)", attempt + 1);
++			continue;
++		}
++		WL_LOG("dhcp: offer %u.%u.%u.%u from %u.%u.%u.%u", IP4(dh_yiaddr), IP4(dh_server));
++		(void)dh_send(3);
++		if (dh_wait(5, 3000)) {
++			WL_LOG("dhcp: ACK %u.%u.%u.%u mask %u.%u.%u.%u router %u.%u.%u.%u dns %u.%u.%u.%u lease %u s",
++			    IP4(dh_yiaddr), IP4(dh_mask), IP4(dh_router), IP4(dh_dns), dh_lease);
++			return true;
++		}
++		WL_LOG("dhcp: %s (attempt %d)", dh_got == 6 ? "NAK" : "no ack", attempt + 1);
++	}
++	return false;
++}
++
++/* ---------------------------------------------------------------- configuration and checks */
++
++static void
++sin_set(struct sockaddr_in *a, uint32_t addr)
++{
++	bzero(a, sizeof(*a));
++	a->sin_len = sizeof(*a);
++	a->sin_family = AF_INET;
++	a->sin_addr.s_addr = htonl(addr);
++}
++
++static errno_t
++wl_configure(void)
++{
++	socket_t so = NULL;
++	errno_t err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
++	if (err != 0) {
++		return err;
++	}
++	struct ifaliasreq ifra;
++	bzero(&ifra, sizeof(ifra));
++	snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "en0");
++	uint32_t mask = dh_mask ? dh_mask : 0xffffff00;
++	sin_set((struct sockaddr_in *)&ifra.ifra_addr, dh_yiaddr);
++	sin_set((struct sockaddr_in *)&ifra.ifra_mask, mask);
++	sin_set((struct sockaddr_in *)&ifra.ifra_broadaddr, dh_yiaddr | ~mask);
++	err = sock_ioctl(so, SIOCAIFADDR, &ifra);
++	sock_close(so);
++	if (err != 0 || dh_router == 0) {
++		return err;
++	}
++	/* default route via the router, through a routing socket */
++	struct {
++		struct rt_msghdr h;
++		struct sockaddr_in dst, gw, mask;
++	} rt;
++	bzero(&rt, sizeof(rt));
++	rt.h.rtm_msglen = sizeof(rt);
++	rt.h.rtm_version = RTM_VERSION;
++	rt.h.rtm_type = RTM_ADD;
++	rt.h.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC;
++	rt.h.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
++	rt.h.rtm_seq = 1;
++	sin_set(&rt.dst, 0);
++	sin_set(&rt.gw, dh_router);
++	sin_set(&rt.mask, 0);
++	err = sock_socket(PF_ROUTE, SOCK_RAW, 0, NULL, NULL, &so);
++	if (err == 0) {
++		struct iovec iov = { &rt, sizeof(rt) };
++		struct msghdr msg;
++		bzero(&msg, sizeof(msg));
++		msg.msg_iov = &iov;
++		msg.msg_iovlen = 1;
++		size_t sent = 0;
++		err = sock_send(so, &msg, 0, &sent);
++		sock_close(so);
++		WL_LOG("default route via %u.%u.%u.%u: err %d", IP4(dh_router), err);
++	}
++	return 0;
++}
++
++static void
++so_timeout(socket_t so, int sec)
++{
++	struct timeval tv = { sec, 0 };
++	(void)sock_setsockopt(so, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++}
++
++static int
++udp_query(int proto, uint32_t to, uint16_t port, const uint8_t *q, size_t qlen, uint8_t *r, size_t rmax, size_t *rlen)
++{
++	socket_t so = NULL;
++	errno_t err = sock_socket(PF_INET, SOCK_DGRAM, proto, NULL, NULL, &so);
++	if (err != 0) {
++		return err;
++	}
++	so_timeout(so, 3);
++	struct sockaddr_in a;
++	sin_set(&a, to);
++	a.sin_port = htons(port);
++	struct iovec iov = { (void *)(uintptr_t)q, qlen };
++	struct msghdr msg;
++	bzero(&msg, sizeof(msg));
++	msg.msg_name = &a;
++	msg.msg_namelen = sizeof(a);
++	msg.msg_iov = &iov;
++	msg.msg_iovlen = 1;
++	size_t n = 0;
++	err = sock_send(so, &msg, 0, &n);
++	if (err == 0) {
++		struct iovec riov = { r, rmax };
++		bzero(&msg, sizeof(msg));
++		msg.msg_iov = &riov;
++		msg.msg_iovlen = 1;
++		err = sock_receive(so, &msg, 0, rlen);
++	}
++	sock_close(so);
++	return err;
++}
++
++static void
++wl_check_ping(void)
++{
++	uint8_t q[16 + 8], r[128];
++	bzero(q, sizeof(q));
++	q[0] = 8;                                       /* echo request */
++	q[4] = 0x57; q[5] = 0x4c; q[7] = 1;
++	memcpy(q + 8, "lavender", 8);
++	uint16_t c = ip_csum(q, sizeof(q));
++	q[2] = (uint8_t)(c >> 8); q[3] = (uint8_t)c;
++	uint64_t t0 = mach_absolute_time();
++	size_t n = 0;
++	int err = udp_query(IPPROTO_ICMP, dh_router, 0, q, sizeof(q), r, sizeof(r), &n);
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	size_t off = (n > 0 && (r[0] >> 4) == 4) ? (size_t)(r[0] & 15) * 4 : 0;   /* the reply may carry its IP header */
++	WL_LOG("ping %u.%u.%u.%u: err %d, %u bytes, type %d, %llu us", IP4(dh_router), err, (unsigned)n,
++	    n > off ? r[off] : -1, ns / 1000);
++}
++
++static uint32_t
++wl_check_dns(const char *name)
++{
++	uint8_t q[64], r[512];
++	size_t n = 0, ql = 12;
++	bzero(q, sizeof(q));
++	q[0] = 0x4c; q[1] = 0x56; q[2] = 0x01; q[5] = 1;   /* id, RD, 1 question */
++	for (const char *s = name; *s;) {
++		const char *dot = strchr(s, '.');
++		size_t l = dot ? (size_t)(dot - s) : strlen(s);
++		q[ql++] = (uint8_t)l;
++		memcpy(q + ql, s, l);
++		ql += l;
++		s += l + (dot ? 1 : 0);
++	}
++	q[ql++] = 0;
++	q[ql++] = 0; q[ql++] = 1; q[ql++] = 0; q[ql++] = 1;   /* A, IN */
++	uint32_t server = dh_dns ? dh_dns : dh_router;
++	int err = udp_query(0, server, 53, q, ql, r, sizeof(r), &n);
++	uint32_t addr = 0;
++	if (err == 0 && n >= ql) {
++		unsigned an = (unsigned)(r[6] << 8 | r[7]);
++		size_t o = ql;
++		for (unsigned i = 0; i < an && o + 12 <= n; i++) {
++			if ((r[o] & 0xc0) == 0xc0) {
++				o += 2;
++			} else {
++				while (o < n && r[o] != 0) {
++					o += 1 + r[o];
++				}
++				o++;
++			}
++			if (o + 10 > n) {
++				break;
++			}
++			unsigned type = (unsigned)(r[o] << 8 | r[o + 1]), rdl = (unsigned)(r[o + 8] << 8 | r[o + 9]);
++			o += 10;
++			if (type == 1 && rdl == 4 && o + 4 <= n) {
++				addr = get32(r + o);
++				break;
++			}
++			o += rdl;
++		}
++	}
++	WL_LOG("dns %s via %u.%u.%u.%u: err %d, %u bytes, A %u.%u.%u.%u", name, IP4(server), err, (unsigned)n, IP4(addr));
++	return addr;
++}
++
++static void
++wl_check_tcp(uint32_t to, uint16_t port)
++{
++	socket_t so = NULL;
++	errno_t err = sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &so);
++	if (err != 0) {
++		WL_LOG("tcp: socket err %d", err);
++		return;
++	}
++	struct sockaddr_in a;
++	sin_set(&a, to);
++	a.sin_port = htons(port);
++	uint64_t t0 = mach_absolute_time();
++	err = sock_connect(so, (struct sockaddr *)&a, MSG_DONTWAIT);
++	int i;
++	for (i = 0; i < 100 && (err == 0 || err == EINPROGRESS) && !sock_isconnected(so); i++) {
++		delay(50 * 1000);
++	}
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	WL_LOG("tcp connect %u.%u.%u.%u:%u: %s (err %d, %llu ms)", IP4(to), port,
++	    sock_isconnected(so) ? "CONNECTED" : "not connected", err, ns / 1000000);
++	sock_close(so);
++}
++
++static void
++wl_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		while (!wl_link) {
++			delay(200 * 1000);
++		}
++		WL_LOG("dhcp: start");
++		if (!dh_run()) {
++			WL_LOG("dhcp: FAILED");
++		} else {
++			errno_t err = wl_configure();
++			WL_LOG("en0 %u.%u.%u.%u %s (err %d)", IP4(dh_yiaddr), err ? "NOT configured" : "configured", err);
++			if (err == 0) {
++				wl_check_ping();
++				uint32_t a = wl_check_dns("captive.apple.com");
++				if (a != 0) {
++					wl_check_tcp(a, 80);
++				}
++				WL_LOG("counters: rx %u (drop %u), tx %u (drop %u)", wl_rx, wl_rx_drop, wl_tx, wl_tx_drop);
++			}
++		}
++		while (wl_link) {
++			delay(500 * 1000);
++		}
++	}
++}
++
++/* called once by TopazModem when the radio is ready (wifi=1) */
++void
++sweet_wlan_attach(void)
++{
++	struct ifnet_init_eparams init;
++	thread_t th;
++
++	if (wl_ifp != NULL) {
++		return;
++	}
++	topaz_wlan_address(wl_mac);
++	bzero(&init, sizeof(init));
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY;
++	init.uniqueid = "lavender-wcn3990";
++	init.uniqueid_len = sizeof("lavender-wcn3990") - 1;
++	init.name = "en";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.type = IFT_ETHER;
++	init.output = wl_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = wl_ioctl;
++	init.detach = wl_detach;
++	init.broadcast_addr = etherbroadcastaddr;
++	init.broadcast_len = ETHER_ADDR_LEN;
++	ifnet_t ifp = NULL;
++	if (ifnet_allocate_extended(&init, &ifp) != 0) {
++		WL_LOG("ifnet_allocate failed");
++		return;
++	}
++	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
++	ifnet_set_hdrlen(ifp, sizeof(struct ether_header));
++	ifnet_set_mtu(ifp, ETHERMTU);
++	ifnet_set_baudrate(ifp, 433000000);
++	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	if (ifnet_attach(ifp, NULL) != 0) {
++		WL_LOG("ifnet_attach failed");
++		return;
++	}
++	ifnet_set_lladdr(ifp, wl_mac, ETHER_ADDR_LEN);
++	errno_t err = proto_plumb(PF_INET, ifp);
++	wl_ifp = ifp;
++	topaz_wlan_rx_hook = wl_rx_hook;
++	topaz_wlan_link_hook = wl_link_hook;
++	if (kernel_thread_start(wl_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++	WL_LOG("en0 attached (%02x:%02x:%02x:%02x:%02x:%02x), inet plumb err %d", wl_mac[0], wl_mac[1], wl_mac[2],
++	    wl_mac[3], wl_mac[4], wl_mac[5], err);
++}
