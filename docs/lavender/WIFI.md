@@ -514,6 +514,13 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   byte queue slots (frames seen so far are < 500 bytes).
 - Boot 114 (CI 50275987283, `wlanif=1027`): bypass DLIL and the en0 input thread:
   IPv4 via proto_input(PF_INET), ARP via inet_arp_handle_input.
+- Boot 114: the same stop with DLIL bypassed. So it is in IPv4/UDP input or in
+  whatever reacts to it, not in DLIL or the en0 input thread.
+- No panic text has ever been seen for these stops (the USB log stops, the screen
+  console in boot 101 showed none), but the pstore console mirror (patch 0141)
+  stopped writing once full, long before the stall. It now wraps, so the recovery's
+  console-ramoops-0 should end with the last lines (and a panic, if there is one).
+- Boot 115 (CI 50279563380, `wlanif=3`): the stall again, with the wrapping pstore.
 
 ## Risks and open questions
 
