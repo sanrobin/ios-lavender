@@ -278,6 +278,18 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   AKM [2 PSK, 8 SAE], cap 0x008c (MFPC 1, MFPR 0) = WPA2/WPA3 transition mode.
   The station code's WPA2-PSK association (RSN IE: CCMP, AKM 2, cap 0) is allowed
   there, so a join test is possible with the owner's passphrase.
+- Note: the AP called "the owner's AP" in boot 89 (ch 149) was this same phone
+  hotspot; its BSSID and channel change each time it is switched on.
+
+## Boot 91 (same kernel, join test with the owner's hotspot)
+
+- **Open-system auth status 0, association status 0 (AID 1)** on 5745 MHz, with
+  the hotspot's menu set to "WPA3" (its beacon still offers AKM 2 PSK + 8 SAE,
+  MFPR 0, so it accepts WPA2-PSK). Crypto self-test (AES key unwrap, PBKDF2) ok.
+- The 4-way handshake then failed after ~2.6 s with EAUTH (80): the log said
+  "passphrase 0 chars". PE_parse_boot_argn stores an all-digit value as a number,
+  so the numeric passphrase reached the code as an empty string and the PMK was
+  wrong. Fix: PE_parse_boot_arg_str for wlan_ssid/wlan_pass (boot 92, CI 50212401806).
 
 ## Risks and open questions
 
