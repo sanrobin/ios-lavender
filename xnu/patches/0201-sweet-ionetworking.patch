@@ -1,9 +1,9 @@
 diff --git a/iokit/Kernel/arm/SweetWlanController.cpp b/iokit/Kernel/arm/SweetWlanController.cpp
 new file mode 100644
-index 0000000..b1d038c
+index 0000000..62664de
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetWlanController.cpp
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,229 @@
 +/*
 + * lavender: the WCN3990 station as an IOKit Ethernet controller, so that iOS
 + * (configd's InterfaceNamer and IPConfiguration) finds and configures it like
@@ -20,6 +20,7 @@ index 0000000..b1d038c
 +#include <IOKit/network/IOEthernetController.h>
 +#include <IOKit/network/IOEthernetInterface.h>
 +#include <IOKit/network/IONetworkMedium.h>
++#include <IOKit/network/IOOutputQueue.h>          /* kIOReturnOutputSuccess */
 +#include <sys/kpi_mbuf.h>
 +
 +extern "C" bool topaz_wlan_transmit(const uint8_t *frame, size_t length);
@@ -39,6 +40,7 @@ index 0000000..b1d038c
 +class SweetWlanController : public IOEthernetController
 +{
 +	OSDeclareDefaultStructors(SweetWlanController);
++	typedef IOEthernetController super;
 +
 +public:
 +	uint8_t mac[6];
@@ -172,7 +174,7 @@ index 0000000..b1d038c
 +	}
 +	IOService *res = IOService::getResourceService();
 +	SweetWlanNub *nub = OSTypeAlloc(SweetWlanNub);
-+	if (res == NULL || nub == NULL || !nub->init()) {
++	if (res == NULL || nub == NULL || !nub->init((OSDictionary *)NULL)) {
 +		WC_LOG("nub alloc failed");
 +		return;
 +	}
@@ -184,7 +186,7 @@ index 0000000..b1d038c
 +	}
 +	nub->registerService();
 +	SweetWlanController *c = OSTypeAlloc(SweetWlanController);
-+	if (c == NULL || !c->init()) {
++	if (c == NULL || !c->init((OSDictionary *)NULL)) {
 +		WC_LOG("controller alloc failed");
 +		return;
 +	}
@@ -249,10 +251,10 @@ index 92f3e26..c17c4be 100644
      "     'IOClass'         = SweetPlatformExpert;"
      "     'IOProviderClass' = IOPlatformExpertDevice;"
 diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
-index 7613d9b..bb2814e 100644
+index 7613d9b..efd5361 100644
 --- a/iokit/conf/Makefile.template
 +++ b/iokit/conf/Makefile.template
-@@ -199,6 +199,13 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
+@@ -199,6 +199,16 @@ TestIOMemoryDescriptor.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  Tests.cpo_CXXWARNFLAGS_ADD += -Wno-unused-parameter
  IODMACommand.iig.cpo_CXXWARNFLAGS_ADD += -Wno-duplicate-decl-specifier
  
@@ -262,6 +264,9 @@ index 7613d9b..bb2814e 100644
 +$(foreach o,$(SWEET_NET_OBJS),$(eval $(o)_CXXWARNFLAGS_ADD += -w))
 +SweetWlanController.cpo_CFLAGS_ADD += -D__PRIVATE_SPI__
 +SweetWlanController.cpo_CXXWARNFLAGS_ADD += -Wno-error
++# Compiled with the kext view of the kernel headers (the private one pulls in
++# headers and C++ templates the family was never built against).
++$(foreach o,$(SWEET_NET_OBJS) SweetWlanController.cpo,$(eval $(o)_CFLAGS_RM += -DXNU_KERNEL_PRIVATE -DIOKIT_KERNEL_PRIVATE))
 +
  # Rebuild if per-file overrides change
  ${OBJS}: $(firstword $(MAKEFILE_LIST))
