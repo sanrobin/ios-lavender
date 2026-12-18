@@ -17,7 +17,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan.c
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,850 @@
 +/*
 + * lavender: the WCN3990 station as an iOS network interface (en0).
 + *
@@ -75,6 +75,7 @@ new file mode 100644
 +static volatile int dh_got;                     /* 2 offer, 5 ack, 6 nak */
 +static volatile uint32_t dh_yiaddr, dh_server, dh_mask, dh_router, dh_dns, dh_lease;
 +static uint8_t dh_srcmac[6];
++static void wl_raw_arp(const uint8_t *f);
 +static volatile uint32_t rp_replies;            /* raw ping test (wlanif bit 9) */
 +
 +/* ---------------------------------------------------------------- ifnet */
@@ -189,6 +190,9 @@ new file mode 100644
 +		if (length >= 14 + ihl + 8 && frame[14 + ihl] == 0 && frame[14 + ihl + 4] == 0x52) {
 +			rp_replies++;
 +		}
++	}
++	if ((wl_mode & 512) && length >= 42 && frame[12] == 0x08 && frame[13] == 0x06) {
++		wl_raw_arp(frame);                      /* no stack in the raw test: answer ARP here */
 +	}
 +	if (!wl_deliver) {
 +		return;
@@ -683,6 +687,34 @@ new file mode 100644
 +	WL_LOG("tcp connect %u.%u.%u.%u:%u: %s (err %d, %llu ms)", IP4(to), port,
 +	    sock_isconnected(so) ? "CONNECTED" : "not connected", err, ns / 1000000);
 +	sock_close(so);
++}
++
++/*
++ * raw test only: reply to ARP requests for our address. Boot 109: without this the
++ * hotspot's ARP entry for us expired after ~10 s (unicast probes, then broadcast
++ * requests every ~0.9 s) and it stopped answering the pings.
++ */
++static void
++wl_raw_arp(const uint8_t *f)
++{
++	static uint32_t answered;
++	const uint8_t *a = f + 14;
++	if (dh_yiaddr == 0 || a[0] != 0 || a[1] != 1 || a[2] != 8 || a[3] != 0 || a[4] != 6 || a[5] != 4 || a[6] != 0 ||
++	    a[7] != 1 || get32(a + 24) != dh_yiaddr) {
++		return;
++	}
++	uint8_t r[42];
++	memcpy(r, a + 8, 6);                        /* to the asker */
++	memcpy(r + 6, wl_mac, 6);
++	r[12] = 0x08; r[13] = 0x06;
++	uint8_t *b = r + 14;
++	b[0] = 0; b[1] = 1; b[2] = 8; b[3] = 0; b[4] = 6; b[5] = 4; b[6] = 0; b[7] = 2;
++	memcpy(b + 8, wl_mac, 6);
++	put32(b + 14, dh_yiaddr);
++	memcpy(b + 18, a + 8, 10);                  /* their MAC and IP */
++	if (topaz_wlan_transmit(r, sizeof(r)) && answered++ < 10) {
++		WL_LOG("raw test: ARP reply %u sent", answered);
++	}
 +}
 +
 +/* test: unicast ICMP echo requests as raw frames, no stack (wlanif bit 9) */
