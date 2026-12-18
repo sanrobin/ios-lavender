@@ -321,6 +321,21 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   waits 1.5 s so the live log shows which step resets the phone. Boot-arg
   `wlanif=` (bit 0 hand frames to the stack, bit 1 DHCP) to switch parts off.
 
+## Boot 94 (CI 50219416626): the first data frame hangs the phone
+
+- Joined again (handshake 12 ms), link hook ok, IFF_UP set, received frames handed
+  to the stack for 1.5 s without trouble, then "dhcp: sending discover 1" and
+  "tx pump: frame 1, 342 bytes, type 0800, to ff:.." were the last lines: the whole
+  phone stopped (no further log from anything, the watchdog rebooted it). EAPOL
+  frames (sent unprotected, unicast) work; this was the first protected data frame.
+- Guess (not verified): the protected bit in the native-wifi header makes the
+  firmware expect a CCMP header the host did not add (ath10k native-wifi mode adds
+  no IV; the firmware encrypts by the peer key); the WCN3990 then crashes and the
+  next copy-engine register access stalls the bus.
+- Boot 95 (CI 50221550842): no protected bit by default (`wlantx=1` brings it back),
+  TX completion and DHCP reply logs. If it still hangs, boot 96 uses the same kernel
+  with `wlanif=2` (received frames not handed to the stack).
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
