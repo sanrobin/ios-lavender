@@ -561,6 +561,26 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   topaz_wlan_transmit/rx hook, so configd sees an Ethernet interface and runs DHCP
   itself.
 
+## IONetworkingFamily built in (patches 0201), boot 118
+
+- Staged from Apple OSS IONetworkingFamily-170.140.2 (`f9f7e57b`, paired with
+  xnu-8796.141.3 in macos-135) into iokit/Families/IONetworking, headers as
+  <IOKit/network/...>; IONetworkStack personality in KernelConfigTables.
+- Build fixes, CI 50293028943 -> 50299895762: the family's BSD #includes sit in
+  extern "C" blocks (the kernel's own headers have C++ templates there), so the
+  staging script moves them out; -idirafter bsd for the private dlil.h (classq);
+  -include OSMetaClass.h (LIBKERN_CONSUMED via bpf.h -> IOSkywalkSupport.h); a
+  C++ -> C bridge for bpfattach. The kext view of the headers (no
+  XNU_KERNEL_PRIVATE) does not work: OSKext.h breaks.
+- SweetWlanController (iokit/Kernel/arm): IOEthernetController with its own work
+  loop under a "built-in" nub, output to topaz_wlan_transmit, input from
+  sweet_wlan.c's rx thread. wlanif bit 2048 selects it instead of the bare ifnet.
+- **Boot 118 (`wlanif=2048`): configd's InterfaceNamer named it en0, enable()
+  came, and iOS itself sent DHCP (342-byte broadcasts), IPv6 ND/RS and ARP.** No
+  frame reached it: the rx hook still returned when the bare ifnet was missing.
+  No panic.
+- Boot 119 (CI 50302628470): rx hook fixed.
+
 ## Risks and open questions
 
 1. **The SMMU is untouched so far.** The anoc2 SMMU has `qcom,skip-init` and
