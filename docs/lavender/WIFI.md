@@ -273,6 +273,11 @@ relocatable, and they span 0x8ac00000-0x92200000 (0x7600000), inside
   time, so its AKM list (WPA2 + WPA3 transition, or SAE only) is still unknown.
 - The station code supports open networks, but joining someone else's open network
   is not done. Next: repeat near the owner's AP to read its RSN IE.
+- Rerun near the owner's phone hotspot (same image): the 2 open networks again,
+  plus the hotspot on ch 36 at -28 dBm: RSN group CCMP, pairwise [CCMP],
+  AKM [2 PSK, 8 SAE], cap 0x008c (MFPC 1, MFPR 0) = WPA2/WPA3 transition mode.
+  The station code's WPA2-PSK association (RSN IE: CCMP, AKM 2, cap 0) is allowed
+  there, so a join test is possible with the owner's passphrase.
 
 ## Risks and open questions
 
