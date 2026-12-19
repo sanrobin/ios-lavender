@@ -1,0 +1,44 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0211: Wi-Fi address in the device tree for wifid (/chosen mac-address-wifi0, wlan local-mac-address)
+
+diff --git a/iokit/Kernel/arm/SweetWlanController.cpp b/iokit/Kernel/arm/SweetWlanController.cpp
+index 5c674c4..6e60e1f 100644
+--- a/iokit/Kernel/arm/SweetWlanController.cpp
++++ b/iokit/Kernel/arm/SweetWlanController.cpp
+@@ -10,6 +10,7 @@
+  * ifnet when boot-arg wlanif has bit 11 (2048).
+  */
+ #include <IOKit/IOLib.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/network/IOEthernetController.h>
+ #include <IOKit/network/IOEthernetInterface.h>
+@@ -260,6 +261,28 @@ sweet_wlanc_start(const uint8_t m[6])
+ 	}
+ 	nub->setName("sweet-wlan");
+ 	nub->setProperty("built-in", true);
++	nub->setProperty("local-mac-address", (void *)m, 6);
++	/*
++	 * 0211: wifid takes the Wi-Fi address from the device tree, as iBoot leaves it:
++	 * /chosen mac-address-wifi0, else local-mac-address of the wlan node or of an
++	 * IONetworkController's providers. Without it wifid stops before its first
++	 * Apple80211 request (Settings: Wi-Fi off, greyed out). The address is only
++	 * known now (0208: from the modem), so put it there before the interface exists.
++	 */
++	{
++		static const char *const where[][2] = {
++			{ "/chosen", "mac-address-wifi0" },
++			{ "/arm-io/wlan", "local-mac-address" },
++		};
++		for (unsigned i = 0; i < sizeof(where) / sizeof(where[0]); i++) {
++			IORegistryEntry *e = IORegistryEntry::fromPath(where[i][0], gIODTPlane);
++			if (e != NULL) {
++				e->setProperty(where[i][1], (void *)m, 6);
++				e->release();
++			}
++			WC_LOG("address -> %s %s: %s", where[i][0], where[i][1], e != NULL ? "set" : "no such node");
++		}
++	}
+ 	if (!nub->attach(res)) {
+ 		WC_LOG("nub attach failed");
+ 		return;
