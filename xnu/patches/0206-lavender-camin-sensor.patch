@@ -1,0 +1,58 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0206: stand-in AppleH10CamIn reports a present module and a known sensor
+
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+index 3ac2a08..fda87e3 100644
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -39,6 +39,15 @@ static uint32_t camin_logs;
+  */
+ static bool camin_powered;
+ static uint32_t camin_channels = 1;
++/*
++ * 0206: H10ISPCaptureDeviceCreate keeps a channel only if the module params
++ * (sel 14) say a module is present (byte 4) and the sensor ID from ISP op
++ * 0x10d (u32 at +0x20, H10ISPDevice::CacheDeviceConfigs) is a known one; op
++ * 0x10d u32 at +0x60 is the number of configs (op 0x106/0x142 each).
++ * Module params byte 0xc != 0 skips the setfile load in ISP_PowerOnCamera.
++ */
++static uint32_t camin_sensor = 0x149;
++static uint32_t camin_setfile = 1;
+ 
+ class AppleH10CamIn : public IOService {
+ 	OSDeclareDefaultStructors(AppleH10CamIn);
+@@ -107,6 +116,13 @@ AppleH10CamInUserClient::ispCommand(uint64_t addr, uint64_t len)
+ 		IOLog("SWEET CAM: torch off, channel %u\n", a0);
+ 		(void)lavender_torch_set(0);
+ 		break;
++	case 0x10d:             /* channel info: sensor ID, number of configs */
++		if (len >= 0x64) {
++			*(uint32_t *)(buf + 0x20) = camin_sensor;
++			*(uint32_t *)(buf + 0x60) = 1;
++		}
++		IOLog("SWEET CAM: ISP op 0x10d channel %u -> sensor %#x, 1 config\n", a0, camin_sensor);
++		break;
+ 	default:
+ 		if (camin_logs++ < CAMIN_MAX_LOGS) {
+ 			IOLog("SWEET CAM: ISP op %#06x len %llu args %#x %#x %#x\n", op, len, a0, a1, a2);
+@@ -169,6 +185,11 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	}
+ 	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
++		if (selector == 14 && args->structureOutputSize >= 0x10) {
++			/* ISP_GetModuleParams: module present, setfile not needed */
++			((uint8_t *)args->structureOutput)[4] = 1;
++			((uint8_t *)args->structureOutput)[0xc] = camin_setfile ? 1 : 0;
++		}
+ 	}
+ 	return kIOReturnSuccess;
+ }
+@@ -182,6 +203,8 @@ sweet_camin_start(void)
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("sweetcamch", &camin_channels, sizeof(camin_channels));
++	(void)PE_parse_boot_argn("sweetcamsensor", &camin_sensor, sizeof(camin_sensor));
++	(void)PE_parse_boot_argn("sweetcamsf", &camin_setfile, sizeof(camin_setfile));
+ 	AppleH10CamIn *cam = OSTypeAlloc(AppleH10CamIn);
+ 	IOService *root = IOService::getResourceService();
+ 	if (cam == NULL || !cam->init() || root == NULL) {
