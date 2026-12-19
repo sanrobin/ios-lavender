@@ -1,0 +1,65 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0219: WLAN teardown deletes the peer before VDEV_DOWN (mac80211 order)
+
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index e995994..3c5093b 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -4974,7 +4974,14 @@ static volatile bool s_join_asked, s_leave_asked;
+  * (DISABLE_KEY: install with cipher NONE), PEER_DELETE and 300 ms for the peer
+  * unmap (ath10k_wait_for_peer_deleted), VDEV_STOP and its VDEV_STOPPED.
+  */
+-enum { TD_NONE, TD_DRAIN, TD_PEER, TD_STOP, TD_WAIT };
++/*
++ * 0219: boot 150's PD failure reason was "Asserted in wlan_vdev.c:_wlan_vdev_down":
++ * the firmware refuses VDEV_DOWN while the AP peer still exists. mac80211's
++ * ieee80211_set_disassoc does sta_info_flush (keys off, peer deleted) before the
++ * BSS_CHANGED_ASSOC that makes ath10k send VDEV_DOWN, so: keys, PEER_DELETE,
++ * 300 ms, VDEV_DOWN, 100 ms, VDEV_STOP.
++ */
++enum { TD_NONE, TD_DRAIN, TD_DOWN, TD_STOP, TD_WAIT };
+ static unsigned s_td_step, s_td_from;
+ static bool s_td_keys;
+ static uint32_t s_td_at, s_td_t0;
+@@ -5729,28 +5736,29 @@ w_join_poll(void)
+ 		if (tx_sent != tx_done && (int32_t)(g_ms - s_td_at) < 0) {
+ 			break;                              /* the data frames still out, up to 200 ms */
+ 		}
+-		if (s_td_from >= S_4WAY && !(s_td_mask & 2)) {
+-			w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
+-		}
+ 		if (s_td_keys) {
+ 			w_install_key(false, 0, WMI_CIPHER_NONE, NULL, 0);
+ 			w_install_key(true, s_gtk_idx, WMI_CIPHER_NONE, NULL, 0);
+ 		}
+-		LOG("t=%u ms: teardown: +%u ms: vdev down%s%s (tx pending %u)", g_ms, g_ms - s_td_t0,
+-		    (s_td_mask & 2) ? " SKIPPED" : "", s_td_keys ? ", keys removed" : "", tx_sent - tx_done);
+-		s_td_step = TD_PEER;
+-		s_td_at = g_ms + 100;
++		if (s_td_from >= S_AUTH && !(s_td_mask & 8)) {
++			w_peer(CMD_PEER_DELETE, TAG_PEER_DELETE, false);
++		}
++		LOG("t=%u ms: teardown: +%u ms: %speer delete%s (tx pending %u)", g_ms, g_ms - s_td_t0,
++		    s_td_keys ? "keys removed, " : "", s_td_from >= S_AUTH && !(s_td_mask & 8) ? "" : " SKIPPED",
++		    tx_sent - tx_done);
++		s_td_step = TD_DOWN;
++		s_td_at = g_ms + 300;
+ 		break;
+-	case TD_PEER:
++	case TD_DOWN:
+ 		if ((int32_t)(g_ms - s_td_at) < 0) {
+ 			break;
+ 		}
+-		if (s_td_from >= S_AUTH && !(s_td_mask & 8)) {
+-			w_peer(CMD_PEER_DELETE, TAG_PEER_DELETE, false);
+-			LOG("t=%u ms: teardown: +%u ms: peer delete", g_ms, g_ms - s_td_t0);
++		if (s_td_from >= S_4WAY && !(s_td_mask & 2)) {
++			w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
++			LOG("t=%u ms: teardown: +%u ms: vdev down", g_ms, g_ms - s_td_t0);
+ 		}
+ 		s_td_step = TD_STOP;
+-		s_td_at = g_ms + 300;
++		s_td_at = g_ms + 100;
+ 		break;
+ 	case TD_STOP:
+ 		if ((int32_t)(g_ms - s_td_at) < 0) {
