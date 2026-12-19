@@ -1,0 +1,203 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0231: clonefile on HFS+ for the MobileInstallation helper (hard-link tree)
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index b8b1e0a..9c3fbf2 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8815,8 +8815,12 @@ out:
+  * clone files or directories, target must not exist.
+  */
+ /* ARGSUSED */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++static int sweet_clone_fallback(proc_t p, struct clonefileat_args *uap, int error, vfs_context_t ctx);
++#endif
++
+ int
+-clonefileat(__unused proc_t p, struct clonefileat_args *uap,
++clonefileat(proc_t p, struct clonefileat_args *uap,
+     __unused int32_t *retval)
+ {
+ 	vnode_t fvp;
+@@ -8846,6 +8850,11 @@ clonefileat(__unused proc_t p, struct clonefileat_args *uap,
+ 	    uap->flags, ctx);
+ 
+ 	vnode_put(fvp);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (error != 0) {
++		error = sweet_clone_fallback(p, uap, error, ctx);
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -14588,3 +14597,169 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * lavender 0231: clonefile on HFS+.
++ *
++ * clonefile(2) is APFS-only; on lavender's HFS+ root it fails (ENOTSUP), and
++ * com.apple.MobileInstallationHelperService stages every app with it
++ * ("Failed to clonefile .../PromiseStaging/<UUID>/Wallet.app/ to
++ * .../com.apple.mobile.installd.staging/temp.X/Wallet.app"), so no app could be
++ * installed. For that helper only (and only with absolute paths), a failed
++ * clone is redone as a tree: directories are created, regular files are hard
++ * linked (they share data with the source, like a clone until written) and
++ * symlinks are recreated. Boot-arg sweetclonelink=0 turns it off.
++ */
++#define SWEET_CLONE_DEPTH 16
++
++static int
++sweet_clone_tree(vfs_context_t ctx, char *src, size_t srclen, char *dst, size_t dstlen, int depth,
++    unsigned *nfiles)
++{
++	vnode_t vp = NULLVP;
++	int error;
++
++	if (depth > SWEET_CLONE_DEPTH) {
++		return ELOOP;
++	}
++	error = vnode_lookup(src, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel());
++	if (error) {
++		return error;
++	}
++	enum vtype type = vnode_vtype(vp);
++	if (type == VREG) {
++		vnode_put(vp);
++		(*nfiles)++;
++		return linkat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(src), AT_FDCWD, CAST_USER_ADDR_T(dst),
++		           0, UIO_SYSSPACE);
++	}
++	if (type == VLNK) {
++		char *target = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++		uio_t auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(auio, CAST_USER_ADDR_T(target), MAXPATHLEN - 1);
++		error = VNOP_READLINK(vp, auio, vfs_context_kernel());
++		vnode_put(vp);
++		if (error == 0) {
++			target[MAXPATHLEN - 1 - uio_resid(auio)] = '\0';
++			error = symlinkat_internal(ctx, CAST_USER_ADDR_T(target), AT_FDCWD, CAST_USER_ADDR_T(dst),
++			    UIO_SYSSPACE);
++		}
++		uio_free(auio);
++		kfree_data(target, MAXPATHLEN);
++		(*nfiles)++;
++		return error;
++	}
++	if (type != VDIR) {
++		vnode_put(vp);
++		return ENOTSUP;
++	}
++
++	/* vnode_attr is large: keep it off the (recursing) kernel stack */
++	struct vnode_attr *va = kalloc_data(2 * sizeof(struct vnode_attr), Z_WAITOK | Z_ZERO);
++	struct vnode_attr *nva = va + 1;
++	VATTR_INIT(va);
++	VATTR_WANTED(va, va_mode);
++	(void)vnode_getattr(vp, va, vfs_context_kernel());
++	VATTR_INIT(nva);
++	VATTR_SET(nva, va_mode, VATTR_IS_SUPPORTED(va, va_mode) ? (va->va_mode & ACCESSPERMS) : 0755);
++	error = mkdir1at(ctx, CAST_USER_ADDR_T(dst), nva, AT_FDCWD, UIO_SYSSPACE);
++	kfree_data(va, 2 * sizeof(struct vnode_attr));
++	if (error) {
++		vnode_put(vp);
++		return error;
++	}
++
++	const size_t bufsize = 8192;
++	char *buf = kalloc_data(bufsize, Z_WAITOK);
++	off_t offset = 0;
++	int eof = 0;
++	while (error == 0 && !eof) {
++		int numdirent = 0;
++		uio_t auio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(auio, CAST_USER_ADDR_T(buf), bufsize);
++		error = VNOP_READDIR(vp, auio, VNODE_READDIR_EXTENDED, &eof, &numdirent, vfs_context_kernel());
++		size_t got = bufsize - (size_t)uio_resid(auio);
++		offset = uio_offset(auio);
++		uio_free(auio);
++		if (error || got == 0) {
++			break;
++		}
++		for (size_t pos = 0; pos < got && error == 0;) {
++			struct direntry *de = (struct direntry *)(void *)(buf + pos);
++			if (de->d_reclen == 0) {
++				break;
++			}
++			pos += de->d_reclen;
++			if (de->d_ino == 0 || (de->d_namlen == 1 && de->d_name[0] == '.') ||
++			    (de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
++				continue;
++			}
++			if (srclen + 1 + de->d_namlen + 1 > MAXPATHLEN || dstlen + 1 + de->d_namlen + 1 > MAXPATHLEN) {
++				error = ENAMETOOLONG;
++				break;
++			}
++			src[srclen] = '/';
++			memcpy(src + srclen + 1, de->d_name, de->d_namlen);
++			src[srclen + 1 + de->d_namlen] = '\0';
++			dst[dstlen] = '/';
++			memcpy(dst + dstlen + 1, de->d_name, de->d_namlen);
++			dst[dstlen + 1 + de->d_namlen] = '\0';
++			error = sweet_clone_tree(ctx, src, srclen + 1 + de->d_namlen, dst, dstlen + 1 + de->d_namlen,
++			    depth + 1, nfiles);
++			src[srclen] = '\0';
++			dst[dstlen] = '\0';
++		}
++	}
++	kfree_data(buf, bufsize);
++	vnode_put(vp);
++	return error;
++}
++
++static int
++sweet_clone_fallback(proc_t p, struct clonefileat_args *uap, int error, vfs_context_t ctx)
++{
++	static unsigned said;
++	uint32_t on = 1;
++	char name[33];
++	size_t len;
++
++	if (error != ENOTSUP && error != EOPNOTSUPP) {
++		return error;
++	}
++	(void)PE_parse_boot_argn("sweetclonelink", &on, sizeof(on));
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (!on || strncmp(name, "com.apple.MobileInstallationHelp", 32) != 0 ||
++	    uap->src_dirfd != AT_FDCWD || uap->dst_dirfd != AT_FDCWD) {
++		if (said < 3) {
++			said++;
++			printf("SWEET clone: %s clonefile -> error %d (no fallback)\n", name, error);
++		}
++		return error;
++	}
++	char *src = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	char *dst = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	int e = copyinstr(uap->src, src, MAXPATHLEN, &len);
++	if (e == 0) {
++		e = copyinstr(uap->dst, dst, MAXPATHLEN, &len);
++	}
++	if (e == 0 && (src[0] != '/' || dst[0] != '/')) {
++		e = error;
++	}
++	if (e == 0) {
++		size_t sl = strlen(src), dl = strlen(dst);
++		while (sl > 1 && src[sl - 1] == '/') {
++			src[--sl] = '\0';
++		}
++		while (dl > 1 && dst[dl - 1] == '/') {
++			dst[--dl] = '\0';
++		}
++		unsigned nfiles = 0;
++		e = sweet_clone_tree(ctx, src, sl, dst, dl, 0, &nfiles);
++		printf("SWEET clone: %s -> %s: %u links (error %d)\n", src, dst, nfiles, e);
++	}
++	kfree_data(src, MAXPATHLEN);
++	kfree_data(dst, MAXPATHLEN);
++	return e;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
