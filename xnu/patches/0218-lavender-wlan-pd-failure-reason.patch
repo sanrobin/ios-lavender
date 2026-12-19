@@ -1,0 +1,90 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0218: log the WLAN PD failure reason (pd-mapper PFR), wlan_tdmask to skip teardown steps
+
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 6572077..e995994 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -2245,6 +2245,26 @@ pdm_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *
+ 	qm_init(&m, txn, msg);
+ 	if (msg != 0x21) {                      /* PFR etc.: just say OK */
+ 		LOG("t=%u ms: pd-mapper: msg %x", g_ms, msg);
++		if (msg == 0x24) {
++			/*
++			 * 0218: SERVREG_LOC_PFR_REQ, the protection domain's failure reason,
++			 * sent when the WLAN PD goes down: {1: service, 2: reason}, strings.
++			 */
++			for (uint8_t t = 1; t <= 3; t++) {
++				char str[260];
++				uint16_t l = 0;
++				if (qm_find(d, len, t, &l) == NULL) {
++					continue;
++				}
++				qm_string(d, len, t, str, sizeof(str));
++				for (char *c = str; *c; c++) {
++					if (*c < 0x20 || *c > 0x7e) {
++						*c = '.';
++					}
++				}
++				LOG("t=%u ms: pd-mapper: PD failure reason, tlv %u (%u bytes): %s", g_ms, t, l, str);
++			}
++		}
+ 		qm_result(&m, true);
+ 		qm_send(&m, PORT_PDM, node, port);
+ 		return;
+@@ -4959,6 +4979,8 @@ static unsigned s_td_step, s_td_from;
+ static bool s_td_keys;
+ static uint32_t s_td_at, s_td_t0;
+ static uint32_t s_gtk_idx = 1;
++/* 0218: boot-arg wlan_tdmask: bit 0 no deauth, bit 1 no VDEV_DOWN, bit 2 no key removal, bit 3 no PEER_DELETE */
++static uint32_t s_td_mask, s_td_mask_read;
+ /*
+  * 0216: boot 146 showed that VDEV_DOWN + PEER_DELETE on a live link crash the
+  * WLAN firmware by themselves (0.12 s later, before any VDEV_STOP). wifid always
+@@ -5482,12 +5504,16 @@ static void
+ w_teardown(void)
+ {
+ 	if (s_state >= S_START) {
++		if (!s_td_mask_read) {
++			s_td_mask_read = 1;
++			(void)PE_parse_boot_argn("wlan_tdmask", &s_td_mask, sizeof(s_td_mask));
++		}
+ 		s_td_from = s_state;
+-		s_td_keys = s_ptk_set;
++		s_td_keys = s_ptk_set && !(s_td_mask & 4);
+ 		s_td_t0 = g_ms;
+ 		s_td_step = TD_DRAIN;
+ 		s_td_at = g_ms + 200;
+-		if (s_state >= S_ASSOC) {
++		if (s_state >= S_ASSOC && !(s_td_mask & 1)) {
+ 			uint8_t f[26];
+ 			uint8_t *q = w_mgmt_hdr(f, FC_DEAUTH);
+ 			q[0] = 3;                           /* reason 3: the station is leaving */
+@@ -5703,15 +5729,15 @@ w_join_poll(void)
+ 		if (tx_sent != tx_done && (int32_t)(g_ms - s_td_at) < 0) {
+ 			break;                              /* the data frames still out, up to 200 ms */
+ 		}
+-		if (s_td_from >= S_4WAY) {
++		if (s_td_from >= S_4WAY && !(s_td_mask & 2)) {
+ 			w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
+ 		}
+ 		if (s_td_keys) {
+ 			w_install_key(false, 0, WMI_CIPHER_NONE, NULL, 0);
+ 			w_install_key(true, s_gtk_idx, WMI_CIPHER_NONE, NULL, 0);
+ 		}
+-		LOG("t=%u ms: teardown: +%u ms: vdev down%s (tx pending %u)", g_ms, g_ms - s_td_t0,
+-		    s_td_keys ? ", keys removed" : "", tx_sent - tx_done);
++		LOG("t=%u ms: teardown: +%u ms: vdev down%s%s (tx pending %u)", g_ms, g_ms - s_td_t0,
++		    (s_td_mask & 2) ? " SKIPPED" : "", s_td_keys ? ", keys removed" : "", tx_sent - tx_done);
+ 		s_td_step = TD_PEER;
+ 		s_td_at = g_ms + 100;
+ 		break;
+@@ -5719,7 +5745,7 @@ w_join_poll(void)
+ 		if ((int32_t)(g_ms - s_td_at) < 0) {
+ 			break;
+ 		}
+-		if (s_td_from >= S_AUTH) {
++		if (s_td_from >= S_AUTH && !(s_td_mask & 8)) {
+ 			w_peer(CMD_PEER_DELETE, TAG_PEER_DELETE, false);
+ 			LOG("t=%u ms: teardown: +%u ms: peer delete", g_ms, g_ms - s_td_t0);
+ 		}
