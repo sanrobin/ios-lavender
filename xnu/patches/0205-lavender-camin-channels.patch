@@ -1,0 +1,78 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0205: stand-in AppleH10CamIn reports one powered channel (flashlight)
+
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+index 8237745..3ac2a08 100644
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -28,7 +28,17 @@ extern "C" void proc_selfname(char *buf, int size);
+ extern "C" void sweet_camin_start(void);
+ 
+ static uint32_t camin_logs;
+-#define CAMIN_MAX_LOGS 600
++#define CAMIN_MAX_LOGS 2000
++/*
++ * 0205: the plugin's start-up (H10ISPDevice::ISP_PowerOnCamera) is sel 11
++ * power on, sel 5 ISP_IsPowered, sel 61 ISP_IsFirmwareLoaded, sel 39
++ * ISP_GetNumChannels. Answering 0 channels left the flashlight with no camera
++ * stream to drive: report sweetcamch channels (default 1, the rear camera)
++ * and powered/loaded once sel 11 came. Sel 14 is ISP_GetModuleParams (0x698
++ * bytes, left zero).
++ */
++static bool camin_powered;
++static uint32_t camin_channels = 1;
+ 
+ class AppleH10CamIn : public IOService {
+ 	OSDeclareDefaultStructors(AppleH10CamIn);
+@@ -103,6 +113,16 @@ AppleH10CamInUserClient::ispCommand(uint64_t addr, uint64_t len)
+ 		}
+ 		break;
+ 	}
++	if (camin_logs < CAMIN_MAX_LOGS && len > 20) {
++		/* the rest of the command, for the commands that are not understood yet */
++		char hex[3 * 48 + 1];
++		uint32_t n = len - 20 > 48 ? 48 : (uint32_t)(len - 20);
++		for (uint32_t i = 0; i < n; i++) {
++			snprintf(hex + 3 * i, 4, " %02x", buf[20 + i]);
++		}
++		camin_logs++;
++		IOLog("SWEET CAM:   op %#06x +20:%s\n", op, hex);
++	}
+ 	md->writeBytes(0, buf, len);     /* answered in place: status words stay 0 */
+ 	md->complete();
+ 	md->release();
+@@ -127,6 +147,26 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = 0;
+ 	}
++	switch (selector) {
++	case 11:                /* ISP_PowerOnCamera */
++		camin_powered = true;
++		break;
++	case 12:                /* ISP_PowerOffCamera (guess): keep reporting powered */
++		break;
++	case 5:                 /* ISP_IsPowered */
++	case 61:                /* ISP_IsFirmwareLoaded */
++		if (args->scalarOutputCount > 0) {
++			args->scalarOutput[0] = camin_powered ? 1 : 0;
++		}
++		break;
++	case 39:                /* ISP_GetNumChannels */
++		if (args->scalarOutputCount > 0) {
++			args->scalarOutput[0] = camin_channels;
++		}
++		break;
++	default:
++		break;
++	}
+ 	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 	}
+@@ -141,6 +181,7 @@ sweet_camin_start(void)
+ 	if (!on) {
+ 		return;
+ 	}
++	(void)PE_parse_boot_argn("sweetcamch", &camin_channels, sizeof(camin_channels));
+ 	AppleH10CamIn *cam = OSTypeAlloc(AppleH10CamIn);
+ 	IOService *root = IOService::getResourceService();
+ 	if (cam == NULL || !cam->init() || root == NULL) {
