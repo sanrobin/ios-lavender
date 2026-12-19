@@ -1,0 +1,22 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0214: Wi-Fi interface media type IEEE 802.11 (IO80211 interface list)
+
+diff --git a/iokit/Kernel/arm/SweetWlanController.cpp b/iokit/Kernel/arm/SweetWlanController.cpp
+index 6e60e1f..991a7db 100644
+--- a/iokit/Kernel/arm/SweetWlanController.cpp
++++ b/iokit/Kernel/arm/SweetWlanController.cpp
+@@ -155,7 +155,13 @@ SweetWlanController::start(IOService *provider)
+ 		return false;
+ 	}
+ 	OSDictionary *media = OSDictionary::withCapacity(1);
+-	medium = IONetworkMedium::medium(kIOMediumEthernetAuto, 433000000ULL);
++	/*
++	 * 0214: IO80211.framework's interface list (_getIfListCopy, from getifaddrs)
++	 * counts only interfaces whose media type is IFM_IEEE80211 (boot 144: 11
++	 * interfaces, count 0, so wifid had no device and Settings showed Wi-Fi off,
++	 * greyed out). topaz's en0 answered IFM_IEEE80211 | IFM_AUTO.
++	 */
++	medium = IONetworkMedium::medium(wc_80211 ? kIOMediumIEEE80211Auto : kIOMediumEthernetAuto, 433000000ULL);
+ 	if (media == NULL || medium == NULL || !IONetworkMedium::addMedium(media, medium) ||
+ 	    !publishMediumDictionary(media)) {
+ 		WC_LOG("medium dictionary failed");
