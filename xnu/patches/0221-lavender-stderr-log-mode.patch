@@ -1,0 +1,29 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0221: sweetstderrmode boot-arg sets OS_ACTIVITY_MODE for the sweetstderr programs
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 7991203..5942d0c 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5764,6 +5764,21 @@ exec_extract_strings(struct image_params *imgp)
+ 					added++;
+ 				}
+ 			}
++			/*
++			 * 0221: boot-arg sweetstderrmode=info|debug -> OS_ACTIVITY_MODE, so the
++			 * os_log info/debug messages (FigFlashlight's traces) reach stderr too.
++			 */
++			static char mode[48];
++			char val[16];
++			if (mode[0] == 0 && PE_parse_boot_arg_str("sweetstderrmode", val, sizeof(val)) && val[0] != 0) {
++				snprintf(mode, sizeof(mode), "OS_ACTIVITY_MODE=%s", val);
++			}
++			if (mode[0] != 0 && imgp->ip_argspace >= new_ptr_size + (int)strlen(mode) + 1 &&
++			    exec_add_user_string(imgp, CAST_USER_ADDR_T(mode), UIO_SYSSPACE, TRUE) == 0) {
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				added++;
++			}
+ 			printf("sweet: %s gets %u stderr log variables\n", base, added);
+ 		}
+ 	}
