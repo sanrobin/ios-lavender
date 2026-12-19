@@ -1,0 +1,28 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0226: sdapps creates the datamigrator sentinel
+
+diff --git a/bsd/dev/sweet_sdapps.c b/bsd/dev/sweet_sdapps.c
+index 3d0cffa..56718db 100644
+--- a/bsd/dev/sweet_sdapps.c
++++ b/bsd/dev/sweet_sdapps.c
+@@ -121,6 +121,20 @@ sweet_sdapps_thread(void *arg __unused, wait_result_t wr __unused)
+ 		vnode_close(vp, FWRITE, ctx);
+ 	}
+ 	printf("sdapps: DataMigration.plist LastSystemVersion 20H1 (migration once): error %d\n", error);
++
++	/* 0226: the plist alone does not trigger it; datamigrator migrates when its sentinel exists
++	 * ("Migration sentinel present. Migration necessary.") and removes it itself. */
++	vp = NULLVP;
++	error = vnode_open("/private/var/datamigrator/migrate", O_CREAT | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, 501);
++		VATTR_SET(&va, va_gid, 501);
++		(void)vnode_setattr(vp, &va, ctx);
++		vnode_close(vp, FWRITE, ctx);
++	}
++	printf("sdapps: sentinel /private/var/datamigrator/migrate: error %d\n", error);
+ out:
+ 	thread_terminate(current_thread());
+ }
