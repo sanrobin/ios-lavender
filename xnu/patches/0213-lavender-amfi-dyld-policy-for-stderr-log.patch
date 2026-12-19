@@ -1,0 +1,104 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0213: "AMFI" dyld policy call so libsystem_trace honours the stderr log switches (sweetstderr)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ca64a00..7991203 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5747,15 +5747,24 @@ exec_extract_strings(struct image_params *imgp)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	{
+ 		/* 0212: os_log to stderr for the programs named in boot-arg sweetstderr (sys_generic.c) */
+-		static const char dt_mode[] = "OS_ACTIVITY_DT_MODE=YES";
++		/* 0213: boot 143 showed DT mode alone writes nothing; also the other stderr switches libsystem_trace and CF know */
++		static const char *const env[] = {
++			"OS_ACTIVITY_DT_MODE=YES", "ACTIVITY_LOG_STDERR=1", "CFLOG_FORCE_STDERR=1",
++		};
+ 		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+ 		const char *base = strrchr(path, '/');
+ 		base = base ? base + 1 : path;
+-		if (sweet_stderr_wanted(base) && imgp->ip_argspace >= new_ptr_size + (int)sizeof(dt_mode) &&
+-		    exec_add_user_string(imgp, CAST_USER_ADDR_T(dt_mode), UIO_SYSSPACE, TRUE) == 0) {
+-			imgp->ip_argspace -= new_ptr_size;
+-			imgp->ip_envc++;
+-			printf("sweet: %s gets OS_ACTIVITY_DT_MODE=YES\n", base);
++		if (sweet_stderr_wanted(base)) {
++			unsigned added = 0;
++			for (unsigned i = 0; i < sizeof(env) / sizeof(env[0]); i++) {
++				if (imgp->ip_argspace >= new_ptr_size + (int)strlen(env[i]) + 1 &&
++				    exec_add_user_string(imgp, CAST_USER_ADDR_T(env[i]), UIO_SYSSPACE, TRUE) == 0) {
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++					added++;
++				}
++			}
++			printf("sweet: %s gets %u stderr log variables\n", base, added);
+ 		}
+ 	}
+ #endif
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index cb67b4d..609f017 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -367,6 +367,53 @@ static struct mac_policy_conf sweet_amfi_mac_conf = {
+ 
+ static mac_policy_handle_t sweet_amfi_mac_handle;
+ 
++/*
++ * 0213: a policy named "AMFI" for __mac_syscall("AMFI", ...). Only call 90
++ * (amfi_check_dyld_policy_self/_for_pid: in {u64 flags, user u64 *out}) is
++ * answered: bit 8 of the output for the programs named in boot-arg sweetstderr,
++ * which libsystem_trace requires before it honours OS_ACTIVITY_DT_MODE and the
++ * other stderr switches (0212); 0 (no dyld env vars) for everyone else, which is
++ * what a failed call meant to dyld before. Other calls: ENOPOLICY, as before.
++ */
++extern int sweet_stderr_wanted(const char *name);       /* bsd/kern/sys_generic.c (0212) */
++
++static int
++sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
++{
++	struct {
++		uint64_t flags;
++		uint64_t out;
++	} a;
++	char name[32];
++	uint64_t answer = 0;
++	int error;
++
++	if (call != 90) {
++		return ENOPOLICY;
++	}
++	if ((error = copyin(arg, &a, sizeof(a))) != 0) {
++		return error;
++	}
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (sweet_stderr_wanted(name)) {
++		answer = 1ULL << 8;
++		printf("SWEET AMFI: dyld policy %#llx for %s (os_log to stderr)\n", answer, name);
++	}
++	return copyout(&answer, (user_addr_t)a.out, sizeof(answer));
++}
++
++static const struct mac_policy_ops sweet_amfi_call_mac_ops = {
++	.mpo_policy_syscall = sweet_amfi_syscall,
++};
++
++static struct mac_policy_conf sweet_amfi_call_mac_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = "SWEET AMFI calls (dyld policy)",
++	.mpc_ops = &sweet_amfi_call_mac_ops,
++};
++
++static mac_policy_handle_t sweet_amfi_call_mac_handle;
++
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+ void sweet_amfi_policy_register(void);
+ 
+@@ -379,5 +426,7 @@ sweet_amfi_policy_register(void)
+ 	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
+ 	printf("SWEET Sandbox: permissive policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
++	error = mac_policy_register(&sweet_amfi_call_mac_conf, &sweet_amfi_call_mac_handle, NULL);
++	printf("SWEET AMFI: call policy %s (%d)\n", error ? "NOT registered" : "registered", error);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
