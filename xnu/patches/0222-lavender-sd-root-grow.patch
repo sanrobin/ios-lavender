@@ -16,7 +16,7 @@ diff --git a/bsd/dev/sweet_sdgrow.c b/bsd/dev/sweet_sdgrow.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_sdgrow.c
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,85 @@
 +/*
 + * 0222 (lavender): grow the HFS+ root on the microSD card to fill its partition.
 + *
@@ -39,6 +39,7 @@ new file mode 100644
 +
 +extern vnode_t rootvnode;
 +extern void IOSleep(unsigned int milliseconds);
++extern kern_return_t thread_terminate(thread_t thread);
 +
 +#ifndef HFSIOC_RESIZE_VOLUME
 +#define HFSIOC_RESIZE_VOLUME _IOW('h', 7, u_int64_t)
