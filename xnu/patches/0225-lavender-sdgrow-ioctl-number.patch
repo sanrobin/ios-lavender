@@ -1,0 +1,16 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0225: sdgrow uses the right HFSIOC_RESIZE_VOLUME number
+
+diff --git a/bsd/dev/sweet_sdgrow.c b/bsd/dev/sweet_sdgrow.c
+index 29b44ea..22cd250 100644
+--- a/bsd/dev/sweet_sdgrow.c
++++ b/bsd/dev/sweet_sdgrow.c
+@@ -23,7 +23,7 @@ extern void IOSleep(unsigned int milliseconds);
+ extern kern_return_t thread_terminate(thread_t thread);
+ 
+ #ifndef HFSIOC_RESIZE_VOLUME
+-#define HFSIOC_RESIZE_VOLUME _IOW('h', 7, u_int64_t)
++#define HFSIOC_RESIZE_VOLUME _IOW('h', 2, u_int64_t)    /* 0225: hfs core/hfs_fsctl.h (was 7: ENOTTY) */
+ #endif
+ 
+ static void
