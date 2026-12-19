@@ -1,0 +1,106 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0235: sweetsyserr=NAME logs the failing system calls of one process
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 7fd9be1..a363bb6 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -86,6 +86,74 @@ extern int mach_trap_count;
+  *
+  * Outputs:	none
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * lavender 0235: boot-arg sweetsyserr=NAME logs the failing system calls of
++ * the process NAME (a long name also matches its 31-32 character cut form),
++ * at most sweetsyserrlines (default 600) lines: number, errno, first
++ * arguments, and the path (last 150 characters) for common path calls. Used to
++ * see why com.apple.MobileInstallationHelperService fails to stage apps.
++ */
++#include <pexpert/pexpert.h>
++static char sweet_syserr_name[48];
++static int sweet_syserr_state;          /* 0 unparsed, 1 off, 2 on */
++static uint32_t sweet_syserr_most = 600, sweet_syserr_lines;
++
++static void
++sweet_syscall_error(struct proc *p, int code, uint64_t *args, int error)
++{
++	if (sweet_syserr_state == 0) {
++		if (PE_parse_boot_argn("sweetsyserr", sweet_syserr_name, sizeof(sweet_syserr_name)) &&
++		    sweet_syserr_name[0]) {
++			(void)PE_parse_boot_argn("sweetsyserrlines", &sweet_syserr_most, sizeof(sweet_syserr_most));
++			sweet_syserr_state = 2;
++		} else {
++			sweet_syserr_state = 1;
++		}
++	}
++	if (sweet_syserr_state != 2 || sweet_syserr_lines >= sweet_syserr_most ||
++	    error == EJUSTRETURN || error == ERESTART) {
++		return;
++	}
++	char name[33];
++	proc_name(proc_pid(p), name, sizeof(name));
++	size_t n = strlen(name);
++	if (n == 0 || strncmp(sweet_syserr_name, name, n) != 0 ||
++	    (sweet_syserr_name[n] != '\0' && n < 31)) {
++		return;
++	}
++	int patharg = -1;
++	switch (code) {
++	case 5: case 9: case 10: case 33: case 128: case 136: case 137: case 220: case 221:
++	case 338: case 340: case 345: case 398:
++		patharg = 0;
++		break;
++	case 462: case 463: case 466: case 469: case 470: case 472: case 476: case 488:
++		patharg = 1;
++		break;
++	default:
++		break;
++	}
++	char path[152];
++	path[0] = '\0';
++	if (patharg >= 0) {
++		size_t len = 0;
++		char *full = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++		if (copyinstr((user_addr_t)args[patharg], full, MAXPATHLEN, &len) == 0) {
++			size_t fl = strlen(full);
++			strlcpy(path, full + (fl > sizeof(path) - 1 ? fl - (sizeof(path) - 1) : 0), sizeof(path));
++		}
++		kfree_data(full, MAXPATHLEN);
++	}
++	sweet_syserr_lines++;
++	printf("SYSERR %s: syscall %d -> %d (%#llx %#llx %#llx)\n", name, code, error,
++	    args[0], args[1], args[2]);
++	if (path[0]) {
++		printf("SYSERR   ...%s\n", path);
++	}
++}
++#endif
++
+ void
+ unix_syscall(
+ 	struct arm_saved_state * state,
+@@ -180,6 +248,11 @@ unix_syscall(
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (__improbable(error != 0)) {
++		sweet_syscall_error(proc, code, uthread->uu_arg, error);
++	}
++#endif
+ 
+ #if CONFIG_MACF
+ skip_syscall:
+@@ -260,6 +333,11 @@ unix_syscall_return(int error)
+ #endif /* DEBUG || DEVELOPMENT */
+ 
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (__improbable(error != 0)) {
++		sweet_syscall_error(proc, code, uthread->uu_arg, error);
++	}
++#endif
+ 
+ 	/*
+ 	 * Get index into sysent table
