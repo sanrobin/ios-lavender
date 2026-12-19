@@ -1,0 +1,80 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0215: WLAN teardown in steps (VDEV_STOP later, join waits for VDEV_STOPPED)
+
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 421337b..1da3b9d 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -4939,6 +4939,15 @@ enum sta_state { S_IDLE, S_START, S_AUTH, S_ASSOC, S_4WAY, S_UP };
+ static volatile enum sta_state s_state;
+ static volatile int s_result;                   /* of the last join: 0 joined, else an errno (EAUTH: passphrase) */
+ static volatile bool s_join_asked, s_leave_asked;
++/*
++ * 0215: the teardown in steps, as ath10k does it. Boot 145: wifid's DISASSOCIATE
++ * (VDEV_DOWN, PEER_DELETE, VDEV_STOP back to back) and its ASSOCIATE right after
++ * (VDEV_START at once) crashed the WLAN firmware (the WLAN PD restarted 0.3 s
++ * later). Now VDEV_STOP goes 150 ms after PEER_DELETE, and a new join waits for
++ * VDEV_STOPPED (event 0x5002) or 1 s.
++ */
++static bool s_stop_pending, s_stop_wait;
++static uint32_t s_stop_at, s_stop_deadline;
+ static volatile uint32_t s_join_done;           /* bumped when a join ends either way */
+ static uint8_t s_ssid[32], s_ssid_len, s_bssid[6], s_pmk[32];
+ static uint8_t s_body[768];                     /* the AP's beacon IEs */
+@@ -5453,7 +5462,9 @@ w_teardown(void)
+ 		if (s_state >= S_AUTH) {
+ 			w_peer(CMD_PEER_DELETE, TAG_PEER_DELETE, false);
+ 		}
+-		w_vdev_simple(CMD_VDEV_STOP, TAG_VDEV_STOP);
++		s_stop_pending = true;                  /* VDEV_STOP from w_join_poll (0215) */
++		s_stop_at = g_ms + 150;
++		LOG("t=%u ms: join: teardown from state %u (vdev stop in 150 ms)", g_ms, s_state);
+ 	}
+ 	if (s_state == S_UP) {
+ 		w_link(false);
+@@ -5604,7 +5615,12 @@ w_join_event(uint32_t id, const uint8_t *t, uint32_t len)
+ 		return;
+ 	}
+ 	memcpy(v, t + 4, MIN((uint32_t)l, (uint32_t)sizeof(v)));
+-	if (id == 0x5001 && l >= 16) {             /* VDEV_START_RESP {vdev, req, type, status} */
++	if (id == 0x5002) {                         /* VDEV_STOPPED (0215) */
++		if (s_stop_wait) {
++			s_stop_wait = false;
++			LOG("t=%u ms: join: vdev stopped", g_ms);
++		}
++	} else if (id == 0x5001 && l >= 16) {      /* VDEV_START_RESP {vdev, req, type, status} */
+ 		s_start_status = (int32_t)v[3];
+ 		s_start_resp = true;
+ 	} else if (id == 0x6001 && s_state == S_UP) {   /* PEER_STA_KICKOUT */
+@@ -5621,9 +5637,22 @@ w_join_poll(void)
+ 		s_leave_asked = false;
+ 		w_teardown();
+ 	}
++	if (s_stop_pending && (int32_t)(g_ms - s_stop_at) >= 0) {
++		s_stop_pending = false;
++		w_vdev_simple(CMD_VDEV_STOP, TAG_VDEV_STOP);
++		s_stop_wait = true;
++		s_stop_deadline = g_ms + 1000;
++	}
++	if (s_stop_wait && (int32_t)(g_ms - s_stop_deadline) >= 0) {
++		s_stop_wait = false;
++		LOG("t=%u ms: join: no VDEV_STOPPED within 1 s, going on", g_ms);
++	}
+ 	if (s_join_asked && !scanning) {
+-		s_join_asked = false;
+ 		w_teardown();
++		if (s_stop_pending || s_stop_wait) {
++			return;                             /* the join begins once the vdev has stopped */
++		}
++		s_join_asked = false;
+ 		w_join_begin();
+ 		return;
+ 	}
+@@ -5912,6 +5941,7 @@ wmi_rx(const uint8_t *d, uint32_t len)
+ 		scan_mgmt_rx(d + 4, len - 4);
+ 		break;
+ 	case 0x5001:                                /* VDEV_START_RESP */
++	case 0x5002:                                /* VDEV_STOPPED (0215) */
+ 	case 0x6001:                                /* PEER_STA_KICKOUT */
+ 		w_join_event(id, d + 4, len - 4);
+ 		break;
