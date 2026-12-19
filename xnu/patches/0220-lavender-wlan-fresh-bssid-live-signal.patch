@@ -1,0 +1,135 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0220: WLAN join picks a recently heard BSSID, sets aside one that does not answer; live signal and a noise floor for wifid
+
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 3c5093b..87f28e4 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -5544,6 +5544,16 @@ w_join_end(int result)
+ {
+ 	if (result != 0) {
+ 		LOG("t=%u ms: join: failed (%d) in state %u", g_ms, result, s_state);
++		if (s_state == S_AUTH) {
++			/* 0220: no answer to the auth: it is gone (or went away); out of the list until heard again */
++			for (uint32_t i = 0; i < nbss; i++) {
++				if (memcmp(bss[i].bssid, s_bssid, 6) == 0) {
++					bss[i].last_ms = g_ms - 120000;
++					LOG("t=%u ms: join: no auth reply, %02x:%02x:%02x:**:**:** set aside until heard again", g_ms,
++					    s_bssid[0], s_bssid[1], s_bssid[2]);
++				}
++			}
++		}
+ 		w_teardown();
+ 	} else {
+ 		s_state = S_UP;
+@@ -5561,10 +5571,21 @@ w_join_end(int result)
+ static void
+ w_join_begin(void)
+ {
+-	/* the AP: the strongest one heard with that name (or the BSSID asked for) */
++	/*
++	 * the AP: the strongest one heard with that name (or the BSSID asked for).
++	 * 0220: only among those heard in the last 30 s, if there are any: a phone's
++	 * hotspot takes a new BSSID each time it starts (boot 152), and the old one,
++	 * remembered with its good signal, got every join after that.
++	 */
+ 	int best = -1;
++	bool fresh_one = false;
++	for (uint32_t i = 0; i < nbss; i++) {
++		fresh_one |= bss[i].raw_ssid_len == s_ssid_len && memcmp(bss[i].raw_ssid, s_ssid, s_ssid_len) == 0 &&
++		    g_ms - bss[i].last_ms <= 30000;
++	}
+ 	for (uint32_t i = 0; i < nbss; i++) {
+ 		if (bss[i].raw_ssid_len == s_ssid_len && memcmp(bss[i].raw_ssid, s_ssid, s_ssid_len) == 0 &&
++		    (!fresh_one || g_ms - bss[i].last_ms <= 30000) &&
+ 		    (best < 0 || bss[i].rssi > bss[best].rssi)) {
+ 			best = (int)i;
+ 		}
+@@ -5580,6 +5601,10 @@ w_join_begin(void)
+ 			}
+ 		}
+ 	}
++	if (best >= 0) {
++		LOG("t=%u ms: join: %02x:%02x:%02x:**:**:** last heard %u ms ago, %d dBm", g_ms, bss[best].bssid[0],
++		    bss[best].bssid[1], bss[best].bssid[2], g_ms - bss[best].last_ms, bss[best].rssi);
++	}
+ 	if (best < 0) {
+ 		LOG("join: no such network heard");
+ 		w_join_end(ENOENT);
+@@ -5977,6 +6002,18 @@ topaz_wlan_joined(void)
+ 	return s_state == S_UP && !s_soft_left;
+ }
+ 
++/* 0220: the access point joined */
++extern "C" bool topaz_wlan_bssid(uint8_t bssid[6]);
++bool
++topaz_wlan_bssid(uint8_t bssid[6])
++{
++	if (s_state != S_UP) {
++		return false;
++	}
++	memcpy(bssid, s_bssid, 6);
++	return true;
++}
++
+ /* frames from the network stack wait here for the modem thread */
+ #define ETXQ 32
+ static struct { uint16_t len; uint8_t d[1514]; } etxq[ETXQ];
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index e2674ee..5889766 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -259,6 +259,10 @@ give_network(const struct apple80211req *request, const struct redwood_sta_bss *
+ 	result->version = 1;
+ 	channel_fill(&result->channel, bss->frequency, 0);
+ 	result->rssi = bss->rssi;
++	/* 0220: a noise floor, so the bars (worked out from the signal over the noise) are not those of 0 dB */
++	result->noise_known = 1;
++	result->noise = -95;
++	result->snr = (int16_t)(bss->rssi + 95 > 0 ? bss->rssi + 95 : 0);
+ 	result->beacon_interval = bss->beacon_interval;
+ 	result->capability = bss->capability;
+ 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
+diff --git a/bsd/dev/topaz_sta.c b/bsd/dev/topaz_sta.c
+index 0d32d94..077a413 100644
+--- a/bsd/dev/topaz_sta.c
++++ b/bsd/dev/topaz_sta.c
+@@ -30,6 +30,7 @@ extern int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t
+ extern int topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32]);
+ extern int topaz_wlan_leave(void);
+ extern bool topaz_wlan_joined(void);
++extern bool topaz_wlan_bssid(uint8_t bssid[6]);
+ 
+ static struct redwood_sta_bss sta_joined_bss;
+ static int sta_last_error;
+@@ -96,8 +97,12 @@ sta_join(const struct redwood_sta_join *what)
+ 	sta_last_error = error;
+ 	bzero(&sta_joined_bss, sizeof(sta_joined_bss));
+ 	if (error == 0) {
++		/* 0220: the access point the radio really joined, not the first one of that name */
++		uint8_t joined[6];
++		bool known = topaz_wlan_bssid(joined);
+ 		for (unsigned i = 0; topaz_wlan_heard(i, &t); i++) {
+-			if (t.ssid_length == what->ssid_length && memcmp(t.ssid, what->ssid, t.ssid_length) == 0) {
++			if (t.ssid_length == what->ssid_length && memcmp(t.ssid, what->ssid, t.ssid_length) == 0 &&
++			    (!known || memcmp(t.bssid, joined, 6) == 0)) {
+ 				memcpy(sta_joined_bss.bssid, t.bssid, 6);
+ 				memcpy(sta_joined_bss.ssid, t.ssid, t.ssid_length);
+ 				sta_joined_bss.ssid_length = t.ssid_length;
+@@ -127,6 +132,16 @@ sta_state(struct redwood_sta_state *state)
+ 	bzero(state, sizeof(*state));
+ 	state->phase = topaz_wlan_joined() ? REDWOOD_STA_JOINED : REDWOOD_STA_IDLE;
+ 	if (state->phase == REDWOOD_STA_JOINED) {
++		static struct topaz_wlan_bss t;
++		/* 0220: the signal as last heard (every scan), not as it was at the join */
++		for (unsigned i = 0; topaz_wlan_heard(i, &t); i++) {
++			if (memcmp(t.bssid, sta_joined_bss.bssid, 6) == 0) {
++				if (t.age_ms < 60000 && t.rssi != 0) {
++					sta_joined_bss.rssi = t.rssi;
++				}
++				break;
++			}
++		}
+ 		state->bss = sta_joined_bss;
+ 	}
+ 	state->last_error = sta_last_error;
