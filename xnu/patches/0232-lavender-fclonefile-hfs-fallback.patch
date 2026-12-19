@@ -1,0 +1,108 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0232: clonefile fallback for fclonefileat too, helper refusals always logged
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 9c3fbf2..cdeb2df 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8816,7 +8816,8 @@ out:
+  */
+ /* ARGSUSED */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-static int sweet_clone_fallback(proc_t p, struct clonefileat_args *uap, int error, vfs_context_t ctx);
++static int sweet_clone_fallback(proc_t p, vnode_t fvp, user_addr_t usrc, int src_dirfd, int dst_dirfd,
++    user_addr_t udst, int error, vfs_context_t ctx);
+ #endif
+ 
+ int
+@@ -8852,14 +8853,14 @@ clonefileat(proc_t p, struct clonefileat_args *uap,
+ 	vnode_put(fvp);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	if (error != 0) {
+-		error = sweet_clone_fallback(p, uap, error, ctx);
++		error = sweet_clone_fallback(p, NULL, uap->src, uap->src_dirfd, uap->dst_dirfd, uap->dst, error, ctx);
+ 	}
+ #endif
+ 	return error;
+ }
+ 
+ int
+-fclonefileat(__unused proc_t p, struct fclonefileat_args *uap,
++fclonefileat(proc_t p, struct fclonefileat_args *uap,
+     __unused int32_t *retval)
+ {
+ 	vnode_t fvp;
+@@ -8893,6 +8894,12 @@ fclonefileat(__unused proc_t p, struct fclonefileat_args *uap,
+ 	error = clonefile_internal(fvp, TRUE, uap->dst_dirfd, uap->dst,
+ 	    uap->flags, ctx);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (error != 0) {
++		/* 0232: the fd form too (path of fvp from the name cache) */
++		error = sweet_clone_fallback(p, fvp, USER_ADDR_NULL, AT_FDCWD, uap->dst_dirfd, uap->dst, error, ctx);
++	}
++#endif
+ 	vnode_put(fvp);
+ out:
+ 	file_drop(uap->src_fd);
+@@ -14717,9 +14724,10 @@ sweet_clone_tree(vfs_context_t ctx, char *src, size_t srclen, char *dst, size_t
+ }
+ 
+ static int
+-sweet_clone_fallback(proc_t p, struct clonefileat_args *uap, int error, vfs_context_t ctx)
++sweet_clone_fallback(proc_t p, vnode_t fvp, user_addr_t usrc, int src_dirfd, int dst_dirfd,
++    user_addr_t udst, int error, vfs_context_t ctx)
+ {
+-	static unsigned said;
++	static unsigned said, helper_said;
+ 	uint32_t on = 1;
+ 	char name[33];
+ 	size_t len;
+@@ -14729,21 +14737,29 @@ sweet_clone_fallback(proc_t p, struct clonefileat_args *uap, int error, vfs_cont
+ 	}
+ 	(void)PE_parse_boot_argn("sweetclonelink", &on, sizeof(on));
+ 	proc_name(proc_pid(p), name, sizeof(name));
+-	if (!on || strncmp(name, "com.apple.MobileInstallationHelp", 32) != 0 ||
+-	    uap->src_dirfd != AT_FDCWD || uap->dst_dirfd != AT_FDCWD) {
+-		if (said < 3) {
+-			said++;
+-			printf("SWEET clone: %s clonefile -> error %d (no fallback)\n", name, error);
++	bool helper = strncmp(name, "com.apple.MobileInstallationHelp", 32) == 0;
++	if (!on || !helper || src_dirfd != AT_FDCWD || dst_dirfd != AT_FDCWD) {
++		/* 0232: the helper's refusals are always logged (the first 3 overall went to other daemons) */
++		if (helper ? helper_said++ < 40 : said++ < 3) {
++			printf("SWEET clone: %s %sclonefile -> error %d (no fallback: on %u, dirfds %d %d)\n",
++			    name, fvp ? "f" : "", error, on, src_dirfd, dst_dirfd);
+ 		}
+ 		return error;
+ 	}
+ 	char *src = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+ 	char *dst = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+-	int e = copyinstr(uap->src, src, MAXPATHLEN, &len);
++	int e = 0;
++	if (fvp != NULLVP) {
++		int plen = MAXPATHLEN;
++		e = vn_getpath(fvp, src, &plen);
++	} else {
++		e = copyinstr(usrc, src, MAXPATHLEN, &len);
++	}
+ 	if (e == 0) {
+-		e = copyinstr(uap->dst, dst, MAXPATHLEN, &len);
++		e = copyinstr(udst, dst, MAXPATHLEN, &len);
+ 	}
+ 	if (e == 0 && (src[0] != '/' || dst[0] != '/')) {
++		printf("SWEET clone: relative path (%s, %s)\n", src, dst);
+ 		e = error;
+ 	}
+ 	if (e == 0) {
+@@ -14756,7 +14772,9 @@ sweet_clone_fallback(proc_t p, struct clonefileat_args *uap, int error, vfs_cont
+ 		}
+ 		unsigned nfiles = 0;
+ 		e = sweet_clone_tree(ctx, src, sl, dst, dl, 0, &nfiles);
+-		printf("SWEET clone: %s -> %s: %u links (error %d)\n", src, dst, nfiles, e);
++		printf("SWEET clone: %s%s -> %s: %u links (error %d)\n", fvp ? "(fd) " : "", src, dst, nfiles, e);
++	} else {
++		printf("SWEET clone: %s: paths not read (error %d)\n", name, e);
+ 	}
+ 	kfree_data(src, MAXPATHLEN);
+ 	kfree_data(dst, MAXPATHLEN);
