@@ -1,0 +1,103 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0222: sdgrow=1 grows the HFS+ root on the microSD to fill its partition
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@ bsd/dev/lavender_wled.c			standard
+ bsd/dev/redwood_sta.c			standard
+ bsd/dev/redwood_apple80211.c		standard
+ bsd/dev/topaz_sta.c			standard
++bsd/dev/sweet_sdgrow.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_sdgrow.c b/bsd/dev/sweet_sdgrow.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_sdgrow.c
+@@ -0,0 +1,84 @@
++/*
++ * 0222 (lavender): grow the HFS+ root on the microSD card to fill its partition.
++ *
++ * Boot-arg sdgrow=1. Once the root is mounted, compare the volume's size with
++ * its device (the iosroot GPT partition, /dev/sdroot0) and, if the partition
++ * is bigger, ask HFS to extend the volume (HFSIOC_RESIZE_VOLUME, the same
++ * fsctl hfs_util/diskutil use; HFS's hfs_extendfs does the work). Growing
++ * only: nothing is moved, the new space is added at the end. The partition
++ * itself is changed beforehand, outside iOS (GPT on the card).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/mount.h>
++#include <sys/vnode.h>
++#include <sys/disk.h>
++#include <sys/ioccom.h>
++#include <kern/thread.h>
++#include <kern/startup.h>
++#include <pexpert/pexpert.h>
++
++extern vnode_t rootvnode;
++extern void IOSleep(unsigned int milliseconds);
++
++#ifndef HFSIOC_RESIZE_VOLUME
++#define HFSIOC_RESIZE_VOLUME _IOW('h', 7, u_int64_t)
++#endif
++
++static void
++sweet_sdgrow_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	for (int i = 0; i < 1200 && rootvnode == NULL; i++) {
++		IOSleep(100);
++	}
++	IOSleep(5000);                          /* let the boot's own mount work settle */
++	vnode_t root = rootvnode;
++	if (root == NULL || vnode_get(root) != 0) {
++		printf("sdgrow: no root\n");
++		goto out;
++	}
++	mount_t mp = vnode_mount(root);
++	struct vfsstatfs *sf = vfs_statfs(mp);
++	if (strncmp(sf->f_fstypename, "hfs", MFSNAMELEN) != 0 || vfs_isrdonly(mp)) {
++		printf("sdgrow: root is %s%s, not grown\n", sf->f_fstypename, vfs_isrdonly(mp) ? " (read-only)" : "");
++		vnode_put(root);
++		goto out;
++	}
++	vnode_t dev = vfs_devvp(mp);
++	uint32_t bs = 0;
++	uint64_t count = 0;
++	int error = EINVAL;
++	if (dev != NULLVP) {
++		error = VNOP_IOCTL(dev, DKIOCGETBLOCKSIZE, (caddr_t)&bs, 0, ctx);
++		if (error == 0) {
++			error = VNOP_IOCTL(dev, DKIOCGETBLOCKCOUNT, (caddr_t)&count, 0, ctx);
++		}
++		vnode_put(dev);
++	}
++	uint64_t have = (uint64_t)sf->f_blocks * sf->f_bsize;
++	uint64_t room = (uint64_t)bs * count;
++	printf("sdgrow: volume %llu MiB, partition %llu MiB (error %d)\n", have >> 20, room >> 20, error);
++	if (error == 0 && room > have + (64ull << 20)) {
++		uint64_t want = room;
++		error = VNOP_IOCTL(root, HFSIOC_RESIZE_VOLUME, (caddr_t)&want, 0, ctx);
++		printf("sdgrow: resize to %llu MiB -> error %d\n", want >> 20, error);
++	}
++	vnode_put(root);
++out:
++	thread_terminate(current_thread());
++}
++
++static void
++sweet_sdgrow_init(void)
++{
++	uint32_t on = 0;
++	thread_t thread;
++	if (!PE_parse_boot_argn("sdgrow", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	if (kernel_thread_start(sweet_sdgrow_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++STARTUP(LOCKDOWN, STARTUP_RANK_LAST, sweet_sdgrow_init);
