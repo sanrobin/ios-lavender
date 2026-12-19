@@ -1,0 +1,95 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0236: name checks use proc_best_name (proc_name gives the 16-character p_comm)
+
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 859b530..5f48b09 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -725,7 +725,7 @@ sweet_stderr_log(struct proc *p, int fd, user_addr_t base, user_size_t len)
+ 	if (fd != 2 || len == 0 || sweet_stderr_lines >= sweet_stderr_most) {
+ 		return;
+ 	}
+-	proc_name(proc_pid(p), name, sizeof(name));
++	strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236: proc_name gives the 16-char p_comm */
+ 	if (!sweet_stderr_wanted(name)) {
+ 		return;
+ 	}
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index c4679a3..5ad0958 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -400,7 +400,7 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 		uint64_t present = 1;
+ 		if (!said95) {
+ 			said95 = 1;
+-			proc_name(proc_pid(p), name, sizeof(name));
++			strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+ 			printf("SWEET AMFI: cdhash in trust cache: yes (first asked by %s)\n", name);
+ 		}
+ 		return copyout(&present, arg + 0x18, sizeof(present));
+@@ -419,7 +419,7 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 		(void)PE_parse_boot_argn("sweetamfistate", &state, sizeof(state));
+ 		if (!said) {
+ 			said = 1;
+-			proc_name(proc_pid(p), name, sizeof(name));
++			strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+ 			printf("SWEET AMFI: bootarg state %#llx (first asked by %s)\n", state, name);
+ 		}
+ 		return copyout(&state, arg, sizeof(state));
+@@ -430,7 +430,7 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 	if ((error = copyin(arg, &a, sizeof(a))) != 0) {
+ 		return error;
+ 	}
+-	proc_name(proc_pid(p), name, sizeof(name));
++	strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+ 	if (sweet_stderr_wanted(name)) {
+ 		answer = 1ULL << 8;
+ 		printf("SWEET AMFI: dyld policy %#llx for %s (os_log to stderr)\n", answer, name);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 96a4c20..4642536 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8829,7 +8829,7 @@ clonefileat(proc_t p, struct clonefileat_args *uap, int32_t *retval)
+ {
+ 	int error = clonefileat_inner(p, uap, retval);
+ 	char name[33];
+-	proc_name(proc_pid(p), name, sizeof(name));
++	strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+ 	if (strncmp(name, "com.apple.MobileInstallationHelp", 32) == 0) {
+ 		static unsigned n;
+ 		if (n++ < 60) {
+@@ -14771,7 +14771,7 @@ sweet_clone_fallback(proc_t p, vnode_t fvp, user_addr_t usrc, int src_dirfd, int
+ 		return error;
+ 	}
+ 	(void)PE_parse_boot_argn("sweetclonelink", &on, sizeof(on));
+-	proc_name(proc_pid(p), name, sizeof(name));
++	strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+ 	bool helper = strncmp(name, "com.apple.MobileInstallationHelp", 32) == 0;
+ 	if (!on || !helper || src_dirfd != AT_FDCWD || dst_dirfd != AT_FDCWD) {
+ 		/* 0232: the helper's refusals are always logged (the first 3 overall went to other daemons) */
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 3265010..a7a3583 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -1520,7 +1520,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 			char sweet_name[33];
+ 			uint32_t sweet_on = 1;
+ 			(void)PE_parse_boot_argn("sweetclonelink", &sweet_on, sizeof(sweet_on));
+-			proc_name(proc_pid(current_proc()), sweet_name, sizeof(sweet_name));
++			strlcpy(sweet_name, proc_best_name(current_proc()), sizeof(sweet_name));   /* 0236 */
+ 			if (sweet_on && strncmp(sweet_name, "com.apple.MobileInstallationHelp", 32) == 0 &&
+ 			    !(vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_CLONE)) {
+ 				static int sweet_said;
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index a363bb6..52e5cb7 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -116,7 +116,7 @@ sweet_syscall_error(struct proc *p, int code, uint64_t *args, int error)
+ 		return;
+ 	}
+ 	char name[33];
+-	proc_name(proc_pid(p), name, sizeof(name));
++	strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+ 	size_t n = strlen(name);
+ 	if (n == 0 || strncmp(sweet_syserr_name, name, n) != 0 ||
+ 	    (sweet_syserr_name[n] != '\0' && n < 31)) {
