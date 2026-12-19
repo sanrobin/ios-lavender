@@ -1,0 +1,66 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0210: IOKit trace also logs iterator results and property reads (sweetiolines=N)
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..eff355d 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2462,6 +2462,10 @@ is_io_object_get_retain_count(
+ }
+ 
+ /* Routine io_iterator_next */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++static bool sweet_iolog(char *name, size_t len);
++#endif
++
+ kern_return_t
+ is_io_iterator_next(
+ 	io_object_t iterator,
+@@ -2483,6 +2487,16 @@ is_io_iterator_next(
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		/* 0210: what an iterator (a matching notification's too) hands out */
++		char sname[32];
++		IORegistryEntry *re = OSDynamicCast(IORegistryEntry, obj);
++		if (re != NULL && sweet_iolog(sname, sizeof(sname))) {
++			IOLog("IOK %s: next -> %s \"%s\"\n", sname, re->getMetaClass()->getClassName(), re->getName());
++		}
++	}
++#endif
+ 	if (obj) {
+ 		*object = obj;
+ 		ret = kIOReturnSuccess;
+@@ -2620,7 +2634,11 @@ sweet_iolog(char *name, size_t len)
+ 		}
+ 		sweet_iolog_parsed = 1;
+ 	}
+-	if (sweet_iolog_lines >= 400) {
++	static uint32_t sweet_iolog_most;
++	if (sweet_iolog_most == 0 && !PE_parse_boot_argn("sweetiolines", &sweet_iolog_most, sizeof(sweet_iolog_most))) {
++		sweet_iolog_most = 400;                 /* 0210: boot-arg sweetiolines */
++	}
++	if (sweet_iolog_lines >= sweet_iolog_most) {
+ 		return false;
+ 	}
+ 	proc_selfname(name, (int)len);
+@@ -4000,6 +4018,17 @@ is_io_registry_entry_get_property_bin_buf(
+ 	}
+ 
+ 	sym->release();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		/* 0210: which properties a traced process reads, and of what */
++		char sname[32];
++		if (sweet_iolog(sname, sizeof(sname))) {
++			IOLog("IOK %s: prop %.48s of %s \"%s\" -> %s\n", sname, property_name,
++			    entry ? entry->getMetaClass()->getClassName() : "?", entry ? entry->getName() : "?",
++			    obj ? obj->getMetaClass()->getClassName() : "none");
++		}
++	}
++#endif
+ 	if (!obj) {
+ 		return err;
+ 	}
