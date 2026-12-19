@@ -1,0 +1,30 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0228: AMFI call 95 (cdhash in trust cache) answers present
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 3a50e27..c4679a3 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -389,6 +389,22 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 	uint64_t answer = 0;
+ 	int error;
+ 
++	if (call == 95) {
++		/*
++		 * 0228: amfi_interface_cdhash_in_trustcache (libmis): in {u8 cdhash[20];
++		 * u32 pad; u64 result} at arg, result at +0x18. Built-in apps are
++		 * trusted through the static trust cache on iPhones; lavender has none,
++		 * so answer "present" (as vphone-cli's patch_amfi_cdhash_in_trustcache).
++		 */
++		static int said95;
++		uint64_t present = 1;
++		if (!said95) {
++			said95 = 1;
++			proc_name(proc_pid(p), name, sizeof(name));
++			printf("SWEET AMFI: cdhash in trust cache: yes (first asked by %s)\n", name);
++		}
++		return copyout(&present, arg + 0x18, sizeof(present));
++	}
+ 	if (call == 96) {
+ 		/*
+ 		 * 0227: amfi_interface_query_bootarg_state (libmis): out = user u64 *.
