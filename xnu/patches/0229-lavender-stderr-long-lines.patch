@@ -1,0 +1,27 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0229: sweetstderr prints long lines in 160-character pieces
+
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index cc3fce4..7c6bc00 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -735,9 +735,17 @@ sweet_stderr_log(struct proc *p, int fd, user_addr_t base, user_size_t len)
+ 		if (nl != NULL) {
+ 			*nl = '\0';
+ 		}
+-		if (*line) {
++		/* 0229: kernel log lines stop at about 200 characters: print long lines in pieces */
++		for (size_t left = strlen(line), off = 0; left > 0 && sweet_stderr_lines < sweet_stderr_most;) {
++			size_t take = left > 160 ? 160 : left;
++			char save = line[off + take];
++			line[off + take] = '\0';
+ 			sweet_stderr_lines++;
+-			printf("ERR %s: %s%s\n", name, line, (nl == NULL && n < (size_t)len) ? " [...]" : "");
++			printf("ERR %s:%s %s%s\n", name, off ? " +" : "", line + off,
++			    (take == left && nl == NULL && n < (size_t)len) ? " [...]" : "");
++			line[off + take] = save;
++			off += take;
++			left -= take;
+ 		}
+ 		if (nl == NULL) {
+ 			break;
