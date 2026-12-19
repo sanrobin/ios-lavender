@@ -294,6 +294,10 @@
 - Boot 54 goldmhz=1747: user: even faster, no crash reported (SD log not pulled: adb did not see the device).
 - Standard cmdline from now on: boot 35's plus `cpus=4 goldmhz=1747` (boot54.img, kernel 0169, Silver helpers on by default). Above 1747.2 MHz needs a voltage raise (ceiling 908 mV for 1958/2150 MHz) via CPRh/OSM or the SMPS; not done.
 - User note: iOS reports 26 GB capacity, 12.27 GB free: iosroot is 0x3000000 sectors (24 GiB) of the 64 GB card. Growing it means a GPT change on the microSD: ask first.
+- **Storage expansion (user request 2026-12-19, "storage expansion from 26 GB to 64GB").** Card 123596800 sectors (63.3 GB). GPT (read in recovery, backup in git-ignored `backup/sd/sd-gpt-head.bin` 34 sectors and `sd-gpt-tail.bin` last 33): 128 entries, first/last usable 34/123596766, only entry iosroot 2048-50333695. The SD console log ring (0156) is placed at the partition end rounded up to 2048 (needs 8200 sectors + 34 before the card end), so it moves with the partition; the auto scripts' `skip=50333696` must follow.
+  - Planned layout: iosroot 2048-123586559 (123584512 sectors, 58.9 GiB); log ring at 123586560.
+  - **0222** (CI 50496414585): `bsd/dev/sweet_sdgrow.c`, boot-arg `sdgrow=1`: after root mount (+5 s) compares volume size with the mount's device size (DKIOCGETBLOCKSIZE/COUNT) and calls HFSIOC_RESIZE_VOLUME on the root (hfs_extendfs, built in via 0026 hfs_resize.c). Logs `sdgrow:` lines. Not run yet. Steps: (1) user OK + optional full card backup; (2) rewrite the GPT entry end + header CRCs (primary + backup) from recovery; (3) boot with sdgrow=1; (4) check iOS storage.
+- **GPU acceleration (user request 2026-12-19):** not realistic as real GPU use (iOS Metal/QuartzCore need Apple AGX GPUs; Adreno 512 would need a full Apple-compatible GPU driver). Possible: faster CPU rendering (more cores, clocks, fewer copies). Told the user.
 
 ### Boots 48-51: voltage reads; Gold clock plan (Claude, 2026-12-16)
 
