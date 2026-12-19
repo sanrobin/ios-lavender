@@ -1,0 +1,115 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0216: soft leave while joined; an ASSOCIATE of the same network only brings the link back
+
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 1da3b9d..869ca5f 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -4948,6 +4948,18 @@ static volatile bool s_join_asked, s_leave_asked;
+  */
+ static bool s_stop_pending, s_stop_wait;
+ static uint32_t s_stop_at, s_stop_deadline;
++/*
++ * 0216: boot 146 showed that VDEV_DOWN + PEER_DELETE on a live link crash the
++ * WLAN firmware by themselves (0.12 s later, before any VDEV_STOP). wifid always
++ * sends DISASSOCIATE before ASSOCIATE, so a leave while joined is "soft": the
++ * link goes down for iOS but the radio stays associated; an ASSOCIATE of the same
++ * network (same name, the AP asked for or any, same PMK) then only brings the
++ * link up again. A soft leave turns into the real teardown after 20 s, or when
++ * another network is asked for.
++ */
++static volatile bool s_soft_left, s_rejoin_asked;
++static uint32_t s_soft_until;
++static uint8_t s_joined_pmk[32];
+ static volatile uint32_t s_join_done;           /* bumped when a join ends either way */
+ static uint8_t s_ssid[32], s_ssid_len, s_bssid[6], s_pmk[32];
+ static uint8_t s_body[768];                     /* the AP's beacon IEs */
+@@ -5466,11 +5478,13 @@ w_teardown(void)
+ 		s_stop_at = g_ms + 150;
+ 		LOG("t=%u ms: join: teardown from state %u (vdev stop in 150 ms)", g_ms, s_state);
+ 	}
+-	if (s_state == S_UP) {
++	if (s_state == S_UP && !s_soft_left) {
+ 		w_link(false);
+ 	}
+ 	s_state = S_IDLE;
+ 	s_ptk_set = false;
++	s_soft_left = false;
++	bzero(s_joined_pmk, sizeof(s_joined_pmk));
+ }
+ 
+ static void
+@@ -5485,6 +5499,7 @@ w_join_end(int result)
+ 		LOG("t=%u ms: link hook: calling", g_ms);
+ 		w_link(true);
+ 		LOG("t=%u ms: link hook: returned", g_ms);
++		memcpy(s_joined_pmk, s_pmk, sizeof(s_joined_pmk));
+ 	}
+ 	bzero(s_pmk, sizeof(s_pmk));
+ 	s_result = result;
+@@ -5635,6 +5650,29 @@ w_join_poll(void)
+ {
+ 	if (s_leave_asked) {
+ 		s_leave_asked = false;
++		if (s_state == S_UP && !s_soft_left) {
++			s_soft_left = true;
++			s_soft_until = g_ms + 20000;
++			LOG("t=%u ms: join: leave while joined: link down for iOS, radio stays associated (20 s)", g_ms);
++			w_link(false);
++		} else if (s_state != S_UP) {
++			w_teardown();
++		}
++	}
++	if (s_rejoin_asked) {
++		s_rejoin_asked = false;
++		if (s_state == S_UP) {
++			s_soft_left = false;
++			LOG("t=%u ms: join: %.*s again: still associated, link up", g_ms, (int)s_ssid_len, s_ssid);
++			w_link(true);
++			s_result = 0;
++		} else {
++			s_result = ENOTCONN;
++		}
++		s_join_done++;
++	}
++	if (s_soft_left && (int32_t)(g_ms - s_soft_until) >= 0) {
++		LOG("t=%u ms: join: soft leave over: tearing down", g_ms);
+ 		w_teardown();
+ 	}
+ 	if (s_stop_pending && (int32_t)(g_ms - s_stop_at) >= 0) {
+@@ -5795,6 +5833,26 @@ w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const
+ 	while (s_state != S_IDLE && s_state != S_UP && s_join_asked) {
+ 		IOSleep(50);
+ 	}
++	{
++		/* 0216: the network we are associated with: only the link again */
++		uint8_t want[32] = {};
++		if (pmk != NULL) {
++			memcpy(want, pmk, 32);
++		}
++		if (s_state == S_UP && ssid_len == s_ssid_len && memcmp(ssid, s_ssid, ssid_len) == 0 &&
++		    (bssid == NULL || memcmp(bssid, s_bssid, 6) == 0) && memcmp(want, s_joined_pmk, 32) == 0) {
++			bzero(want, sizeof(want));
++			uint32_t was = s_join_done;
++			s_rejoin_asked = true;
++			for (int i = 0; i < 50 && s_join_done == was; i++) {
++				IOSleep(100);
++			}
++			if (s_join_done != was && s_result == 0) {
++				return 0;
++			}
++		}
++		bzero(want, sizeof(want));
++	}
+ 	memcpy(s_ssid, ssid, ssid_len);
+ 	s_ssid_len = (uint8_t)ssid_len;
+ 	if (bssid != NULL) {
+@@ -5825,7 +5883,7 @@ topaz_wlan_leave(void)
+ bool
+ topaz_wlan_joined(void)
+ {
+-	return s_state == S_UP;
++	return s_state == S_UP && !s_soft_left;
+ }
+ 
+ /* frames from the network stack wait here for the modem thread */
