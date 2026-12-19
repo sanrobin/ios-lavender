@@ -1,0 +1,46 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0234: volume reports clone support to the MobileInstallation helper
+
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 963acec..3265010 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -41,6 +41,7 @@
+ #include <sys/vnode_internal.h>
+ #include <sys/mount_internal.h>
+ #include <sys/proc_internal.h>
++#include <pexpert/pexpert.h>
+ #include <sys/file_internal.h>
+ #include <sys/kauth.h>
+ #include <sys/uio_internal.h>
+@@ -1508,6 +1509,30 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 			vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] &= ~VOL_CAP_INT_EXTENDED_SECURITY;
+ 		}
+ 		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_EXTENDED_SECURITY;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/*
++		 * lavender 0234: HFS+ cannot clone, and InstalledContentLibrary in the
++		 * MobileInstallation helper gives up ("Failed to clonefile") without
++		 * calling clonefile(2) when the volume lacks VOL_CAP_INT_CLONE. Report it
++		 * to that helper only; its clonefile then reaches the 0231/0232 fallback.
++		 */
++		{
++			char sweet_name[33];
++			uint32_t sweet_on = 1;
++			(void)PE_parse_boot_argn("sweetclonelink", &sweet_on, sizeof(sweet_on));
++			proc_name(proc_pid(current_proc()), sweet_name, sizeof(sweet_name));
++			if (sweet_on && strncmp(sweet_name, "com.apple.MobileInstallationHelp", 32) == 0 &&
++			    !(vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_CLONE)) {
++				static int sweet_said;
++				vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_CLONE;
++				vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_CLONE;
++				if (!sweet_said) {
++					sweet_said = 1;
++					printf("SWEET clone: volume reports clone support to %s\n", sweet_name);
++				}
++			}
++		}
++#endif
+ 
+ 		/*
+ 		 * if the filesystem doesn't mark either VOL_CAP_FMT_NO_IMMUTABLE_FILES
