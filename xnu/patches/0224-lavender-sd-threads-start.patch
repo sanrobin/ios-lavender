@@ -1,0 +1,102 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0224: start sdgrow/sdapps from the SD driver; kernel rename helper for sdapps
+
+diff --git a/bsd/dev/sweet_sdapps.c b/bsd/dev/sweet_sdapps.c
+index a840d29..3d0cffa 100644
+--- a/bsd/dev/sweet_sdapps.c
++++ b/bsd/dev/sweet_sdapps.c
+@@ -26,6 +26,7 @@
+ extern vnode_t rootvnode;
+ extern void IOSleep(unsigned int milliseconds);
+ extern kern_return_t thread_terminate(thread_t thread);
++extern int sweet_kern_rename(const char *from, const char *to, vfs_context_t ctx);
+ 
+ static const char *const sdapps_names[] = {
+ 	"AppleTV",
+@@ -97,7 +98,7 @@ sweet_sdapps_thread(void *arg __unused, wait_result_t wr __unused)
+ 			continue;
+ 		}
+ 		vnode_put(vp);
+-		error = vnode_rename(from, to, 0, ctx);
++		error = sweet_kern_rename(from, to, ctx);   /* 0224: vfs_syscalls.c */
+ 		if (error == 0) {
+ 			moved++;
+ 		} else {
+@@ -124,7 +125,8 @@ out:
+ 	thread_terminate(current_thread());
+ }
+ 
+-static void
++void sweet_sdapps_init(void);
++void
+ sweet_sdapps_init(void)
+ {
+ 	uint32_t on = 0;
+@@ -136,4 +138,4 @@ sweet_sdapps_init(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
+-STARTUP(LOCKDOWN, STARTUP_RANK_LAST, sweet_sdapps_init);
++/* 0224: started from sweet_sdhc.c with the other SD threads (STARTUP(LOCKDOWN) never ran it) */
+diff --git a/bsd/dev/sweet_sdgrow.c b/bsd/dev/sweet_sdgrow.c
+index f645ebe..29b44ea 100644
+--- a/bsd/dev/sweet_sdgrow.c
++++ b/bsd/dev/sweet_sdgrow.c
+@@ -70,7 +70,8 @@ out:
+ 	thread_terminate(current_thread());
+ }
+ 
+-static void
++void sweet_sdgrow_init(void);
++void
+ sweet_sdgrow_init(void)
+ {
+ 	uint32_t on = 0;
+@@ -82,4 +83,4 @@ sweet_sdgrow_init(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
+-STARTUP(LOCKDOWN, STARTUP_RANK_LAST, sweet_sdgrow_init);
++/* 0224: started from sweet_sdhc.c with the other SD threads (STARTUP(LOCKDOWN) never ran it) */
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 498605c..e17a6c2 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1150,6 +1150,8 @@ static const struct cdevsw sdp_cdevsw = {
+ };
+ 
+ static void sdlog_start(void);
++void sweet_sdgrow_init(void);
++void sweet_sdapps_init(void);
+ static void sdseed_start(void);
+ static void lavender_keys_start(void);
+ static void lavender_touch_start(void);
+@@ -1227,6 +1229,8 @@ sdp_init(void)
+ 	sdp.ready = true;
+ 	sdlog_start();
+ 	sdseed_start();
++	sweet_sdgrow_init();            /* 0224: sdgrow=1 (sweet_sdgrow.c) */
++	sweet_sdapps_init();            /* 0224: sdapps=1 (sweet_sdapps.c) */
+ 	lavender_keys_start();
+ 	lavender_touch_start();
+ 	wdt_heartbeat_start();          /* 0174: Silver 0 watchdog heartbeat */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 23ee4d5..942b022 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9683,6 +9683,15 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
+ 	           AT_FDCWD, uap->to, UIO_USERSPACE, 0);
+ }
+ 
++/* lavender 0224: rename by kernel path, for sweet_sdapps.c (vnode_rename is not in this XNU) */
++int sweet_kern_rename(const char *from, const char *to, vfs_context_t ctx);
++int
++sweet_kern_rename(const char *from, const char *to, vfs_context_t ctx)
++{
++	return renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++	           UIO_SYSSPACE, 0);
++}
++
+ int
+ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t *retval)
+ {
