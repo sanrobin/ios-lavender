@@ -1,0 +1,148 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0212: os_log of the daemons named in sweetstderr to the kernel log (OS_ACTIVITY_DT_MODE, stderr writes)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 68612db..ca64a00 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5568,6 +5568,10 @@ bad:
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern int sweet_stderr_wanted(const char *name);       /* 0212, sys_generic.c */
++#endif
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -5740,6 +5744,21 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
+ 		imgp->ip_envc++;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		/* 0212: os_log to stderr for the programs named in boot-arg sweetstderr (sys_generic.c) */
++		static const char dt_mode[] = "OS_ACTIVITY_DT_MODE=YES";
++		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *base = strrchr(path, '/');
++		base = base ? base + 1 : path;
++		if (sweet_stderr_wanted(base) && imgp->ip_argspace >= new_ptr_size + (int)sizeof(dt_mode) &&
++		    exec_add_user_string(imgp, CAST_USER_ADDR_T(dt_mode), UIO_SYSSPACE, TRUE) == 0) {
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++			printf("sweet: %s gets OS_ACTIVITY_DT_MODE=YES\n", base);
++		}
++	}
++#endif
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 66a3528..cc3fce4 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -674,6 +674,79 @@ writev_internal(struct proc *p, int fd, uio_t uio, int flags,
+ 	return error;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <pexpert/pexpert.h>
++/*
++ * 0212: a daemon's own log lines in the kernel log. For the programs named in
++ * boot-arg sweetstderr (comma separated), exec adds OS_ACTIVITY_DT_MODE=YES to
++ * the environment (kern_exec.c), so libsystem_trace also writes every os_log
++ * line to stderr; what they write to fd 2 is printed here as "ERR name: ...",
++ * at most sweetstderrlines (default 1500) lines per boot.
++ */
++static char sweet_stderr_names[128];
++static int sweet_stderr_parsed;
++static uint32_t sweet_stderr_lines, sweet_stderr_most = 1500;
++
++int sweet_stderr_wanted(const char *name);
++int
++sweet_stderr_wanted(const char *name)
++{
++	if (!sweet_stderr_parsed) {
++		if (!PE_parse_boot_argn("sweetstderr", sweet_stderr_names, sizeof(sweet_stderr_names))) {
++			sweet_stderr_names[0] = '\0';
++		}
++		(void)PE_parse_boot_argn("sweetstderrlines", &sweet_stderr_most, sizeof(sweet_stderr_most));
++		sweet_stderr_parsed = 1;
++	}
++	size_t n = strlen(name);
++	for (const char *t = sweet_stderr_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return 1;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return 0;
++}
++
++static void
++sweet_stderr_log(struct proc *p, int fd, user_addr_t base, user_size_t len)
++{
++	char name[32], buf[480];
++
++	if (fd != 2 || len == 0 || sweet_stderr_lines >= sweet_stderr_most) {
++		return;
++	}
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (!sweet_stderr_wanted(name)) {
++		return;
++	}
++	size_t n = len < sizeof(buf) - 1 ? (size_t)len : sizeof(buf) - 1;
++	if (copyin(base, buf, n) != 0) {
++		return;
++	}
++	buf[n] = '\0';
++	for (char *line = buf; *line && sweet_stderr_lines < sweet_stderr_most;) {
++		char *nl = strchr(line, '\n');
++		if (nl != NULL) {
++			*nl = '\0';
++		}
++		if (*line) {
++			sweet_stderr_lines++;
++			printf("ERR %s: %s%s\n", name, line, (nl == NULL && n < (size_t)len) ? " [...]" : "");
++		}
++		if (nl == NULL) {
++			break;
++		}
++		line = nl + 1;
++	}
++}
++#endif
++
+ int
+ write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+     off_t offset, int flags, guardid_t *puguard, user_ssize_t *retval)
+@@ -686,6 +759,9 @@ write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+ 		*retval = 0;
+ 		return EINVAL;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_stderr_log(p, fd, buf, nbyte);
++#endif
+ 
+ 	uio = uio_createwithbuffer(1, offset, spacetype, UIO_WRITE,
+ 	    &uio_buf[0], sizeof(uio_buf));
+@@ -784,6 +860,13 @@ writev_uio(struct proc *p, int fd,
+ 	if (error) {
+ 		goto out;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (fd == 2) {
++		for (int i = 0; i < iovcnt && i < 8; i++) {
++			sweet_stderr_log(p, fd, iovp[i].iov_base, iovp[i].iov_len);
++		}
++	}
++#endif
+ 
+ 	error = writev_internal(p, fd, uio, flags, puguard, retval);
+ 
