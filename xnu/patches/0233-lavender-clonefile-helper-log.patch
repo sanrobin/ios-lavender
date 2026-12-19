@@ -1,0 +1,52 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0233: log every clonefileat result of the MobileInstallation helper
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index cdeb2df..96a4c20 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8820,9 +8820,44 @@ static int sweet_clone_fallback(proc_t p, vnode_t fvp, user_addr_t usrc, int src
+     user_addr_t udst, int error, vfs_context_t ctx);
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++static int clonefileat_inner(proc_t p, struct clonefileat_args *uap, int32_t *retval);
++
++/* 0233: log every clonefile result of the MobileInstallation helper (errors before the fallback too) */
++int
++clonefileat(proc_t p, struct clonefileat_args *uap, int32_t *retval)
++{
++	int error = clonefileat_inner(p, uap, retval);
++	char name[33];
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (strncmp(name, "com.apple.MobileInstallationHelp", 32) == 0) {
++		static unsigned n;
++		if (n++ < 60) {
++			char *src = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++			char *dst = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++			size_t len;
++			(void)copyinstr(uap->src, src, MAXPATHLEN, &len);
++			(void)copyinstr(uap->dst, dst, MAXPATHLEN, &len);
++			size_t sl = strlen(src), dl = strlen(dst);
++			printf("SWEET clone: helper clonefileat(dirfds %d %d, flags %#x) -> %d\n",
++			    uap->src_dirfd, uap->dst_dirfd, uap->flags, error);
++			printf("SWEET clone:  src ...%s\n", src + (sl > 150 ? sl - 150 : 0));
++			printf("SWEET clone:  dst ...%s\n", dst + (dl > 150 ? dl - 150 : 0));
++			kfree_data(src, MAXPATHLEN);
++			kfree_data(dst, MAXPATHLEN);
++		}
++	}
++	return error;
++}
++
++static int
++clonefileat_inner(proc_t p, struct clonefileat_args *uap,
++    __unused int32_t *retval)
++#else
+ int
+ clonefileat(proc_t p, struct clonefileat_args *uap,
+     __unused int32_t *retval)
++#endif
+ {
+ 	vnode_t fvp;
+ 	struct nameidata fromnd;
