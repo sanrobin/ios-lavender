@@ -1,0 +1,41 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0227: AMFI call 96 (boot-arg state) answers 0x86 so installd skips signature checks
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 609f017..3a50e27 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -35,6 +35,7 @@
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+ #include <security/mac_policy.h>
++#include <pexpert/pexpert.h>
+ 
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+ void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
+@@ -388,6 +389,25 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 	uint64_t answer = 0;
+ 	int error;
+ 
++	if (call == 96) {
++		/*
++		 * 0227: amfi_interface_query_bootarg_state (libmis): out = user u64 *.
++		 * installd (MIDaemonConfiguration codeSigningEnforcementIsDisabled) and
++		 * ExtensionFoundation test (state & 0x86) != 0; with no answer installd
++		 * verifies every app signature through AMFI, which lavender does not have,
++		 * so the removable system apps failed to install. Boot-arg sweetamfistate
++		 * overrides the default 0x86.
++		 */
++		static int said;
++		uint64_t state = 0x86;
++		(void)PE_parse_boot_argn("sweetamfistate", &state, sizeof(state));
++		if (!said) {
++			said = 1;
++			proc_name(proc_pid(p), name, sizeof(name));
++			printf("SWEET AMFI: bootarg state %#llx (first asked by %s)\n", state, name);
++		}
++		return copyout(&state, arg, sizeof(state));
++	}
+ 	if (call != 90) {
+ 		return ENOPOLICY;
+ 	}
