@@ -1,0 +1,16 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0242: sweet_gpu.c declares ml_io_map (CI 50631430348 failed)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -26,6 +26,9 @@
+ #include <vm/vm_kern.h>
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);     /* 0242: not declared for bsd/ */
++int sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len);
++void sweet_gpu_cmd(const char *c, char *out, size_t n);
+ extern void IOSleep(unsigned int milliseconds);
+ extern void IODelay(unsigned int microseconds);
+ extern kern_return_t thread_terminate(thread_t thread);
