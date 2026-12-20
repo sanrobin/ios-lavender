@@ -1,0 +1,52 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0249: GPU: trusted range off, scratch register test, opcode report
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -296,8 +296,11 @@
+ 	/* 0244: no context-bank reads here (boot 191: reading CB0 froze the phone) */
+ 	flush_dcache64((addr64_t)g.res_pa, 64, TRUE);
+ 	volatile uint32_t *res = (volatile uint32_t *)g.res;
+-	snprintf(out, n, "rptr %u wptr %u res %x %x %x %x status %x hwfault %x cpint %x int0 %x ahberr %x me %x sgfsr %x sgfsynr0 %x",
+-	    gr(0x806), g.wptr, res[1], res[2], res[3], res[4], gr(0x4f5), gr(0xb1a), gr(0xb18), gr(0x4e1), gr(0x4f4), gr(0x832),
++	gw(0x808, 0);                   /* CP_PFP_STAT_ADDR; data is indexed, index 1 = last opcode */
++	(void)gr(0x809);
++	uint32_t pfpop = gr(0x809);
++	snprintf(out, n, "scratch1 %x pfpop %x trust %x rptr %u wptr %u res %x %x %x %x status %x hwfault %x cpint %x int0 %x ahberr %x me %x sgfsr %x sgfsynr0 %x",
++	    gr(0xb79), pfpop, gr(0xf400), gr(0x806), g.wptr, res[1], res[2], res[3], res[4], gr(0x4f5), gr(0xb1a), gr(0xb18), gr(0x4e1), gr(0x4f4), gr(0x832),
+ 	    rd(smmu, 0x48), rd(smmu, 0x50));
+ }
+ 
+@@ -382,6 +385,10 @@
+ 	for (unsigned i = 0; i < sizeof(am) / sizeof(am[0]); i++) {
+ 		gw(am[i], 1);           /* 64-bit addresses */
+ 	}
++	/* 0249: as a5xx_hw_init: no trusted range (boot 196: CP_MEM_WRITE never landed) */
++	gw(0xf803, 0);                  /* RBBM_SECVID_TSB_CNTL */
++	gw(0xf800, 0); gw(0xf801, 0);   /* RBBM_SECVID_TSB_TRUSTED_BASE */
++	gw(0xf802, 0);                  /* RBBM_SECVID_TSB_TRUSTED_SIZE */
+ 	snprintf(out, n, "hw ok: status 0x%08x ahberr 0x%08x int0 0x%08x", gr(0x4f5), gr(0x4f4), gr(0x4e1));
+ }
+ 
+@@ -537,6 +544,20 @@
+ 		gpu_hw(out, n);
+ 	} else if (strcmp(c, "gpu cp") == 0) {
+ 		gpu_cp(out, n);
++	} else if (strcmp(c, "gpu scratch") == 0 && g.started) {
++		/* 0249: does the ME execute? type-4 write of CP_SCRATCH_REG1 */
++		uint32_t reg = 0xb79, cnt = 1;
++		ring_put(0x40000000u | cnt | (pm4_parity(cnt) << 7) | ((reg & 0x3ffff) << 8) | (pm4_parity(reg) << 27));
++		ring_put(0x1234abcdu);
++		flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++		gw(0x807, g.wptr & 1023);
++		IOSleep(20);
++		gpu_report(out, n);
++	} else if (strcmp(c, "gpu secvid") == 0) {
++		/* 0249: leave secure mode without the zap shader (Linux's fallback; may be refused) */
++		gw(0xf400, 0);                  /* RBBM_SECVID_TRUST_CNTL */
++		IOSleep(1);
++		gpu_report(out, n);
+ 	} else if (strcmp(c, "gpu write") == 0) {
+ 		if (!g.started) {
+ 			snprintf(out, n, "gpu cp first");
