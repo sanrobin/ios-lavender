@@ -1,0 +1,294 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0241: GPU SMMU identity tables, microcode over USB, CP runs CP_MEM_WRITE
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1064,10 +1064,17 @@
+ 	return 0;
+ }
+ 
++/* 0241: regions 2 and 3 are the GPU's microcode (sweet_gpu.c, tools/sweet-gpu.py) */
++extern int sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len);
++extern void sweet_gpu_cmd(const char *c, char *out, size_t n);
++
+ /* region 1: metadata at off; region 0: image at ADSP_PA + off (8-byte aligned) */
+ static int
+ adsp_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
+ {
++	if (region == 2 || region == 3) {
++		return sweet_gpu_fw_write(region, off, p, len);
++	}
+ 	if (adsp.mdt == 0 || adsp.va == 0) {
+ 		return ENXIO;           /* "setup" first */
+ 	}
+@@ -3018,6 +3025,10 @@
+ adsp_cmd(const char *c, char *out, size_t n)
+ {
+ 	uint64_t rc, r1 = 0;
++	if (strncmp(c, "gpu", 3) == 0) {
++		sweet_gpu_cmd(c, out, n);
++		return;
++	}
+ 	if (strcmp(c, "setup") == 0) {
+ 		int e = adsp_setup();
+ 		snprintf(out, n, "setup %s: mdt pa 0x%llx, region va 0x%lx", e ? "FAILED" : "ok",
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -20,8 +20,12 @@
+ #include <kern/thread.h>
+ #include <kern/startup.h>
+ #include <pexpert/pexpert.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void IOSleep(unsigned int milliseconds);
+ extern void IODelay(unsigned int microseconds);
+ extern kern_return_t thread_terminate(thread_t thread);
+@@ -149,6 +153,233 @@
+ 	}
+ }
+ 
++/*
++ * ---- 0241: step 2, the command processor runs one command ----
++ *
++ * Boot 189: both power domains, gfx3d and rbbmtimer on; registers answer;
++ * the always-on counter runs; the SMMU's sCR0 ignores writes (owned by the
++ * secure side) and leaves unmatched streams faulting. So the GPU's user
++ * stream (DT kgsl gfx3d_user: SID 0; gfx3d_secure: SID 2) gets its own
++ * translation: SMR0/SMR1 -> context bank 0, stage 1, AArch64 format, 39-bit
++ * input, 4 KiB granule, one level-1 table of 1 GiB blocks mapping 0-8 GiB
++ * to itself as normal non-cacheable memory. GPU addresses are then physical.
++ *
++ * The microcode comes from the PC over USB (tools/sweet-gpu.py, the 0175
++ * UDP port 5142): region 2 = a530_pm4.fw, region 3 = a530_pfp.fw (from the
++ * phone's vendor partition, never in git). "gpu start" then follows Linux's
++ * a5xx_hw_init order (only what the CP needs), starts ME/PFP, sends CP_ME_INIT
++ * and one CP_MEM_WRITE of 0xc0ffee00 + n to a result page, and reports.
++ * No zap shader yet: the GPU stays in secure mode, which is part of what
++ * this test learns.
++ */
++
++#define FW_MAX          0x10000u
++#define SMMU_CB0        0x8000u         /* IDR1: 4 KiB pages, NUMPAGENDXB 2 -> 8 pages before the CBs */
++
++static struct {
++	vm_offset_t fw[2], pt, ring, res;       /* kernel addresses */
++	uint64_t    fw_pa[2], pt_pa, ring_pa, res_pa;
++	uint32_t    fw_len[2];
++	uint32_t    wptr, runs;
++	int         powered, started;
++} g;
++
++static uint64_t
++kpa(vm_offset_t va)
++{
++	return ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va)) | (va & PAGE_MASK);
++}
++
++static int
++galloc(vm_offset_t *va, uint64_t *pa, vm_size_t size)
++{
++	if (*va) {
++		return 0;
++	}
++	if (kmem_alloc_contig(kernel_map, va, size, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		*va = 0;
++		return ENOMEM;
++	}
++	*pa = kpa(*va);
++	return 0;
++}
++
++static inline void
++gw(uint32_t reg, uint32_t v)
++{
++	wr(gpu, reg * 4, v);
++}
++
++static inline uint32_t
++gr(uint32_t reg)
++{
++	return rd(gpu, reg * 4);
++}
++
++static uint32_t
++pm4_parity(uint32_t v)
++{
++	return (0x9669 >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1;
++}
++
++static void
++ring_put(uint32_t v)
++{
++	((volatile uint32_t *)g.ring)[g.wptr++ & 1023] = v;
++}
++
++static void
++pkt7(uint32_t op, uint32_t cnt)
++{
++	ring_put(0x70000000u | cnt | (pm4_parity(cnt) << 15) | ((op & 0x7f) << 16) | (pm4_parity(op) << 23));
++}
++
++int
++sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
++{
++	if (region < 2 || region > 3) {
++		return EINVAL;
++	}
++	int i = region - 2;
++	if (galloc(&g.fw[i], &g.fw_pa[i], FW_MAX) || off > FW_MAX || len > FW_MAX - off) {
++		return ENOMEM;
++	}
++	memcpy((void *)(g.fw[i] + off), p, len);
++	if (off + len > g.fw_len[i]) {
++		g.fw_len[i] = off + len;
++	}
++	return 0;
++}
++
++static void
++smmu_setup(void)
++{
++	volatile uint64_t *pt = (volatile uint64_t *)g.pt;
++	for (uint64_t i = 0; i < 8; i++) {
++		/* 1 GiB block: AF, AP[1] (unprivileged rw), AttrIndx 0, block descriptor */
++		pt[i] = (i << 30) | (1ull << 10) | (1ull << 6) | 1ull;
++	}
++	flush_dcache64((addr64_t)g.pt_pa, PAGE_SIZE, TRUE);
++	vm_offset_t cb = smmu + SMMU_CB0;
++	wr(cb, 0x0, 0);                                 /* SCTLR off while changing */
++	wr(smmu, 0x1000, 1u << 16);                     /* CBAR0: stage 1, stage 2 bypass */
++	wr(smmu, 0x1800, 1u);                           /* CBA2R0: AArch64 descriptors */
++	wr(cb, 0x38, 0x44);                             /* MAIR0: attr 0 normal non-cacheable */
++	wr(cb, 0x3c, 0);
++	wr(cb, 0x10, 1);                                /* TCR2: PASize 36 bits */
++	wr(cb, 0x30, 25u | (1u << 23));                 /* TCR: T0SZ 25, 4K, walks NC, EPD1 */
++	wr(cb, 0x20, (uint32_t)g.pt_pa);                /* TTBR0 */
++	wr(cb, 0x24, (uint32_t)(g.pt_pa >> 32));
++	wr(cb, 0x58, rd(cb, 0x58));                     /* clear FSR */
++	wr(cb, 0x0, 1u | (1u << 5) | (1u << 6));        /* SCTLR: M, CFRE, CFIE */
++	wr(smmu, 0xc00, 0);                             /* S2CR0: translate, CB 0 */
++	wr(smmu, 0xc04, 0);                             /* S2CR1 */
++	wr(smmu, 0x800, (1u << 31) | 0);                /* SMR0: SID 0 */
++	wr(smmu, 0x804, (1u << 31) | 2);                /* SMR1: SID 2 */
++	wr(cb, 0x618, 0);                               /* TLBIALL */
++	wr(cb, 0x7f0, 0);                               /* TLBSYNC */
++	for (int i = 0; i < 1000 && (rd(cb, 0x7f4) & 1); i++) {
++		IODelay(1);
++	}
++	printf("SWEET GPU: smmu CB0 sctlr 0x%08x tcr 0x%08x ttbr0 0x%08x%08x  SMR0 0x%08x SMR1 0x%08x S2CR0 0x%08x CBAR0 0x%08x\n",
++	    rd(cb, 0x0), rd(cb, 0x30), rd(cb, 0x24), rd(cb, 0x20), rd(smmu, 0x800), rd(smmu, 0x804),
++	    rd(smmu, 0xc00), rd(smmu, 0x1000));
++}
++
++static void
++gpu_report(char *out, size_t n)
++{
++	vm_offset_t cb = smmu + SMMU_CB0;
++	flush_dcache64((addr64_t)g.res_pa, 64, TRUE);
++	volatile uint32_t *res = (volatile uint32_t *)g.res;
++	snprintf(out, n, "rptr %u wptr %u res 0x%08x 0x%08x status 0x%08x hwfault 0x%08x cpint 0x%08x int0 0x%08x ahberr 0x%08x me_cntl 0x%08x fsr 0x%08x far 0x%08x%08x fsynr0 0x%08x sgfsr 0x%08x",
++	    gr(0x806), g.wptr, res[0], res[1], gr(0x4f5), gr(0xb1a), gr(0xb18), gr(0x4e1), gr(0x4f4), gr(0x832),
++	    rd(cb, 0x58), rd(cb, 0x64), rd(cb, 0x60), rd(cb, 0x68), rd(smmu, 0x48));
++}
++
++static void
++gpu_start(char *out, size_t n)
++{
++	if (!g.powered) {
++		snprintf(out, n, "gpu not powered (boot with sweetgpu=1)");
++		return;
++	}
++	if (g.fw_len[0] < 8 || g.fw_len[1] < 8) {
++		snprintf(out, n, "microcode missing: pm4 %u pfp %u bytes", g.fw_len[0], g.fw_len[1]);
++		return;
++	}
++	if (galloc(&g.pt, &g.pt_pa, PAGE_SIZE) || galloc(&g.ring, &g.ring_pa, PAGE_SIZE) ||
++	    galloc(&g.res, &g.res_pa, PAGE_SIZE)) {
++		snprintf(out, n, "out of memory");
++		return;
++	}
++	if (!g.started) {
++		/* the CP takes the microcode after its first dword (version) */
++		flush_dcache64((addr64_t)g.fw_pa[0], FW_MAX, TRUE);
++		flush_dcache64((addr64_t)g.fw_pa[1], FW_MAX, TRUE);
++		smmu_setup();
++		gw(0x3049, 3);                  /* VBIF_ROUND_ROBIN_QOS_ARB */
++		gw(0x302a, 9);                  /* VBIF_GATE_OFF_WRREQ_EN (a512) */
++		gw(0x93, 1);                    /* RBBM_AHB_CNTL0: error reporting */
++		gw(0xe96, 2);                   /* UCHE_CACHE_WAYS */
++		gw(0xe89, 0xffff0000); gw(0xe8a, 0x0001ffff);   /* UCHE trap base */
++		gw(0xe87, 0xffff0000); gw(0xe88, 0x0001ffff);   /* UCHE write-through base */
++		gw(0xe8b, 0x00100000); gw(0xe8c, 0);            /* GMEM range, a512 256 KiB */
++		gw(0xe8d, 0x00100000 + 0x40000 - 1); gw(0xe8e, 0);
++		gw(0x825, 0x40); gw(0x826, 0x400);              /* CP_MEQ_THRESHOLDS, CP_MERCIU_SIZE */
++		gw(0x820, 0x80000060); gw(0x81f, 0x40201b16);   /* ROQ thresholds */
++		gw(0xe81, 1u << 29);            /* UCHE_MODE_CNTL */
++		gw(0x833, 0x02000000);          /* CP_CHICKEN_DBG */
++		gw(0x94, 0xa6ffffff);           /* RBBM_AHB_CNTL1 */
++		gw(0x95, 0x3f);                 /* RBBM_AHB_CNTL2 */
++		static const uint32_t am[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80, 0xec1, 0xf01, 0xf810 };
++		for (unsigned i = 0; i < sizeof(am) / sizeof(am[0]); i++) {
++			gw(am[i], 1);           /* 64-bit addresses */
++		}
++		gw(0x838, (uint32_t)(g.fw_pa[0] + 4)); gw(0x839, (uint32_t)((g.fw_pa[0] + 4) >> 32));
++		gw(0x835, (uint32_t)(g.fw_pa[1] + 4)); gw(0x836, (uint32_t)((g.fw_pa[1] + 4) >> 32));
++		gw(0x800, (uint32_t)g.ring_pa); gw(0x801, (uint32_t)(g.ring_pa >> 32));
++		gw(0x802, 9u | (2u << 8) | (1u << 27));        /* 4 KiB ring, 32-byte blocks, no rptr update */
++		gw(0x38, 0);                    /* RBBM_INT_0_MASK: no interrupts */
++		g.wptr = 0;
++		gw(0x807, 0);
++		gw(0x832, 0);                   /* CP_PFP_ME_CNTL: release ME and PFP */
++		IOSleep(1);
++		pkt7(72, 8);                    /* CP_ME_INIT, as a5xx_me_init for a512 */
++		ring_put(0x2f); ring_put(3); ring_put(0x20000000); ring_put(0); ring_put(0);
++		ring_put(0); ring_put(0); ring_put(0);
++		g.started = 1;
++	}
++	g.runs++;
++	pkt7(61, 3);                            /* CP_MEM_WRITE addr_lo addr_hi value */
++	ring_put((uint32_t)(g.res_pa + 4 * (g.runs & 7))); ring_put((uint32_t)(g.res_pa >> 32));
++	ring_put(0xc0ffee00u + g.runs);
++	flush_dcache64((addr64_t)g.ring_pa, PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	for (int i = 0; i < 200 && gr(0x806) != (g.wptr & 1023); i++) {
++		IOSleep(1);
++	}
++	IOSleep(5);
++	gpu_report(out, n);
++}
++
++void
++sweet_gpu_cmd(const char *c, char *out, size_t n)
++{
++	if (strcmp(c, "gpu start") == 0) {
++		gpu_start(out, n);
++	} else if (strcmp(c, "gpu status") == 0) {
++		if (!g.powered || !g.res) {
++			snprintf(out, n, "powered %d started %d pm4 %u pfp %u", g.powered, g.started, g.fw_len[0], g.fw_len[1]);
++		} else {
++			gpu_report(out, n);
++		}
++	} else {
++		snprintf(out, n, "gpu: start | status");
++	}
++}
++
+ static void
+ sweet_gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
+ {
+@@ -216,6 +447,7 @@
+ 		IODelay(10);
+ 		printf("SWEET GPU: smmu sCR0 after CLIENTPD write 0x%08x sGFSR 0x%08x\n", rd(smmu, 0x0), rd(smmu, 0x48));
+ 	}
++	g.powered = 1;
+ 	printf("SWEET GPU: probe done\n");
+ out:
+ 	thread_terminate(current_thread());
