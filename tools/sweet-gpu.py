@@ -64,7 +64,7 @@ import time
 # 0245: cbprobe reads the context banks in a kernel thread; the log shows which one hangs
 # 0247: no context-bank access; streams through bank N left in reset (SCTLR.M=0)
 bank = os.environ.get('GPUBANK', '4')
-for c in ('gpu status', 'gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu write', 'gpu write', 'gpu write', 'gpu status'):
+for c in ('gpu status', 'gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu scratch', 'gpu write', 'gpu secvid', 'gpu write', 'gpu scratch', 'gpu status'):
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
     time.sleep(35 if c == 'gpu cbprobe' else 2)
