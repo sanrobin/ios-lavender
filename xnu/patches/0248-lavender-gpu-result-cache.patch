@@ -1,0 +1,33 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0248: GPU result page flushed after allocation
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -296,8 +296,8 @@
+ 	/* 0244: no context-bank reads here (boot 191: reading CB0 froze the phone) */
+ 	flush_dcache64((addr64_t)g.res_pa, 64, TRUE);
+ 	volatile uint32_t *res = (volatile uint32_t *)g.res;
+-	snprintf(out, n, "rptr %u wptr %u res %x %x %x status %x hwfault %x cpint %x int0 %x ahberr %x me %x sgfsr %x sgfsynr0 %x",
+-	    gr(0x806), g.wptr, res[1], res[2], res[3], gr(0x4f5), gr(0xb1a), gr(0xb18), gr(0x4e1), gr(0x4f4), gr(0x832),
++	snprintf(out, n, "rptr %u wptr %u res %x %x %x %x status %x hwfault %x cpint %x int0 %x ahberr %x me %x sgfsr %x sgfsynr0 %x",
++	    gr(0x806), g.wptr, res[1], res[2], res[3], res[4], gr(0x4f5), gr(0xb1a), gr(0xb18), gr(0x4e1), gr(0x4f4), gr(0x832),
+ 	    rd(smmu, 0x48), rd(smmu, 0x50));
+ }
+ 
+@@ -337,6 +337,15 @@
+ 	}
+ 	flush_dcache64((addr64_t)g.fw_pa[0], FW_MAX, TRUE);
+ 	flush_dcache64((addr64_t)g.fw_pa[1], FW_MAX, TRUE);
++	/*
++	 * 0248: boot 195: the CP consumed the ring (rptr = wptr) but the result
++	 * page read 0. KMA_ZERO zeroes it through the cache; without this the
++	 * report's clean+invalidate wrote those dirty zero lines over what the
++	 * GPU had written. The CPU writes nothing to res after this.
++	 */
++	flush_dcache64((addr64_t)g.res_pa, (unsigned)PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)g.pt_pa, (unsigned)PAGE_SIZE, TRUE);
+ 	snprintf(out, n, "alloc ok: pm4 pa 0x%llx pfp pa 0x%llx pt 0x%llx ring 0x%llx res 0x%llx",
+ 	    g.fw_pa[0], g.fw_pa[1], g.pt_pa, g.ring_pa, g.res_pa);
+ }
