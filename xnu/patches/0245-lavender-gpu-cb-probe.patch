@@ -1,0 +1,54 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0245: probe the GPU SMMU context banks one by one in a thread
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -416,6 +416,30 @@
+ 	gpu_report(out, n);
+ }
+ 
++/*
++ * 0245: which context bank hangs? Boot 191 hung the USB thread on "gpu cbs"
++ * (CB0-4 in one go); boot 192: S2CR bypass is written back as fault, the
++ * firmware behaviour Linux's arm-smmu-qcom.c works around with a context
++ * bank in S1 bypass (the last one). Each read is logged before it is made,
++ * in a thread of its own, so the USB command channel stays up.
++ */
++static void
++gpu_cbprobe_thread(void *arg __unused, wait_result_t wr_ __unused)
++{
++	static const uint32_t order[] = { 4, 3, 1, 0, 2 };
++	printf("SWEET GPU: cbprobe: global IDR2 0x%08x impl 0x6000 0x%08x\n", rd(smmu, 0x28), rd(smmu, 0x6000));
++	for (unsigned k = 0; k < 5; k++) {
++		uint32_t i = order[k];
++		vm_offset_t cb = smmu + SMMU_CB0 + 0x1000 * i;
++		printf("SWEET GPU: cbprobe: reading cb%u sctlr (0x%x)\n", i, SMMU_PA + SMMU_CB0 + 0x1000 * i);
++		IOSleep(200);
++		uint32_t v = rd(cb, 0x0);
++		printf("SWEET GPU: cbprobe: cb%u sctlr 0x%08x fsr 0x%08x tcr 0x%08x\n", i, v, rd(cb, 0x58), rd(cb, 0x30));
++	}
++	printf("SWEET GPU: cbprobe: all context banks answered\n");
++	thread_terminate(current_thread());
++}
++
+ void
+ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ {
+@@ -431,6 +455,16 @@
+ 	if (!gpu_ready(out, n)) {
+ 		return;
+ 	}
++	if (strcmp(c, "gpu cbprobe") == 0) {
++		thread_t t;
++		if (kernel_thread_start(gpu_cbprobe_thread, NULL, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++			snprintf(out, n, "cbprobe started (results in the log)");
++		} else {
++			snprintf(out, n, "cbprobe: no thread");
++		}
++		return;
++	}
+ 	if (strcmp(c, "gpu cbs") == 0) {
+ 		gpu_cbs(out, n);
+ 		return;
