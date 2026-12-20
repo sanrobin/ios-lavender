@@ -1,0 +1,241 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0239: sweetgpu=1 powers the Adreno 512 and reads its registers and SMMU state
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -122,6 +122,7 @@ bsd/dev/redwood_apple80211.c		standard
+ bsd/dev/topaz_sta.c			standard
+ bsd/dev/sweet_sdgrow.c			standard
+ bsd/dev/sweet_sdapps.c			standard
++bsd/dev/sweet_gpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_gpu.c
+@@ -0,0 +1,222 @@
++/*
++ * 0239 (lavender): Adreno 512 bring-up probe, step 1 (boot-arg sweetgpu=1).
++ *
++ * Powers the GPU's two power domains and its clocks (all at the 19.2 MHz
++ * crystal, so no GPU PLL and no voltage change: on lavender the GFX rail is a
++ * stub regulator in the device tree, held by firmware/CPR4 hardware), then
++ * only reads: GPU control-unit registers and the GPU SMMU's global state, to
++ * learn whether the GPU sees physical addresses (SMMU bypass) or translates.
++ * Nothing is started on the GPU yet (no microcode, no zap shader).
++ *
++ * Addresses: GCC 0x100000, GPU clock controller 0x5065000, GPU registers
++ * 0x5000000 (dword index * 4), GPU SMMU 0x5040000 (lavender DT and the
++ * Linux sdm660 gcc/gpucc drivers used as reference). Every register read of
++ * a block is done only after its clock reports running (CBCR bit 31 clear)
++ * and its power domain reports on (GDSCR bit 31 set); otherwise the step is
++ * logged and the probe stops, so a missing clock is a log line, not an abort.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/startup.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void IOSleep(unsigned int milliseconds);
++extern void IODelay(unsigned int microseconds);
++extern kern_return_t thread_terminate(thread_t thread);
++
++#define GCC_PA          0x00100000u
++#define GCC_SIZE        0x00094000u
++#define GPUCC_PA        0x05065000u
++#define GPUCC_SIZE      0x00010000u
++#define GPU_PA          0x05000000u
++#define GPU_SIZE        0x00040000u
++#define SMMU_PA         0x05040000u
++#define SMMU_SIZE       0x00010000u
++
++/* GCC branches (gcc-sdm660) */
++#define GCC_GPU_CFG_AHB         0x71004
++#define GCC_GPU_BIMC_GFX        0x71010
++#define GCC_BIMC_GFX            0x7106c
++/* GPU clock controller (gpucc-sdm660) */
++#define GPUCC_CX_GDSCR          0x1004
++#define GPUCC_RBCPR_CMD         0x1030
++#define GPUCC_GFX3D_CMD         0x1070
++#define GPUCC_GX_BCR            0x1090
++#define GPUCC_GX_GDSCR          0x1094
++#define GPUCC_GFX3D_CBCR        0x1098
++#define GPUCC_RBBMTIMER_CMD     0x10b0
++#define GPUCC_RBBMTIMER_CBCR    0x10d0
++#define GPUCC_GX_CLAMP_IO       0x0130
++
++#define CBCR_ENABLE     (1u << 0)
++#define CBCR_OFF        (1u << 31)
++#define GDSC_COLLAPSE   (1u << 0)
++#define GDSC_PWR_ON     (1u << 31)
++#define RCG_UPDATE      (1u << 0)
++#define RCG_ROOT_EN     (1u << 1)
++
++static vm_offset_t gcc, gpucc, gpu, smmu;
++
++static inline uint32_t
++rd(vm_offset_t b, uint32_t off)
++{
++	return *(volatile uint32_t *)(b + off);
++}
++
++static inline void
++wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* turn a branch clock on and wait for it to run */
++static int
++branch_on(vm_offset_t b, uint32_t off, const char *name)
++{
++	wr(b, off, rd(b, off) | CBCR_ENABLE);
++	for (int i = 0; i < 500; i++) {
++		if ((rd(b, off) & CBCR_OFF) == 0) {
++			printf("SWEET GPU: %s on (cbcr 0x%08x)\n", name, rd(b, off));
++			return 0;
++		}
++		IODelay(10);
++	}
++	printf("SWEET GPU: %s did not start (cbcr 0x%08x)\n", name, rd(b, off));
++	return -1;
++}
++
++/* root clock generator: crystal (source 0), divider 1, then update */
++static int
++rcg_xo(uint32_t cmd, const char *name)
++{
++	wr(gpucc, cmd + 4, 0);                          /* CFG: src 0, div 1 */
++	wr(gpucc, cmd, rd(gpucc, cmd) | RCG_UPDATE | RCG_ROOT_EN);
++	for (int i = 0; i < 500; i++) {
++		if ((rd(gpucc, cmd) & RCG_UPDATE) == 0) {
++			printf("SWEET GPU: %s rcg on xo (cmd 0x%08x cfg 0x%08x)\n", name,
++			    rd(gpucc, cmd), rd(gpucc, cmd + 4));
++			return 0;
++		}
++		IODelay(10);
++	}
++	printf("SWEET GPU: %s rcg update stuck (cmd 0x%08x)\n", name, rd(gpucc, cmd));
++	return -1;
++}
++
++static int
++gdsc_on(uint32_t off, const char *name)
++{
++	uint32_t v = rd(gpucc, off);
++	printf("SWEET GPU: %s gdscr before 0x%08x\n", name, v);
++	if (v & GDSC_PWR_ON) {
++		return 0;
++	}
++	wr(gpucc, off, v & ~GDSC_COLLAPSE);
++	for (int i = 0; i < 1000; i++) {
++		if (rd(gpucc, off) & GDSC_PWR_ON) {
++			printf("SWEET GPU: %s on (gdscr 0x%08x)\n", name, rd(gpucc, off));
++			return 0;
++		}
++		IODelay(10);
++	}
++	printf("SWEET GPU: %s did not power on (gdscr 0x%08x)\n", name, rd(gpucc, off));
++	return -1;
++}
++
++static void
++smmu_dump(void)
++{
++	uint32_t cr0 = rd(smmu, 0x0), idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
++	uint32_t nsmr = idr0 & 0xff, ncb = idr1 & 0xff;
++	printf("SWEET GPU: smmu sCR0 0x%08x (CLIENTPD %u USFCFG %u) IDR0 0x%08x IDR1 0x%08x sGFSR 0x%08x\n",
++	    cr0, cr0 & 1, (cr0 >> 10) & 1, idr0, idr1, rd(smmu, 0x48));
++	if (nsmr > 8) {
++		nsmr = 8;
++	}
++	for (uint32_t i = 0; i < nsmr; i++) {
++		printf("SWEET GPU: smmu SMR%u 0x%08x S2CR%u 0x%08x\n", i, rd(smmu, 0x800 + 4 * i),
++		    i, rd(smmu, 0xc00 + 4 * i));
++	}
++	/* GR1 is the second page; its size is 64 KiB when IDR1.PAGESIZE is set */
++	uint32_t pg = (idr1 & (1u << 31)) ? 0x10000 : 0x1000;
++	if (pg < SMMU_SIZE) {
++		for (uint32_t i = 0; i < ncb && i < 4; i++) {
++			printf("SWEET GPU: smmu CBAR%u 0x%08x\n", i, rd(smmu, pg + 4 * i));
++		}
++	}
++}
++
++static void
++sweet_gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
++{
++	IOSleep(20000);                 /* after the boot's own driver start-up */
++	gcc = ml_io_map(GCC_PA, GCC_SIZE);
++	gpucc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
++	gpu = ml_io_map(GPU_PA, GPU_SIZE);
++	smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	if (!gcc || !gpucc || !gpu || !smmu) {
++		printf("SWEET GPU: map failed\n");
++		goto out;
++	}
++	if (branch_on(gcc, GCC_GPU_CFG_AHB, "gcc_gpu_cfg_ahb") ||
++	    branch_on(gcc, GCC_BIMC_GFX, "gcc_bimc_gfx")) {
++		goto out;
++	}
++	/* the clock controller itself is on the ahb clock just enabled */
++	if (gdsc_on(GPUCC_CX_GDSCR, "gpu_cx")) {
++		goto out;
++	}
++	if (branch_on(gcc, GCC_GPU_BIMC_GFX, "gcc_gpu_bimc_gfx")) {
++		goto out;
++	}
++	smmu_dump();                    /* its clocks: cfg_ahb, bimc_gfx, gpu_bimc_gfx; power: gpu_cx */
++	if (rcg_xo(GPUCC_RBBMTIMER_CMD, "rbbmtimer") || branch_on(gpucc, GPUCC_RBBMTIMER_CBCR, "rbbmtimer")) {
++		goto out;
++	}
++	/* GX: root clock on (downstream force-enable-root-clk), reset, clamp off, power */
++	if (rcg_xo(GPUCC_GFX3D_CMD, "gfx3d")) {
++		goto out;
++	}
++	wr(gpucc, GPUCC_GX_BCR, 1);
++	IODelay(1);
++	wr(gpucc, GPUCC_GX_BCR, 0);
++	wr(gpucc, GPUCC_GX_CLAMP_IO, rd(gpucc, GPUCC_GX_CLAMP_IO) | (1u << 4));        /* AON reset */
++	IODelay(1);
++	wr(gpucc, GPUCC_GX_CLAMP_IO, rd(gpucc, GPUCC_GX_CLAMP_IO) & ~(1u << 4));
++	wr(gpucc, GPUCC_GX_CLAMP_IO, rd(gpucc, GPUCC_GX_CLAMP_IO) & ~1u);              /* clamp off */
++	if (gdsc_on(GPUCC_GX_GDSCR, "gpu_gx")) {
++		goto out;
++	}
++	if (branch_on(gpucc, GPUCC_GFX3D_CBCR, "gfx3d")) {
++		goto out;
++	}
++	IOSleep(1);
++	/* GPU control unit: dword index * 4 */
++	printf("SWEET GPU: RBBM_STATUS 0x%08x STATUS3 0x%08x INT_0_STATUS 0x%08x CP_PFP_ME_CNTL 0x%08x CP_HW_FAULT 0x%08x\n",
++	    rd(gpu, 0x4f5 * 4), rd(gpu, 0x530 * 4), rd(gpu, 0x4e1 * 4), rd(gpu, 0x832 * 4), rd(gpu, 0xb1a * 4));
++	uint32_t t0 = rd(gpu, 0x4d2 * 4);
++	IOSleep(10);
++	printf("SWEET GPU: always-on counter %u -> %u in 10 ms\n", t0, rd(gpu, 0x4d2 * 4));
++	wr(gpu, 0xb78 * 4, 0x5a5a1234);                 /* CP_SCRATCH_REG0: plain register write/read */
++	printf("SWEET GPU: CP_SCRATCH_REG0 wrote 0x5a5a1234 read 0x%08x\n", rd(gpu, 0xb78 * 4));
++	printf("SWEET GPU: probe done\n");
++out:
++	thread_terminate(current_thread());
++}
++
++static void
++sweet_gpu_init(void)
++{
++	uint32_t on = 0;
++	thread_t thread;
++	if (!PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	if (kernel_thread_start(sweet_gpu_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++STARTUP(LOCKDOWN, STARTUP_RANK_LAST, sweet_gpu_init);
