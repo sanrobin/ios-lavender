@@ -61,7 +61,8 @@ for region, name in ((2, 'a530_pm4.fw'), (3, 'a530_pfp.fw')):
 # 0243: one step per command; the step that freezes the phone is the one without an answer
 import time
 # 0244: 'gpu cbs' and 'gpu smmu' touch the SMMU context banks, which froze the phone (boot 191)
-for c in ('gpu status', 'gpu alloc', 'gpu bypass', 'gpu hw', 'gpu cp', 'gpu write', 'gpu write'):
+# 0245: cbprobe reads the context banks in a kernel thread; the log shows which one hangs
+for c in ('gpu status', 'gpu alloc', 'gpu bypass', 'gpu hw', 'gpu cp', 'gpu write', 'gpu cbprobe', 'gpu status'):
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
-    time.sleep(2)
+    time.sleep(8 if c == 'gpu cbprobe' else 2)
