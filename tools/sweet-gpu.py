@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Send the Adreno 512 microcode to the phone and run the GPU command test (kernel 0241).
+
+    python tools/sweet-gpu.py [FWDIR]           # send a530_pm4.fw + a530_pfp.fw, then "gpu start"
+    python tools/sweet-gpu.py --cmd "gpu status"
+
+FWDIR holds a530_pm4.fw and a530_pfp.fw from the phone's vendor partition
+(/vendor/firmware; keep them out of git). The kernel must be booted with
+sweetgpu=1. Same UDP protocol as tools/sweet-adsp.py (port 5142): region 2 is
+PM4, region 3 is PFP.
+"""
+import os, socket, struct, sys
+
+PHONE = ('192.168.7.2', 5142)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+
+def cmd(text, timeout=30):
+    s.settimeout(timeout)
+    s.sendto(b'SCMD' + text.encode(), PHONE)
+    while True:
+        d, _ = s.recvfrom(2048)
+        if d[:4] == b'SCMA':
+            r = d[4:].decode(errors='replace')
+            print('%s: %s' % (text, r))
+            return r
+
+
+def put(region, data):
+    data += b'\0' * (-len(data) & 7)
+    for o in range(0, len(data), 1024):
+        chunk = data[o:o + 1024]
+        pkt = b'SFW1' + struct.pack('<3I', region, o, len(chunk)) + chunk
+        for attempt in range(20):
+            s.settimeout(0.3)
+            s.sendto(pkt, PHONE)
+            try:
+                while True:
+                    d, _ = s.recvfrom(64)
+                    if d[:4] == b'SFWA':
+                        rg, ro, st = struct.unpack('<3I', d[4:16])
+                        if rg == region and ro == o:
+                            break
+            except socket.timeout:
+                continue
+            if st:
+                sys.exit('write region %d off 0x%x: error %d' % (region, o, st))
+            break
+        else:
+            sys.exit('no answer from the phone at region %d offset 0x%x' % (region, o))
+
+
+if len(sys.argv) == 3 and sys.argv[1] == '--cmd':
+    cmd(sys.argv[2])
+    sys.exit()
+d = sys.argv[1] if len(sys.argv) > 1 else os.path.join('D:' + os.sep, 'ios-lavender-backup', 'fw-gpu')
+for region, name in ((2, 'a530_pm4.fw'), (3, 'a530_pfp.fw')):
+    data = open(os.path.join(d, name), 'rb').read()
+    put(region, data)
+    print('%s: %d bytes sent' % (name, len(data)))
+cmd('gpu status')
+cmd('gpu start')
+cmd('gpu start')
