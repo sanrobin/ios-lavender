@@ -62,7 +62,9 @@ for region, name in ((2, 'a530_pm4.fw'), (3, 'a530_pfp.fw')):
 import time
 # 0244: 'gpu cbs' and 'gpu smmu' touch the SMMU context banks, which froze the phone (boot 191)
 # 0245: cbprobe reads the context banks in a kernel thread; the log shows which one hangs
-for c in ('gpu status', 'gpu alloc', 'gpu bypass', 'gpu hw', 'gpu cp', 'gpu write', 'gpu cbprobe', 'gpu status'):
+# 0247: no context-bank access; streams through bank N left in reset (SCTLR.M=0)
+bank = os.environ.get('GPUBANK', '4')
+for c in ('gpu status', 'gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu write', 'gpu write', 'gpu status'):
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
     time.sleep(35 if c == 'gpu cbprobe' else 2)
