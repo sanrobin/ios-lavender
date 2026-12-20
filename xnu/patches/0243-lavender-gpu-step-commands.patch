@@ -1,0 +1,229 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0243: GPU test split into answered steps (boot 190 froze in gpu start)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -244,7 +244,7 @@
+ 	if (region < 2 || region > 3) {
+ 		return EINVAL;
+ 	}
+-	int i = region - 2;
++	int i = (int)region - 2;
+ 	if (galloc(&g.fw[i], &g.fw_pa[i], FW_MAX) || off > FW_MAX || len > FW_MAX - off) {
+ 		return ENOMEM;
+ 	}
+@@ -263,7 +263,7 @@
+ 		/* 1 GiB block: AF, AP[1] (unprivileged rw), AttrIndx 0, block descriptor */
+ 		pt[i] = (i << 30) | (1ull << 10) | (1ull << 6) | 1ull;
+ 	}
+-	flush_dcache64((addr64_t)g.pt_pa, PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)g.pt_pa, (unsigned)PAGE_SIZE, TRUE);
+ 	vm_offset_t cb = smmu + SMMU_CB0;
+ 	wr(cb, 0x0, 0);                                 /* SCTLR off while changing */
+ 	wr(smmu, 0x1000, 1u << 16);                     /* CBAR0: stage 1, stage 2 bypass */
+@@ -301,64 +301,113 @@
+ 	    rd(cb, 0x58), rd(cb, 0x64), rd(cb, 0x60), rd(cb, 0x68), rd(smmu, 0x48));
+ }
+ 
+-static void
+-gpu_start(char *out, size_t n)
++/*
++ * 0243: boot 190 froze the whole phone inside "gpu start" (USB, the SD log
++ * and the watchdog all stopped; the last saved line was "gpu status"). The
++ * steps are now separate commands, each answered over USB before the next
++ * one runs, so the step that freezes is the one without an answer:
++ *   gpu alloc   buffers, microcode cache clean
++ *   gpu cbs     read-only: SMMU context banks 0-4 (SCTLR, TCR, FSR)
++ *   gpu smmu    SMR/S2CR/CB0 1:1 translation
++ *   gpu hw      a5xx_hw_init register subset
++ *   gpu cp      microcode and ring bases, ME/PFP released, CP_ME_INIT
++ *   gpu write   one CP_MEM_WRITE, then the report
++ */
++static int
++gpu_ready(char *out, size_t n)
+ {
+ 	if (!g.powered) {
+ 		snprintf(out, n, "gpu not powered (boot with sweetgpu=1)");
+-		return;
++		return 0;
+ 	}
+ 	if (g.fw_len[0] < 8 || g.fw_len[1] < 8) {
+ 		snprintf(out, n, "microcode missing: pm4 %u pfp %u bytes", g.fw_len[0], g.fw_len[1]);
+-		return;
++		return 0;
+ 	}
++	return 1;
++}
++
++static void
++gpu_alloc(char *out, size_t n)
++{
+ 	if (galloc(&g.pt, &g.pt_pa, PAGE_SIZE) || galloc(&g.ring, &g.ring_pa, PAGE_SIZE) ||
+ 	    galloc(&g.res, &g.res_pa, PAGE_SIZE)) {
+ 		snprintf(out, n, "out of memory");
+ 		return;
+ 	}
+-	if (!g.started) {
+-		/* the CP takes the microcode after its first dword (version) */
+-		flush_dcache64((addr64_t)g.fw_pa[0], FW_MAX, TRUE);
+-		flush_dcache64((addr64_t)g.fw_pa[1], FW_MAX, TRUE);
+-		smmu_setup();
+-		gw(0x3049, 3);                  /* VBIF_ROUND_ROBIN_QOS_ARB */
+-		gw(0x302a, 9);                  /* VBIF_GATE_OFF_WRREQ_EN (a512) */
+-		gw(0x93, 1);                    /* RBBM_AHB_CNTL0: error reporting */
+-		gw(0xe96, 2);                   /* UCHE_CACHE_WAYS */
+-		gw(0xe89, 0xffff0000); gw(0xe8a, 0x0001ffff);   /* UCHE trap base */
+-		gw(0xe87, 0xffff0000); gw(0xe88, 0x0001ffff);   /* UCHE write-through base */
+-		gw(0xe8b, 0x00100000); gw(0xe8c, 0);            /* GMEM range, a512 256 KiB */
+-		gw(0xe8d, 0x00100000 + 0x40000 - 1); gw(0xe8e, 0);
+-		gw(0x825, 0x40); gw(0x826, 0x400);              /* CP_MEQ_THRESHOLDS, CP_MERCIU_SIZE */
+-		gw(0x820, 0x80000060); gw(0x81f, 0x40201b16);   /* ROQ thresholds */
+-		gw(0xe81, 1u << 29);            /* UCHE_MODE_CNTL */
+-		gw(0x833, 0x02000000);          /* CP_CHICKEN_DBG */
+-		gw(0x94, 0xa6ffffff);           /* RBBM_AHB_CNTL1 */
+-		gw(0x95, 0x3f);                 /* RBBM_AHB_CNTL2 */
+-		static const uint32_t am[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80, 0xec1, 0xf01, 0xf810 };
+-		for (unsigned i = 0; i < sizeof(am) / sizeof(am[0]); i++) {
+-			gw(am[i], 1);           /* 64-bit addresses */
+-		}
+-		gw(0x838, (uint32_t)(g.fw_pa[0] + 4)); gw(0x839, (uint32_t)((g.fw_pa[0] + 4) >> 32));
+-		gw(0x835, (uint32_t)(g.fw_pa[1] + 4)); gw(0x836, (uint32_t)((g.fw_pa[1] + 4) >> 32));
+-		gw(0x800, (uint32_t)g.ring_pa); gw(0x801, (uint32_t)(g.ring_pa >> 32));
+-		gw(0x802, 9u | (2u << 8) | (1u << 27));        /* 4 KiB ring, 32-byte blocks, no rptr update */
+-		gw(0x38, 0);                    /* RBBM_INT_0_MASK: no interrupts */
+-		g.wptr = 0;
+-		gw(0x807, 0);
+-		gw(0x832, 0);                   /* CP_PFP_ME_CNTL: release ME and PFP */
++	flush_dcache64((addr64_t)g.fw_pa[0], FW_MAX, TRUE);
++	flush_dcache64((addr64_t)g.fw_pa[1], FW_MAX, TRUE);
++	snprintf(out, n, "alloc ok: pm4 pa 0x%llx pfp pa 0x%llx pt 0x%llx ring 0x%llx res 0x%llx",
++	    g.fw_pa[0], g.fw_pa[1], g.pt_pa, g.ring_pa, g.res_pa);
++}
++
++static void
++gpu_cbs(char *out, size_t n)
++{
++	size_t o = (size_t)snprintf(out, n, "sctlr/tcr/fsr/cbar: ");
++	for (uint32_t i = 0; i < 5 && o < n; i++) {
++		vm_offset_t cb = smmu + SMMU_CB0 + 0x1000 * i;
++		o += (size_t)snprintf(out + o, n - o, "cb%u %x/%x/%x/%x ", i,
++		    rd(cb, 0x0), rd(cb, 0x30), rd(cb, 0x58), rd(smmu, 0x1000 + 4 * i));
++	}
++}
++
++static void
++gpu_hw(char *out, size_t n)
++{
++	gw(0x3049, 3);                  /* VBIF_ROUND_ROBIN_QOS_ARB */
++	gw(0x302a, 9);                  /* VBIF_GATE_OFF_WRREQ_EN (a512) */
++	gw(0x93, 1);                    /* RBBM_AHB_CNTL0: error reporting */
++	gw(0xe96, 2);                   /* UCHE_CACHE_WAYS */
++	gw(0xe89, 0xffff0000); gw(0xe8a, 0x0001ffff);   /* UCHE trap base */
++	gw(0xe87, 0xffff0000); gw(0xe88, 0x0001ffff);   /* UCHE write-through base */
++	gw(0xe8b, 0x00100000); gw(0xe8c, 0);            /* GMEM range, a512 256 KiB */
++	gw(0xe8d, 0x00100000 + 0x40000 - 1); gw(0xe8e, 0);
++	gw(0x825, 0x40); gw(0x826, 0x400);              /* CP_MEQ_THRESHOLDS, CP_MERCIU_SIZE */
++	gw(0x820, 0x80000060); gw(0x81f, 0x40201b16);   /* ROQ thresholds */
++	gw(0xe81, 1u << 29);            /* UCHE_MODE_CNTL */
++	gw(0x833, 0x02000000);          /* CP_CHICKEN_DBG */
++	gw(0x94, 0xa6ffffff);           /* RBBM_AHB_CNTL1 */
++	gw(0x95, 0x3f);                 /* RBBM_AHB_CNTL2 */
++	static const uint32_t am[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80, 0xec1, 0xf01, 0xf810 };
++	for (unsigned i = 0; i < sizeof(am) / sizeof(am[0]); i++) {
++		gw(am[i], 1);           /* 64-bit addresses */
++	}
++	snprintf(out, n, "hw ok: status 0x%08x ahberr 0x%08x int0 0x%08x", gr(0x4f5), gr(0x4f4), gr(0x4e1));
++}
++
++static void
++gpu_cp(char *out, size_t n)
++{
++	gw(0x838, (uint32_t)(g.fw_pa[0] + 4)); gw(0x839, (uint32_t)((g.fw_pa[0] + 4) >> 32));
++	gw(0x835, (uint32_t)(g.fw_pa[1] + 4)); gw(0x836, (uint32_t)((g.fw_pa[1] + 4) >> 32));
++	gw(0x800, (uint32_t)g.ring_pa); gw(0x801, (uint32_t)(g.ring_pa >> 32));
++	gw(0x802, 9u | (2u << 8) | (1u << 27));        /* 4 KiB ring, 32-byte blocks, no rptr update */
++	gw(0x38, 0);                    /* RBBM_INT_0_MASK: no interrupts */
++	g.wptr = 0;
++	gw(0x807, 0);
++	pkt7(72, 8);                    /* CP_ME_INIT, as a5xx_me_init for a512 */
++	ring_put(0x2f); ring_put(3); ring_put(0x20000000); ring_put(0); ring_put(0);
++	ring_put(0); ring_put(0); ring_put(0);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x832, 0);                   /* CP_PFP_ME_CNTL: release ME and PFP */
++	IOSleep(2);
++	gw(0x807, g.wptr & 1023);
++	for (int i = 0; i < 200 && gr(0x806) != (g.wptr & 1023); i++) {
+ 		IOSleep(1);
+-		pkt7(72, 8);                    /* CP_ME_INIT, as a5xx_me_init for a512 */
+-		ring_put(0x2f); ring_put(3); ring_put(0x20000000); ring_put(0); ring_put(0);
+-		ring_put(0); ring_put(0); ring_put(0);
+-		g.started = 1;
+ 	}
++	g.started = 1;
++	gpu_report(out, n);
++}
++
++static void
++gpu_write(char *out, size_t n)
++{
+ 	g.runs++;
+ 	pkt7(61, 3);                            /* CP_MEM_WRITE addr_lo addr_hi value */
+ 	ring_put((uint32_t)(g.res_pa + 4 * (g.runs & 7))); ring_put((uint32_t)(g.res_pa >> 32));
+ 	ring_put(0xc0ffee00u + g.runs);
+-	flush_dcache64((addr64_t)g.ring_pa, PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
+ 	gw(0x807, g.wptr & 1023);
+ 	for (int i = 0; i < 200 && gr(0x806) != (g.wptr & 1023); i++) {
+ 		IOSleep(1);
+@@ -370,16 +419,46 @@
+ void
+ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ {
+-	if (strcmp(c, "gpu start") == 0) {
+-		gpu_start(out, n);
+-	} else if (strcmp(c, "gpu status") == 0) {
++	printf("SWEET GPU: command \"%s\"\n", c);
++	if (strcmp(c, "gpu status") == 0) {
+ 		if (!g.powered || !g.res) {
+ 			snprintf(out, n, "powered %d started %d pm4 %u pfp %u", g.powered, g.started, g.fw_len[0], g.fw_len[1]);
+ 		} else {
+ 			gpu_report(out, n);
+ 		}
++		return;
++	}
++	if (!gpu_ready(out, n)) {
++		return;
++	}
++	if (strcmp(c, "gpu cbs") == 0) {
++		gpu_cbs(out, n);
++		return;
++	}
++	if (strcmp(c, "gpu alloc") == 0) {
++		gpu_alloc(out, n);
++		return;
++	}
++	if (!g.res) {
++		snprintf(out, n, "gpu alloc first");
++		return;
++	}
++	if (strcmp(c, "gpu smmu") == 0) {
++		smmu_setup();
++		snprintf(out, n, "smmu ok: CB0 sctlr 0x%08x fsr 0x%08x SMR0 0x%08x S2CR0 0x%08x",
++		    rd(smmu + SMMU_CB0, 0x0), rd(smmu + SMMU_CB0, 0x58), rd(smmu, 0x800), rd(smmu, 0xc00));
++	} else if (strcmp(c, "gpu hw") == 0) {
++		gpu_hw(out, n);
++	} else if (strcmp(c, "gpu cp") == 0) {
++		gpu_cp(out, n);
++	} else if (strcmp(c, "gpu write") == 0) {
++		if (!g.started) {
++			snprintf(out, n, "gpu cp first");
++		} else {
++			gpu_write(out, n);
++		}
+ 	} else {
+-		snprintf(out, n, "gpu: start | status");
++		snprintf(out, n, "gpu: status | cbs | alloc | smmu | hw | cp | write");
+ 	}
+ }
+ 
