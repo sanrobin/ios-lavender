@@ -1,0 +1,60 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0237: sdapps=2 turns the data migration off again
+
+diff --git a/bsd/dev/sweet_sdapps.c b/bsd/dev/sweet_sdapps.c
+index 56718db..bf09d90 100644
+--- a/bsd/dev/sweet_sdapps.c
++++ b/bsd/dev/sweet_sdapps.c
+@@ -69,9 +69,16 @@ static const char sdapps_plist[] =
+     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+     "<plist version=\"1.0\">\n<dict>\n\t<key>LastSystemVersion</key>\n\t<string>20H1</string>\n</dict>\n</plist>\n";
+ 
++/* 0237: sdapps=2 turns the migration off again (LastSystemVersion 20H392, sentinel renamed) */
++static const char sdapps_plist_done[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\">\n<dict>\n\t<key>LastSystemVersion</key>\n\t<string>20H392</string>\n</dict>\n</plist>\n";
++
+ static void
+-sweet_sdapps_thread(void *arg __unused, wait_result_t wr __unused)
++sweet_sdapps_thread(void *arg, wait_result_t wr __unused)
+ {
++	uint32_t mode = (uint32_t)(uintptr_t)arg;
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	char from[160], to[160];
+ 	unsigned moved = 0, staged = 0, missing = 0;
+@@ -84,6 +91,25 @@ sweet_sdapps_thread(void *arg __unused, wait_result_t wr __unused)
+ 		printf("sdapps: no root\n");
+ 		goto out;
+ 	}
++	if (mode == 2) {
++		vnode_t pvp = NULLVP;
++		error = vnode_open(SDAPPS_PLIST, O_CREAT | O_TRUNC | FWRITE, 0600, VNODE_LOOKUP_NOFOLLOW, &pvp, ctx);
++		if (error == 0) {
++			struct vnode_attr pva;
++			error = vn_rdwr(UIO_WRITE, pvp, (caddr_t)(uintptr_t)sdapps_plist_done, (int)strlen(sdapps_plist_done), 0,
++			    UIO_SYSSPACE, IO_NOCACHE | IO_SYNC, vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
++			VATTR_INIT(&pva);
++			VATTR_SET(&pva, va_uid, 501);
++			VATTR_SET(&pva, va_gid, 501);
++			VATTR_SET(&pva, va_mode, 0600);
++			(void)vnode_setattr(pvp, &pva, ctx);
++			vnode_close(pvp, FWRITE, ctx);
++		}
++		printf("sdapps=2: DataMigration.plist LastSystemVersion 20H392: error %d\n", error);
++		error = sweet_kern_rename("/private/var/datamigrator/migrate", "/private/var/datamigrator/migrate.off", ctx);
++		printf("sdapps=2: sentinel renamed: error %d (2 = it was not there)\n", error);
++		goto out;
++	}
+ 	for (unsigned i = 0; i < sizeof(sdapps_names) / sizeof(sdapps_names[0]); i++) {
+ 		vnode_t vp = NULLVP;
+ 		snprintf(from, sizeof(from), "/Applications/%s.app", sdapps_names[i]);
+@@ -148,7 +174,7 @@ sweet_sdapps_init(void)
+ 	if (!PE_parse_boot_argn("sdapps", &on, sizeof(on)) || on == 0) {
+ 		return;
+ 	}
+-	if (kernel_thread_start(sweet_sdapps_thread, NULL, &thread) == KERN_SUCCESS) {
++	if (kernel_thread_start(sweet_sdapps_thread, (void *)(uintptr_t)on, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ }
