@@ -1,0 +1,61 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0240: GPU probe: rbbmtimer after GX, optional SMMU bypass (sweetgpusmmu=1)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1,5 +1,5 @@
+ /*
+- * 0239 (lavender): Adreno 512 bring-up probe, step 1 (boot-arg sweetgpu=1).
++ * 0239/0240 (lavender): Adreno 512 bring-up probe, step 1 (boot-arg sweetgpu=1).
+  *
+  * Powers the GPU's two power domains and its clocks (all at the 19.2 MHz
+  * crystal, so no GPU PLL and no voltage change: on lavender the GFX rail is a
+@@ -152,6 +152,7 @@
+ static void
+ sweet_gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
+ {
++	uint32_t on = 0;
+ 	IOSleep(20000);                 /* after the boot's own driver start-up */
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	gpucc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
+@@ -173,9 +174,6 @@
+ 		goto out;
+ 	}
+ 	smmu_dump();                    /* its clocks: cfg_ahb, bimc_gfx, gpu_bimc_gfx; power: gpu_cx */
+-	if (rcg_xo(GPUCC_RBBMTIMER_CMD, "rbbmtimer") || branch_on(gpucc, GPUCC_RBBMTIMER_CBCR, "rbbmtimer")) {
+-		goto out;
+-	}
+ 	/* GX: root clock on (downstream force-enable-root-clk), reset, clamp off, power */
+ 	if (rcg_xo(GPUCC_GFX3D_CMD, "gfx3d")) {
+ 		goto out;
+@@ -193,6 +191,10 @@
+ 	if (branch_on(gpucc, GPUCC_GFX3D_CBCR, "gfx3d")) {
+ 		goto out;
+ 	}
++	/* 0240: boot 188 showed rbbmtimer stays off before GX is up; it is a GX-side clock */
++	if (rcg_xo(GPUCC_RBBMTIMER_CMD, "rbbmtimer") || branch_on(gpucc, GPUCC_RBBMTIMER_CBCR, "rbbmtimer")) {
++		goto out;
++	}
+ 	IOSleep(1);
+ 	/* GPU control unit: dword index * 4 */
+ 	printf("SWEET GPU: RBBM_STATUS 0x%08x STATUS3 0x%08x INT_0_STATUS 0x%08x CP_PFP_ME_CNTL 0x%08x CP_HW_FAULT 0x%08x\n",
+@@ -202,6 +204,18 @@
+ 	printf("SWEET GPU: always-on counter %u -> %u in 10 ms\n", t0, rd(gpu, 0x4d2 * 4));
+ 	wr(gpu, 0xb78 * 4, 0x5a5a1234);                 /* CP_SCRATCH_REG0: plain register write/read */
+ 	printf("SWEET GPU: CP_SCRATCH_REG0 wrote 0x5a5a1234 read 0x%08x\n", rd(gpu, 0xb78 * 4));
++	/*
++	 * 0240: boot 188: sCR0 0x00200626 (SMMU on, USFCFG 1: unmatched streams
++	 * fault), SMR0-2 invalid, S2CR 0x000200ff (type fault). So the GPU cannot
++	 * reach memory as left by the bootloader. Try SMMU off for this client
++	 * (sCR0.CLIENTPD = 1: every transaction bypasses, the GPU sees physical
++	 * addresses) and read it back; nothing on the GPU uses memory yet.
++	 */
++	if (PE_parse_boot_argn("sweetgpusmmu", &on, sizeof(on)) && on) {
++		wr(smmu, 0x0, rd(smmu, 0x0) | 1u);
++		IODelay(10);
++		printf("SWEET GPU: smmu sCR0 after CLIENTPD write 0x%08x sGFSR 0x%08x\n", rd(smmu, 0x0), rd(smmu, 0x48));
++	}
+ 	printf("SWEET GPU: probe done\n");
+ out:
+ 	thread_terminate(current_thread());
