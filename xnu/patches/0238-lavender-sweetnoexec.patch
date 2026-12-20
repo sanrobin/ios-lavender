@@ -1,0 +1,43 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0238: sweetnoexec boot-arg refuses to start the named programs
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 5942d0c..d5d7df4 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5754,6 +5754,35 @@ exec_extract_strings(struct image_params *imgp)
+ 		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+ 		const char *base = strrchr(path, '/');
+ 		base = base ? base + 1 : path;
++		/*
++		 * 0238: boot-arg sweetnoexec=NAME[,NAME]: refuse to start these programs
++		 * (driverkitd is killed over its memory limit and respawned all the
++		 * time, boots 179/181). launchd sees the spawn fail.
++		 */
++		{
++			static char deny[128];
++			static int deny_read;
++			if (!deny_read) {
++				deny_read = 1;
++				if (!PE_parse_boot_arg_str("sweetnoexec", deny, sizeof(deny))) {
++					deny[0] = 0;
++				}
++			}
++			size_t bl = strlen(base);
++			for (const char *q = deny; bl != 0 && *q != 0;) {
++				const char *e = strchr(q, ',');
++				size_t ql = e ? (size_t)(e - q) : strlen(q);
++				if (ql == bl && strncmp(q, base, bl) == 0) {
++					static unsigned refused;
++					if (refused++ < 20) {
++						printf("sweet: not starting %s (sweetnoexec)\n", base);
++					}
++					error = EPERM;
++					goto bad;
++				}
++				q = e ? e + 1 : q + ql;
++			}
++		}
+ 		if (sweet_stderr_wanted(base)) {
+ 			unsigned added = 0;
+ 			for (unsigned i = 0; i < sizeof(env) / sizeof(env[0]); i++) {
