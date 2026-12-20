@@ -7,7 +7,7 @@
 FWDIR holds a530_pm4.fw and a530_pfp.fw from the phone's vendor partition
 (/vendor/firmware; keep them out of git). The kernel must be booted with
 sweetgpu=1. Same UDP protocol as tools/sweet-adsp.py (port 5142): region 2 is
-PM4, region 3 is PFP.
+PM4, region 3 is PFP. Steps (kernel 0243): status, alloc, cbs, smmu, hw, cp, write.
 """
 import os, socket, struct, sys
 
@@ -58,6 +58,9 @@ for region, name in ((2, 'a530_pm4.fw'), (3, 'a530_pfp.fw')):
     data = open(os.path.join(d, name), 'rb').read()
     put(region, data)
     print('%s: %d bytes sent' % (name, len(data)))
-cmd('gpu status')
-cmd('gpu start')
-cmd('gpu start')
+# 0243: one step per command; the step that freezes the phone is the one without an answer
+import time
+for c in ('gpu status', 'gpu alloc', 'gpu cbs', 'gpu smmu', 'gpu hw', 'gpu cp', 'gpu write', 'gpu write'):
+    print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
+    cmd(c)
+    time.sleep(2)
