@@ -1,0 +1,56 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0244: GPU streams to SMMU bypass (reading context bank 0 froze the phone)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -293,12 +293,12 @@
+ static void
+ gpu_report(char *out, size_t n)
+ {
+-	vm_offset_t cb = smmu + SMMU_CB0;
++	/* 0244: no context-bank reads here (boot 191: reading CB0 froze the phone) */
+ 	flush_dcache64((addr64_t)g.res_pa, 64, TRUE);
+ 	volatile uint32_t *res = (volatile uint32_t *)g.res;
+-	snprintf(out, n, "rptr %u wptr %u res 0x%08x 0x%08x status 0x%08x hwfault 0x%08x cpint 0x%08x int0 0x%08x ahberr 0x%08x me_cntl 0x%08x fsr 0x%08x far 0x%08x%08x fsynr0 0x%08x sgfsr 0x%08x",
+-	    gr(0x806), g.wptr, res[0], res[1], gr(0x4f5), gr(0xb1a), gr(0xb18), gr(0x4e1), gr(0x4f4), gr(0x832),
+-	    rd(cb, 0x58), rd(cb, 0x64), rd(cb, 0x60), rd(cb, 0x68), rd(smmu, 0x48));
++	snprintf(out, n, "rptr %u wptr %u res %x %x %x status %x hwfault %x cpint %x int0 %x ahberr %x me %x sgfsr %x sgfsynr0 %x",
++	    gr(0x806), g.wptr, res[1], res[2], res[3], gr(0x4f5), gr(0xb1a), gr(0xb18), gr(0x4e1), gr(0x4f4), gr(0x832),
++	    rd(smmu, 0x48), rd(smmu, 0x50));
+ }
+ 
+ /*
+@@ -443,7 +443,22 @@
+ 		snprintf(out, n, "gpu alloc first");
+ 		return;
+ 	}
+-	if (strcmp(c, "gpu smmu") == 0) {
++	if (strcmp(c, "gpu bypass") == 0) {
++		/*
++		 * 0244: boot 191 froze the phone on a plain read of context bank 0
++		 * ("gpu cbs"): the CB pages are not ours under this hypervisor. The
++		 * stream table is in the global space, which answers: route the GPU's
++		 * streams (SID 0 user, SID 2 secure) to bypass, so GPU addresses are
++		 * physical and no context bank is touched.
++		 */
++		wr(smmu, 0xc00, 1u << 16);              /* S2CR0: type bypass */
++		wr(smmu, 0xc04, 1u << 16);              /* S2CR1: type bypass */
++		wr(smmu, 0x800, (1u << 31) | 0);        /* SMR0: valid, SID 0, mask 0 */
++		wr(smmu, 0x804, (1u << 31) | 2);        /* SMR1: valid, SID 2 */
++		IODelay(10);
++		snprintf(out, n, "bypass: SMR0 0x%08x SMR1 0x%08x S2CR0 0x%08x S2CR1 0x%08x sCR0 0x%08x sGFSR 0x%08x",
++		    rd(smmu, 0x800), rd(smmu, 0x804), rd(smmu, 0xc00), rd(smmu, 0xc04), rd(smmu, 0x0), rd(smmu, 0x48));
++	} else if (strcmp(c, "gpu smmu") == 0) {
+ 		smmu_setup();
+ 		snprintf(out, n, "smmu ok: CB0 sctlr 0x%08x fsr 0x%08x SMR0 0x%08x S2CR0 0x%08x",
+ 		    rd(smmu + SMMU_CB0, 0x0), rd(smmu + SMMU_CB0, 0x58), rd(smmu, 0x800), rd(smmu, 0xc00));
+@@ -458,7 +473,7 @@
+ 			gpu_write(out, n);
+ 		}
+ 	} else {
+-		snprintf(out, n, "gpu: status | cbs | alloc | smmu | hw | cp | write");
++		snprintf(out, n, "gpu: status | alloc | bypass | hw | cp | write (cbs and smmu freeze the phone)");
+ 	}
+ }
+ 
