@@ -65,4 +65,4 @@ import time
 for c in ('gpu status', 'gpu alloc', 'gpu bypass', 'gpu hw', 'gpu cp', 'gpu write', 'gpu cbprobe', 'gpu status'):
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
-    time.sleep(8 if c == 'gpu cbprobe' else 2)
+    time.sleep(35 if c == 'gpu cbprobe' else 2)
