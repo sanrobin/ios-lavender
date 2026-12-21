@@ -1,0 +1,10 @@
+#!/bin/sh
+# Build tools/ios/gputest for the phone (iOS 16 arm64), in WSL:
+#   sh tools/ios/build.sh A5XX_XML_H A5XX_XML OUTDIR
+# The .tbd files stand in for the SDK: the program links only against the
+# libSystem and IOKit symbols they list (the dylibs are in the shared cache).
+set -e
+D=$(dirname "$0")
+python3 "$D/a5xx-tri-state.py" "$1" "$2" > "$3/tri_state.h"
+clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I"$3" -c "$D/gputest.c" -o "$3/gputest.o"
+ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/gputest" "$3/gputest.o" "$D/libSystem.tbd" "$D/IOKit.tbd"
