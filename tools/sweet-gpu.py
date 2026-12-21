@@ -7,7 +7,7 @@
 FWDIR holds a530_pm4.fw and a530_pfp.fw from the phone's vendor partition
 (/vendor/firmware; keep them out of git). The kernel must be booted with
 sweetgpu=1. Same UDP protocol as tools/sweet-adsp.py (port 5142): region 2 is
-PM4, region 3 is PFP. Steps (kernel 0244): status, alloc, bypass, hw, cp, write.
+PM4, region 3 is PFP. Steps (kernel 0250): status, alloc, viacb N, hw, cp, zap, unsecure, scratch, write.
 """
 import os, socket, struct, sys
 
@@ -54,7 +54,8 @@ if len(sys.argv) == 3 and sys.argv[1] == '--cmd':
     cmd(sys.argv[2])
     sys.exit()
 d = sys.argv[1] if len(sys.argv) > 1 else os.path.join('D:' + os.sep, 'ios-lavender-backup', 'fw-gpu')
-for region, name in ((2, 'a530_pm4.fw'), (3, 'a530_pfp.fw')):
+# 0250: regions 4/5 = the zap shader's metadata and its one loadable segment
+for region, name in ((2, 'a530_pm4.fw'), (3, 'a530_pfp.fw'), (4, 'a512_zap.mdt'), (5, 'a512_zap.b02')):
     data = open(os.path.join(d, name), 'rb').read()
     put(region, data)
     print('%s: %d bytes sent' % (name, len(data)))
@@ -64,7 +65,7 @@ import time
 # 0245: cbprobe reads the context banks in a kernel thread; the log shows which one hangs
 # 0247: no context-bank access; streams through bank N left in reset (SCTLR.M=0)
 bank = os.environ.get('GPUBANK', '4')
-for c in ('gpu status', 'gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu scratch', 'gpu write', 'gpu secvid', 'gpu write', 'gpu scratch', 'gpu status'):
+for c in ('gpu status', 'gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu zap', 'gpu unsecure', 'gpu scratch', 'gpu write', 'gpu write', 'gpu status'):
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
     time.sleep(35 if c == 'gpu cbprobe' else 2)
