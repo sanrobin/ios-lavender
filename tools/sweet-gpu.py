@@ -65,7 +65,13 @@ import time
 # 0245: cbprobe reads the context banks in a kernel thread; the log shows which one hangs
 # 0247: no context-bank access; streams through bank N left in reset (SCTLR.M=0)
 bank = os.environ.get('GPUBANK', '4')
-for c in ('gpu status', 'gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu zap', 'gpu unsecure', 'gpu scratch', 'gpu write', 'gpu blit', 'gpu blit', 'gpu blitfb', 'gpu status'):
+# 0253: with sweetgpu=2 and saved firmware the kernel has started the GPU at boot
+st = cmd('gpu status')
+if 'started 0' in st or 'powered 1 started' in st:
+    steps = ('gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu zap', 'gpu unsecure', 'gpu scratch', 'gpu write', 'gpu blit', 'gpu savefw', 'gpu status')
+else:
+    steps = ('gpu blit', 'gpu status')
+for c in steps:
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
-    time.sleep(35 if c == 'gpu cbprobe' else 2)
+    time.sleep(2)
