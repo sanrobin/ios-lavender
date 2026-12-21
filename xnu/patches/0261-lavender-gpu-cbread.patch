@@ -1,0 +1,72 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0261: read SMMU context banks through the GPU command processor
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -838,6 +838,56 @@
+ 	    gicd[(0x6000 + 8 * GPU_INTID) / 4], gpu_irq_other, gpu_irq_other_id);
+ }
+ 
++/*
++ * 0261: read SMMU context bank registers through the GPU's command
++ * processor (CP_REG_TO_MEM), not the CPU: DT kgsl-iommu gfx3d_user has
++ * qcom,gpu-offset 0x48000, i.e. the CBs appear in the GPU's register
++ * space at 0x40000 + 0x8000 + cb * 0x1000 (bytes). CPU access to the CB
++ * pages stalled the bus (boots 190-194); a stall here would hang the GPU.
++ */
++static void
++gpu_cbread(char *out, size_t n)
++{
++	static const uint16_t off[6] = { 0x0, 0x20, 0x24, 0x34, 0x58, 0x68 };   /* SCTLR TTBR0 lo/hi CONTEXTIDR FSR FSYNR0 */
++	static const uint8_t cbs[2] = { 0, 4 };
++	static uint32_t fence = 0xcb000000u;
++	volatile uint32_t *slot = (volatile uint32_t *)(g.res + 256);
++	for (int i = 0; i < 12; i++) {
++		slot[i] = 0xdeaddeadu;
++	}
++	flush_dcache64((addr64_t)g.res_pa + 256, 64, TRUE);
++	fence++;
++	for (int c = 0; c < 2; c++) {
++		for (int r = 0; r < 6; r++) {
++			uint32_t reg = (0x48000u + cbs[c] * 0x1000u + off[r]) / 4;
++			uint64_t pa = g.res_pa + 256 + 4 * (c * 6 + r);
++			pkt7(62, 3);                    /* CP_REG_TO_MEM */
++			ring_put(reg | (1u << 18));
++			ring_put((uint32_t)pa); ring_put((uint32_t)(pa >> 32));
++		}
++	}
++	pkt7(0x26, 0);                          /* CP_WAIT_FOR_IDLE */
++	pkt7(61, 3);                            /* CP_MEM_WRITE fence -> res[8] */
++	ring_put((uint32_t)(g.res_pa + 32)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(fence);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	int i;
++	for (i = 0; i < 200; i++) {
++		flush_dcache64((addr64_t)g.res_pa, 512, TRUE);
++		if (((volatile uint32_t *)g.res)[8] == fence) {
++			break;
++		}
++		IOSleep(1);
++	}
++	snprintf(out, n, "cbread %s after %d ms: cb0 sctlr %08x ttbr0 %08x%08x cidr %08x fsr %08x fsynr0 %08x; "
++	    "cb4 sctlr %08x ttbr0 %08x%08x cidr %08x fsr %08x fsynr0 %08x; rptr %u wptr %u status %08x",
++	    i < 200 ? "done" : "TIMEOUT", i, slot[0], slot[2], slot[1], slot[3], slot[4], slot[5],
++	    slot[6], slot[8], slot[7], slot[9], slot[10], slot[11], gr(0x806), g.wptr & 1023, gr(0x4f5));
++	if (i == 200) {
++		gpu_present_on = 0;     /* the GPU may be stuck: screen copies back to the CPU */
++	}
++}
++
+ static void
+ gpu_write(char *out, size_t n)
+ {
+@@ -1150,6 +1200,8 @@
+ 	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
+ 		gpu_present_on = c[8] == 'n';
+ 		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
++	} else if (strcmp(c, "gpu cbread") == 0 && g.started) {
++		gpu_cbread(out, n);
+ 	} else if (strcmp(c, "gpu irq") == 0 && g.started) {
+ 		gpu_irq(out, n);
+ 	} else if (strcmp(c, "gpu zap") == 0) {
