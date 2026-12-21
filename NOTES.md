@@ -368,6 +368,7 @@
   - The copy (SweetFramebuffer.cpp, rebuilt from 32 patches in scratch fbtree): AppleCLCD SwapEnd copy path memcpy's each enabled layer row by row into backBuffer() (cached flip buffer, fFlipPhys) and flipBack() cleans it and points VIG0 at it. A GPU copy only pays off above the crystal clock: 19.2 MHz would take ~60 ms per full screen.
   - GPU voltage: vdd_gfx = gfx_stub_corner; the cpr4 mmss-ldo gfx thread maps corners to pm660l_s3_level (CX) levels: 160/266 MHz -> 0x40, 370 -> 0x80, 465 -> 0xc0, 588 -> 0x100, 647 -> 0x140, 750 -> 0x180 (DT qcom,system-voltage / corner-frequencies). gfx3d_clk_src parent 5 = GCC GPLL0 (gcc_gpu_gpll0_clk 0x5200c bit 4).
   - **0254** (CI 50726848251): "gpu clock 19|200|300" (GPLL0 /3, /2), "gpu bench" (8 x 1080x64 RGBA8 GPU copies vs memcpy). Boot 203 = bench at 19.2, 200, 300 MHz.
+  - **Boot 203 bench** (552960 px, 8 x 1080x64 RGBA8 per run): 19.2 MHz GPU 3730 us (148 Mpx/s); **200 MHz 605 us (913 Mpx/s)**; 300 MHz 623 us (887 Mpx/s): memory-bound above 200 MHz (no grp3d bus vote yet). CPU memcpy 315-335 us on the same 278 KB buffers (cache-hot, not representative of a 10 MB frame). All blits 69120/69120 at each clock, rcg cfg 0x505 / 0x503 took. Full screen ~2.8 ms on the GPU.
 
 ### Boots 48-51: voltage reads; Gold clock plan (Claude, 2026-12-16)
 
