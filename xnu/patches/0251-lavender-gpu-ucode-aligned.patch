@@ -1,0 +1,38 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0251: GPU microcode base page-aligned (version dword dropped on receipt)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -248,6 +248,20 @@
+ 	if (galloc(&g.fw[i], &g.fw_pa[i], FW_MAX) || off > FW_MAX || len > FW_MAX - off) {
+ 		return ENOMEM;
+ 	}
++	if (region <= 3) {
++		/*
++		 * 0251: drop the microcode's first dword (its version) here, so the
++		 * CP's instruction base is the buffer's page-aligned start, as
++		 * Linux's adreno_fw_create_bo (data + 4). 0241-0250 pointed the
++		 * base at pa + 4: the PFP ran, the ME executed nothing.
++		 */
++		uint32_t skip = off < 4 ? 4 - off : 0;
++		if (skip >= len) {
++			return 0;
++		}
++		p += skip; len -= skip; off += skip;
++		off -= 4;
++	}
+ 	memcpy((void *)(g.fw[i] + off), p, len);
+ 	if (off + len > g.fw_len[i]) {
+ 		g.fw_len[i] = off + len;
+@@ -473,8 +487,8 @@
+ static void
+ gpu_cp(char *out, size_t n)
+ {
+-	gw(0x838, (uint32_t)(g.fw_pa[0] + 4)); gw(0x839, (uint32_t)((g.fw_pa[0] + 4) >> 32));
+-	gw(0x835, (uint32_t)(g.fw_pa[1] + 4)); gw(0x836, (uint32_t)((g.fw_pa[1] + 4) >> 32));
++	gw(0x838, (uint32_t)g.fw_pa[0]); gw(0x839, (uint32_t)(g.fw_pa[0] >> 32));       /* 0251: aligned */
++	gw(0x835, (uint32_t)g.fw_pa[1]); gw(0x836, (uint32_t)(g.fw_pa[1] >> 32));
+ 	gw(0x800, (uint32_t)g.ring_pa); gw(0x801, (uint32_t)(g.ring_pa >> 32));
+ 	gw(0x802, 9u | (2u << 8) | (1u << 27));        /* 4 KiB ring, 32-byte blocks, no rptr update */
+ 	gw(0x38, 0);                    /* RBBM_INT_0_MASK: no interrupts */
