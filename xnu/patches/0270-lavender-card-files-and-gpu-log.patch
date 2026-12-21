@@ -1,0 +1,215 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0270: card files over USB, a log request for GPU clients
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -263,9 +263,127 @@
+ 	ring_put(0x70000000u | cnt | (pm4_parity(cnt) << 15) | ((op & 0x7f) << 16) | (pm4_parity(op) << 23));
+ }
+ 
++/*
++ * 0270: files on the card from the PC (tools/sweet-file.py): region 6 of the
++ * 5142 port fills a buffer, "gpu fsave MODE LEN PATH" writes its first LEN
++ * bytes, "gpu fread OFF PATH" answers up to 600 bytes in hex. Only
++ * /private/var/sweet-* (no subdirectories) and launchd's job cache; the cache
++ * only once a copy of the original is kept as /private/var/sweet-launchd.plist.orig.
++ */
++#define FILE_MAX        (8u << 20)
++static vm_offset_t file_buf;
++
++static int
++file_path_ok(const char *p, int write)
++{
++	if (strncmp(p, "/private/var/sweet-", 19) == 0 && strchr(p + 19, '/') == NULL && p[19] != 0) {
++		return 1;
++	}
++	if (strcmp(p, "/System/Library/xpc/launchd.plist") == 0) {
++		if (!write) {
++			return 1;
++		}
++		vnode_t vp = NULLVP;
++		vfs_context_t ctx = vfs_context_kernel();
++		off_t size = 0;
++		if (vnode_lookup("/private/var/sweet-launchd.plist.orig", 0, &vp, ctx) != 0) {
++			return 0;
++		}
++		(void)vnode_size(vp, &size, ctx);
++		vnode_put(vp);
++		return size > 0;
++	}
++	return 0;
++}
++
++static const char *
++parse_u(const char *q, uint32_t *v, int base)
++{
++	*v = 0;
++	while (*q == ' ') {
++		q++;
++	}
++	for (; (*q >= '0' && *q <= '9') || (base == 16 && ((*q >= 'a' && *q <= 'f'))); q++) {
++		*v = *v * (uint32_t)base + (uint32_t)(*q <= '9' ? *q - '0' : *q - 'a' + 10);
++	}
++	while (*q == ' ') {
++		q++;
++	}
++	return q;
++}
++
++static void
++gpu_fsave(const char *a, char *out, size_t n)
++{
++	uint32_t mode, len;
++	const char *path = parse_u(parse_u(a, &mode, 8), &len, 10);
++	if (!file_buf || len > FILE_MAX || !file_path_ok(path, 1)) {
++		snprintf(out, n, "fsave: refused (%s, len %u, buffer %d)", path, len, file_buf != 0);
++		return;
++	}
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	int resid = 0;
++	int e = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, (int)(mode & 0777), 0, &vp, ctx);
++	if (e == 0) {
++		e = vn_rdwr(UIO_WRITE, vp, (caddr_t)file_buf, (int)len, 0, UIO_SYSSPACE, IO_NOAUTH | IO_SYNC,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(vp, FWRITE, ctx);
++	}
++	snprintf(out, n, "fsave: %s mode %o, %u bytes: error %d resid %d", path, mode, len, e, resid);
++	printf("SWEET FILE: %s\n", out);
++}
++
++static void
++gpu_fread(const char *a, char *out, size_t n)
++{
++	uint32_t off;
++	const char *path = parse_u(a, &off, 10);
++	static uint8_t b[600];
++	if (!file_path_ok(path, 0)) {
++		snprintf(out, n, "fread: refused");
++		return;
++	}
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	int resid = 0;
++	off_t size = 0;
++	uint32_t want = n > 80 ? (uint32_t)(n - 80) / 2 : 0;
++	if (want > sizeof(b)) {
++		want = sizeof(b);
++	}
++	int e = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (e == 0) {
++		(void)vnode_size(vp, &size, ctx);
++		e = vn_rdwr(UIO_READ, vp, (caddr_t)b, (int)want, off, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(vp, FREAD, ctx);
++	}
++	int got = e ? 0 : (int)want - resid;
++	int k = snprintf(out, n, "fread: error %d size %lld off %u n %d ", e, (long long)size, off, got);
++	for (int i = 0; i < got && k + 3 < (int)n; i++) {
++		static const char hx[] = "0123456789abcdef";
++		out[k++] = hx[b[i] >> 4];
++		out[k++] = hx[b[i] & 15];
++	}
++	out[k] = 0;
++}
++
+ int
+ sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
+ {
++	if (region == 6) {                      /* 0270: a file for "gpu fsave" */
++		if (!file_buf && kmem_alloc(kernel_map, &file_buf, FILE_MAX, KMA_DATA | KMA_ZERO,
++		    VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
++			file_buf = 0;
++			return ENOMEM;
++		}
++		if (off > FILE_MAX || len > FILE_MAX - off) {
++			return EINVAL;
++		}
++		memcpy((void *)(file_buf + off), p, len);
++		return 0;
++	}
+ 	if (region < 2 || region > 5) {        /* 0250: 4 zap .mdt, 5 zap segment (.b02) */
+ 		return EINVAL;
+ 	}
+@@ -1826,6 +1944,14 @@
+ static void
+ gpu_cmd_locked(const char *c, char *out, size_t n)
+ {
++	if (strncmp(c, "gpu fread ", 10) == 0) {
++		gpu_fread(c + 10, out, n);
++		return;
++	}
++	if (strncmp(c, "gpu fsave ", 10) == 0) {
++		gpu_fsave(c + 10, out, n);
++		return;
++	}
+ 	printf("SWEET GPU: command \"%s\"\n", c);
+ 	if (strcmp(c, "gpu status") == 0) {
+ 		if (!g.powered || !g.res) {
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1076,7 +1076,7 @@
+ static int
+ adsp_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
+ {
+-	if (region >= 2 && region <= 5) {      /* 0250: 4/5 = the GPU zap shader */
++	if (region >= 2 && region <= 6) {      /* 0250: 4/5 = the GPU zap shader; 0270: 6 = a file */
+ 		return sweet_gpu_fw_write(region, off, p, len);
+ 	}
+ 	if (adsp.mdt == 0 || adsp.va == 0) {
+@@ -3100,7 +3100,7 @@
+ ud_fw_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	static uint8_t buf[1600];
+-	static char reply[200];
++	static char reply[1400];                /* 0270: room for "gpu fread" (was 200) */
+ 	socket_t so = NULL;
+ 	struct sockaddr_in me;
+ 	bzero(&me, sizeof(me));
+@@ -3143,7 +3143,9 @@
+ 			buf[got] = 0;
+ 			memcpy(reply, "SCMA", 4);
+ 			adsp_cmd((const char *)buf + 4, reply + 4, sizeof(reply) - 4);
+-			printf("SWEET ADSP: %s -> %s\n", (const char *)buf + 4, reply + 4);
++			if (strncmp((const char *)buf + 4, "gpu fread ", 10) != 0) {
++				printf("SWEET ADSP: %s -> %s\n", (const char *)buf + 4, reply + 4);
++			}
+ 			rlen = 4 + strlen(reply + 4);
+ 		} else {
+ 			continue;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -44,6 +44,7 @@
+ 	kGemClose = 0x09, kGetParam = 0x40, kGemNew = 0x42, kGemInfo = 0x43, kGemCpuPrep = 0x44,
+ 	kGemCpuFini = 0x45, kGemSubmit = 0x46, kWaitFence = 0x47, kSubmitQueueNew = 0x4a,
+ 	kSubmitQueueClose = 0x4b, kHakiosSurface = 0x7e,
++	kSweetLog = 0x7f,       /* 0270: a line for the kernel log (tools/ios/gputest.c) */
+ };
+ struct MsmTimespec { int64_t seconds, nanoseconds; };
+ struct MsmParam { uint32_t pipe, param; uint64_t value; uint32_t len, pad; };
+@@ -299,7 +300,7 @@
+ 	bcopy(args->structureInput, &u, size);
+ #define NEED(t) do { if (size != sizeof(t)) return kIOReturnBadArgument; } while (0)
+ 	IOReturn ret = kIOReturnSuccess;
+-	if (!sweet_gpu_usable() && selector != kGetParam && selector != kGemClose) {
++	if (!sweet_gpu_usable() && selector != kGetParam && selector != kGemClose && selector != kSweetLog) {
+ 		return kIOReturnNotReady;
+ 	}
+ 	switch (selector) {
+@@ -378,6 +379,13 @@
+ 		NEED(DrmGemClose);
+ 		ret = gemClose(u.close.handle);
+ 		break;
++	case kSweetLog:
++		if (size != 120) {
++			return kIOReturnBadArgument;
++		}
++		u.bytes[119] = 0;
++		IOLog("SWEET HGPU: %s: %s\n", fName, (const char *)u.bytes);
++		break;
+ 	default:
+ 		/* kHakiosSurface (an IOSurface as a buffer) is not here yet */
+ 		ret = kIOReturnUnsupported;
