@@ -1,0 +1,38 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0262: write CB0 test values through the CP and read back
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -845,6 +845,22 @@
+  * space at 0x40000 + 0x8000 + cb * 0x1000 (bytes). CPU access to the CB
+  * pages stalled the bus (boots 190-194); a stall here would hang the GPU.
+  */
++static void gpu_cbread(char *out, size_t n);
++
++/*
++ * 0262: write harmless values into CB0 (unused: SID 0 goes to CB4) through
++ * the CP (type-4 register writes at the GPU offset), then read them back:
++ * zeros before could be the reset state or a blocked window.
++ */
++static void
++gpu_cbwrite(char *out, size_t n)
++{
++	reg1((0x48000u + 0x34) / 4, 0x5eed0001u);       /* CB0 CONTEXTIDR */
++	reg1((0x48000u + 0x20) / 4, 0x12345000u);       /* CB0 TTBR0 lo */
++	pkt7(0x26, 0);                                  /* CP_WAIT_FOR_IDLE */
++	gpu_cbread(out, n);
++}
++
+ static void
+ gpu_cbread(char *out, size_t n)
+ {
+@@ -1200,6 +1216,8 @@
+ 	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
+ 		gpu_present_on = c[8] == 'n';
+ 		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
++	} else if (strcmp(c, "gpu cbwrite") == 0 && g.started) {
++		gpu_cbwrite(out, n);
+ 	} else if (strcmp(c, "gpu cbread") == 0 && g.started) {
+ 		gpu_cbread(out, n);
+ 	} else if (strcmp(c, "gpu irq") == 0 && g.started) {
