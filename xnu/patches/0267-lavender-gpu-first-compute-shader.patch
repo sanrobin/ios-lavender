@@ -1,0 +1,116 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0267: first GPU shader, a one-invocation compute store
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1081,6 +1081,100 @@
+ 	}
+ }
+ 
++/*
++ * 0267: the first shader. A one-invocation compute dispatch (Mesa
++ * fd5_compute.c's register sequence, MIT) running a hand-encoded ir3
++ * program (encodings from Mesa's ir3 disasm tests):
++ *   mov.f32f32 r0.x, c0.x / r0.y, c0.y / r0.z, c0.z   (address lo, hi, value)
++ *   (rpt5)nop
++ *   stg.u32 g[r0.x], r0.z, 1
++ *   end
++ * c0 comes in by CP_LOAD_STATE4 (constants, direct); the program both
++ * directly (HLSQ buffer) and at SP_CS_OBJ_START.
++ */
++static vm_offset_t cs_buf;
++static uint64_t cs_pa;
++
++static void
++gpu_cs(char *out, size_t n)
++{
++	static uint32_t fence = 0xc5000000u, val = 0x600d0000u;
++	static const uint32_t prog[8] = {
++		0x00000000, 0x20244000,         /* mov.f32f32 r0.x, c0.x */
++		0x00000001, 0x20244001,         /* mov.f32f32 r0.y, c0.y */
++		0x00000002, 0x20244002,         /* mov.f32f32 r0.z, c0.z */
++		0x00000000, 0x00000500,         /* (rpt5)nop */
++	};
++	static const uint32_t tail[4] = {
++		0x01800004, 0xc0c60100,         /* stg.u32 g[r0.x], r0.z, 1 */
++		0x00000000, 0x03000000,         /* end */
++	};
++	if (!cs_buf && galloc(&cs_buf, &cs_pa, PAGE_SIZE)) {
++		snprintf(out, n, "cs: out of memory");
++		return;
++	}
++	volatile uint32_t *sh = (volatile uint32_t *)cs_buf;
++	for (int i = 0; i < 32; i++) {          /* 16 instructions = 1 unit */
++		sh[i] = i < 8 ? prog[i] : i < 12 ? tail[i - 8] : 0;
++	}
++	volatile uint32_t *res = (volatile uint32_t *)(cs_buf + 0x800);
++	uint64_t res_pa = cs_pa + 0x800;
++	res[0] = 0xdeaddead;
++	flush_dcache64((addr64_t)cs_pa, (unsigned)PAGE_SIZE, TRUE);
++	val++;
++	fence++;
++	pkt7(0x26, 0);
++	reg1(0xe580, 0);                        /* SP_SP_CNTL */
++	reg1(0xe784, 0x880);                    /* HLSQ_CONTROL_0: FS/CS thread size two quads */
++	reg1(0xe5f0, (1u << 10) | 4u | 2u);     /* SP_CS_CTRL_REG0: full regs 1, BUFFER, 0x2 */
++	reg1(0xe790, 1);                        /* HLSQ_CS_CONFIG: enabled */
++	reg1(0xe796, 1u << 1);                  /* HLSQ_CS_CNTL: INSTRLEN 1 */
++	reg1(0xe589, 1);                        /* SP_CS_CONFIG: enabled */
++	pkt4(0xe7dc, 2);                        /* HLSQ_CS_CONSTLEN, HLSQ_CS_INSTRLEN */
++	ring_put(1); ring_put(1);
++	pkt4(0xe5f3, 2);                        /* SP_CS_OBJ_START */
++	ring_put((uint32_t)cs_pa); ring_put((uint32_t)(cs_pa >> 32));
++	reg1(0xe78a, 0x1f00000);                /* HLSQ_UPDATE_CNTL */
++	pkt4(0xe7b7, 2);                        /* HLSQ_CS_CNTL_0/1: no sysvals (r63.x), linear */
++	ring_put(0xfcu | (0xfcu << 8) | (0xfcu << 16) | (0xfcu << 24)); ring_put(0);
++	pkt7(48, 3 + 32);                       /* CP_LOAD_STATE4: CS shader, direct, 1 unit */
++	ring_put((13u << 18) | (1u << 22)); ring_put(0); ring_put(0);
++	for (int i = 0; i < 32; i++) {
++		ring_put(sh[i]);
++	}
++	pkt7(48, 3 + 4);                        /* CP_LOAD_STATE4: CS constants c0, direct */
++	ring_put((13u << 18) | (1u << 22)); ring_put(1); ring_put(0);
++	ring_put((uint32_t)res_pa); ring_put((uint32_t)(res_pa >> 32)); ring_put(val); ring_put(0);
++	reg1(0xe751, 0);                        /* TPL1_CS_TEX_COUNT */
++	pkt4(0xe7b0, 7);                        /* HLSQ_CS_NDRANGE: 1 dim, local size 1, global 1x1x1 */
++	ring_put(1); ring_put(1); ring_put(0); ring_put(1); ring_put(0); ring_put(1); ring_put(0);
++	pkt4(0xe7b9, 3);                        /* HLSQ_CS_KERNEL_GROUP_X/Y/Z */
++	ring_put(1); ring_put(1); ring_put(1);
++	pkt7(51, 4);                            /* CP_EXEC_CS: 1x1x1 groups */
++	ring_put(0); ring_put(1); ring_put(1); ring_put(1);
++	pkt7(0x26, 0);
++	ev(4, g.res_pa + 64, 1);                /* CACHE_FLUSH_TS */
++	pkt7(61, 3);
++	ring_put((uint32_t)(g.res_pa + 32)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(fence);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	int i;
++	for (i = 0; i < 200; i++) {
++		flush_dcache64((addr64_t)g.res_pa, 64, TRUE);
++		if (((volatile uint32_t *)g.res)[8] == fence) {
++			break;
++		}
++		IOSleep(1);
++	}
++	flush_dcache64((addr64_t)res_pa, 64, TRUE);
++	snprintf(out, n, "cs: fence %s after %d ms, shader wrote %08x (want %08x)%s; rptr %u wptr %u status %08x hwfault %08x int0 %08x",
++	    i < 200 ? "ok" : "MISSING", i, res[0], val, res[0] == val ? " SHADER RAN" : "",
++	    gr(0x806), g.wptr & 1023, gr(0x4f5), gr(0x4f4 + 0), gr(0x4e1));
++	if (i == 200) {
++		gpu_present_on = 0;
++	}
++}
++
+ static void
+ gpu_write(char *out, size_t n)
+ {
+@@ -1405,6 +1499,8 @@
+ 		gpu_cbwrite(out, n);
+ 	} else if (strcmp(c, "gpu cbread") == 0 && g.started) {
+ 		gpu_cbread(out, n);
++	} else if (strcmp(c, "gpu cs") == 0 && g.started) {
++		gpu_cs(out, n);
+ 	} else if (strcmp(c, "gpu irq") == 0 && g.started) {
+ 		gpu_irq(out, n);
+ 	} else if (strcmp(c, "gpu zap") == 0) {
