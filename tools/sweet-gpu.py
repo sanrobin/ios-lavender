@@ -70,7 +70,7 @@ st = cmd('gpu status')
 if 'started 0' in st or 'powered 1 started' in st:
     steps = ('gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu zap', 'gpu unsecure', 'gpu scratch', 'gpu write', 'gpu blit', 'gpu savefw', 'gpu status')
 else:
-    steps = ('gpu status', 'gpu viacb 0', 'gpu blit', 'gpu mmuon', 'gpu blit', 'gpu cbread', 'gpu status')   # 0263: translation on
+    steps = ('gpu status', 'gpu viacb 0', 'gpu blit', 'gpu mmutest', 'gpu blit', 'gpu status')   # 0264: MMU fault readout
 for c in steps:
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
