@@ -1,0 +1,44 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0272: GPU open to programs only after the whole start
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1569,10 +1569,17 @@
+ 	}
+ }
+ 
++/*
++ * 0272: programs only once the whole start is done. Boot 223: gputest got
++ * its buffers as soon as the CP ran and submitted during the zap shader
++ * load, before "gpu unsecure": the fence came back, the draw left nothing.
++ */
++static volatile int gpu_users_ok;
++
+ int
+ sweet_gpu_usable(void)
+ {
+-	return g.started && !gpu_hung;
++	return g.started && gpu_users_ok && !gpu_hung;
+ }
+ 
+ static void
+@@ -1865,6 +1872,8 @@
+ 		PE_parse_boot_argn("sweetgpufb", &fb, sizeof(fb));
+ 		gpu_present_on = fb != 0;
+ 		printf("SWEET GPU: screen copies on the GPU: %s\n", gpu_present_on ? "yes" : "no (boot-arg sweetgpufb=1)");
++		gpu_users_ok = 1;
++		printf("SWEET GPU: open to programs (HakiosGPU)\n");
+ 	}
+ }
+ 
+@@ -2067,6 +2076,9 @@
+ 		gpu_clock(mhz, out, n);
+ 	} else if (strcmp(c, "gpu bench") == 0 && g.started) {
+ 		gpu_bench(out, n);
++	} else if (strcmp(c, "gpu users on") == 0 && g.started) {      /* 0272: after a start by hand */
++		gpu_users_ok = 1;
++		snprintf(out, n, "open to programs");
+ 	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
+ 		gpu_present_on = c[8] == 'n';
+ 		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
