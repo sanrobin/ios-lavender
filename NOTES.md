@@ -377,6 +377,8 @@
   - **Boots 206 (0256) and 207 (0255 kernel, RAM below 4 GiB)**, both without sweetfb_direct=0: the phone stops ~1 min after boot (USB command at 75 s unanswered), back to recovery; SD log ends early (boot 206: before any surface creation was flushed). So the hang comes with the scanout pool on, not with high RAM. Either the pool's contiguous allocations or the GPU copies. sweetfb_direct=0 in the lavender cmdline was inherited from early bring-up (only gates the pool). **Boot 208**: 0255 kernel, sweetgpu=1 (no GPU autostart) + sweetgpufb=1 (pool on): isolates the pool.
   - **Boot 208** result: the phone did not hang: the SD log is 105k lines of `SWEET USB: setup 02 01 ...` (host CLEAR_FEATURE retries), which pushed everything else out of the ring; SpringBoard was still creating surfaces. The USB link broke, so commands went unanswered (boots 206/207 likely the same). Boot 205 (pool off) had the flood too, but only later (1466 lines). Guess: memory pressure from 6 x 11 MB contiguous slots.
   - **0257** (CI 50747356117): without the MDP only 2 scanout slots (backboardd's surfaces 2/3); USB setup log limited (first 64, then every 1000th). Boot 209 = 0257, sweetgpu=2 sweetgpufb=1, no sweetfb_direct=0.
+  - **Boot 209**: same stop (no USB answer at 75 s, SD log ends at 1293 lines right after "screen copies on the GPU: yes"). Comparison: 208 (pool, no GPU) kept running and logging; 205 (GPU, pool off, so no GPU copies) ran. So the first GPU screen copy stops the kernel. Suspect: `flush_dcache64(dst_pa, ..., TRUE)` on the panel memory 0x9d400000 (reserved, not in the physical map).
+  - **0258** (CI 50757803498): drops that flush, logs the first copy's addresses. Boot 210.
 
 ### Boots 48-51: voltage reads; Gold clock plan (Claude, 2026-12-16)
 
