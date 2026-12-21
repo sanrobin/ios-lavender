@@ -1,0 +1,72 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0256: contiguous screen surfaces from any RAM without the MDP, logs
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -42,6 +42,7 @@
+ extern "C" void topaz_modem_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
++extern "C" void sweet_scanout_allow_high(void);    /* SweetSurface.cpp (0256) */
+ extern "C" int sweet_gpu_present(uint64_t src_pa, uint32_t spitch, uint32_t sx, uint32_t sy,
+     uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h);        /* bsd/dev/sweet_gpu.c (0255) */
+ extern "C" int lavender_wled_init(void);             /* bsd/dev/lavender_wled.c (0202, boot-arg sweetwled=1) */
+@@ -513,6 +514,7 @@
+ 		if (gfb) {
+ 			/* 0255: screen-sized surfaces physically contiguous, for the GPU copy */
+ 			sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++			sweet_scanout_allow_high();
+ 		}
+ 		silverStart();
+ 	}
+@@ -1090,6 +1092,12 @@
+ 		return false;
+ 	}
+ 	bool ok = false;
++	static uint32_t why_told;
++	if (why_told < 6 && (s->scanoutPhys == 0 || s->bytesPerElement != 4)) {
++		why_told++;
++		IOLog("SWEET FB: gpu copy skipped: surface %u %ux%u scanout pa %#llx bpe %u\n",
++		    s->id, s->width, s->height, s->scanoutPhys, s->bytesPerElement);
++	}
+ 	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 && s != fSurface &&
+ 	    s->width >= fWidth && s->height >= fHeight && s->memory != NULL &&
+ 	    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -102,6 +102,13 @@
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
+ static int      sweet_scanout_enabled = -1;
++static int      sweet_scanout_high;             /* 0256: no MDP, the GPU copies: any RAM */
++
++extern "C" void
++sweet_scanout_allow_high(void)
++{
++	sweet_scanout_high = 1;
++}
+ 
+ void
+ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+@@ -832,11 +839,17 @@
+ 			 * bypassed). A raw physical window outside the kernel's RAM maps as
+ 			 * Device memory, where bzero/memcpy take alignment faults.
+ 			 */
++			uint64_t pmask = sweet_scanout_high ? 0x0000000ffffff000ull : 0x00000000fffff000ull;
+ 			IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-			    s->allocSize, 0x00000000fffff000ull);
++			    s->allocSize, pmask);
+ 			uint64_t pa = cmem != NULL ? cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+-			if (cmem != NULL && (pa == 0 || pa + s->allocSize > 0x100000000ull)) {
++			static uint32_t scan_told;
++			if (scan_told++ < 8) {
++				IOLog("SWEET SURF: scanout slot %d for id %u %ux%u: %s pa %#llx\n", slot, s->id,
++				    s->width, s->height, cmem != NULL ? "contiguous" : "NO MEMORY", pa);
++			}
++			if (cmem != NULL && (pa == 0 || pa + s->allocSize > pmask + 0x1000)) {
+ 				cmem->release();
+ 				cmem = NULL;
+ 			}
