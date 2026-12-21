@@ -306,7 +306,7 @@ diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetGPU.cpp
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,462 @@
 +/*
 + * lavender 0269: the GPU for programs: an IOService named HakiosGPU and its
 + * user client, with the requests of Linux's msm DRM driver
@@ -344,7 +344,6 @@ new file mode 100644
 +void flush_dcache64(addr64_t addr, unsigned count, int phys);
 +void clean_dcache64(addr64_t addr, unsigned count, int phys);
 +void proc_selfname(char *buf, int size);
-+int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
 +void sweet_hakios_gpu_start(void);
 +uint64_t mach_continuous_time(void);
 +}
