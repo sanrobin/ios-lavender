@@ -1,0 +1,60 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0259: framebuffer frame statistics every 5 s
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -607,6 +607,9 @@
+ 	}
+ 	if ((count % 300) == 0) {
+ 		fb->silverLog("5 s");
++		IOLog("SWEET FB: 5 s: %u swaps (%u replaced before shown), shown: gpu %u, cpu one layer %u, cpu several %u\n",
++		    sweet_fbst_swaps, sweet_fbst_replaced, sweet_fbst_gpu, sweet_fbst_cpu1, sweet_fbst_cpun);
++		sweet_fbst_swaps = sweet_fbst_replaced = sweet_fbst_gpu = sweet_fbst_cpu1 = sweet_fbst_cpun = 0;
+ 	}
+ 	bool flush = fb->fDirty && count >= fb->fNextFlush && fb->silverIdle();
+ 	if (flush) {
+@@ -680,6 +683,9 @@
+  * shows the latest frame every fFlushTicks ticks (boot-arg sweetfb_hz,
+  * default 10 Hz).
+  */
++/* 0259: frame statistics, logged every 5 s from the vsync timer */
++static uint32_t sweet_fbst_swaps, sweet_fbst_replaced, sweet_fbst_gpu, sweet_fbst_cpu1, sweet_fbst_cpun;
++
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+@@ -693,6 +699,10 @@
+ 	}
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	sweet_fbst_swaps++;
++	if (fDirty) {
++		sweet_fbst_replaced++;
++	}
+ 	fDirty = true;
+ 	SweetSurface *dropped[4];
+ 	memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
+@@ -1139,7 +1149,21 @@
+ 		}
+ 		return;
+ 	}
+-	if (fVig0 == NULL && gpuPresent(rec)) {
++	uint32_t nl = 0;
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++			nl++;
++		}
++	}
++	bool by_gpu = fVig0 == NULL && nl == 1 && gpuPresent(rec);
++	if (by_gpu) {
++		sweet_fbst_gpu++;
++	} else if (nl == 1) {
++		sweet_fbst_cpu1++;
++	} else {
++		sweet_fbst_cpun++;
++	}
++	if (by_gpu) {
+ 		if (!fConsolePaused) {
+ 			int quiet = 0;
+ 			fConsolePaused = true;
