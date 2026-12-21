@@ -1,0 +1,228 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0255: screen copies on the GPU (boot-arg sweetgpufb=1)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -30,6 +30,12 @@
+ #include <sys/uio.h>
+ #include <sys/proc.h>
+ #include <kern/clock.h>
++#include <kern/locks.h>
++
++/* 0255: one user of the ring at a time (USB commands, the framebuffer's present) */
++static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
++static LCK_MTX_DECLARE(sweet_gpu_mtx, &sweet_gpu_grp);
++static void gpu_cmd_locked(const char *c, char *out, size_t n);
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);     /* 0242: not declared for bsd/ */
+@@ -192,6 +198,7 @@
+ 	uint32_t    wptr, runs;
+ 	int         powered, started;
+ } g;
++static volatile int gpu_present_on;      /* 0255: boot-arg sweetgpufb=1 after a good start */
+ 
+ static uint64_t
+ kpa(vm_offset_t va)
+@@ -861,15 +868,93 @@
+ 	}
+ 	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+ 		out[0] = 0;
+-		sweet_gpu_cmd(steps[i], out, sizeof(out));
++		lck_mtx_lock(&sweet_gpu_mtx);
++		gpu_cmd_locked(steps[i], out, sizeof(out));
++		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		printf("SWEET GPU: auto %s -> %s\n", steps[i], out);
+ 	}
+-	printf("SWEET GPU: auto start %s\n", gr(0xf400) == 0 && gr(0xb79) == 0x1234abcdu ? "OK: commands run" : "FAILED");
++	int ok = gr(0xf400) == 0 && gr(0xb79) == 0x1234abcdu;
++	printf("SWEET GPU: auto start %s\n", ok ? "OK: commands run" : "FAILED");
++	if (ok) {
++		lck_mtx_lock(&sweet_gpu_mtx);
++		gpu_clock(200, out, sizeof(out));
++		lck_mtx_unlock(&sweet_gpu_mtx);
++		printf("SWEET GPU: auto %s\n", out);
++		int fb = 0;
++		PE_parse_boot_argn("sweetgpufb", &fb, sizeof(fb));
++		gpu_present_on = fb != 0;
++		printf("SWEET GPU: screen copies on the GPU: %s\n", gpu_present_on ? "yes" : "no (boot-arg sweetgpufb=1)");
++	}
++}
++
++/*
++ * 0255: copy w x h RGBA8 pixels from (sx, sy) of a source image to the top
++ * left of the destination, on the GPU, synchronously. The 2D engine takes
++ * pitches in 64-byte units and 64-byte-aligned bases; the panel pitch (4320)
++ * is not, two rows (8640) are, so even and odd rows go as two blits with
++ * the doubled pitch, each base aligned down and the rest as an x offset.
++ * Returns 0 when the GPU did it, else the caller copies with the CPU.
++ */
++int
++sweet_gpu_present(uint64_t src_pa, uint32_t spitch, uint32_t sx, uint32_t sy,
++    uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h)
++{
++	static uint32_t fence = 0xf0000000u, frames, cleaned;
++	static uint64_t clean_us, gpu_us;
++	if (!gpu_present_on || !g.started || w == 0 || h == 0 ||
++	    ((2 * spitch) & 63) || ((2 * dpitch) & 63)) {
++		return -1;
++	}
++	if (!lck_mtx_try_lock(&sweet_gpu_mtx)) {
++		return -1;
++	}
++	if (!cleaned) {
++		/* the panel memory: nothing the CPU wrote may be evicted over the GPU's frames */
++		flush_dcache64((addr64_t)dst_pa, dpitch * h, TRUE);
++		cleaned = 1;
++	}
++	uint64_t t0 = mach_absolute_time();
++	clean_dcache64((addr64_t)(src_pa + (uint64_t)sy * spitch), spitch * h, TRUE);   /* the app's CPU writes */
++	clean_us += us_since(t0);
++	t0 = mach_absolute_time();
++	fence++;
++	blit_prologue();
++	for (uint32_t par = 0; par < 2 && par < h; par++) {
++		uint32_t rows = (h - par + 1) / 2;
++		uint64_t sa = src_pa + (uint64_t)(sy + par) * spitch + (uint64_t)sx * 4;
++		uint64_t da = dst_pa + (uint64_t)par * dpitch;
++		uint32_t sxs = (uint32_t)(sa & 63) / 4, dxs = (uint32_t)(da & 63) / 4;
++		blit_one(48, sa & ~63ull, 2 * spitch, sxs + w, rows, da & ~63ull, 2 * dpitch,
++		    sxs, sxs + w - 1, dxs, dxs + w - 1, rows);
++	}
++	blit_kick(fence);
++	int ok = ((volatile uint32_t *)g.res)[8] == fence;
++	gpu_us += us_since(t0);
++	if (!ok) {
++		gpu_present_on = 0;
++		printf("SWEET GPU: screen copy fence %08x missing (res %08x, rptr %u wptr %u, status %08x), back to the CPU\n",
++		    fence, ((volatile uint32_t *)g.res)[8], gr(0x806), g.wptr & 1023, gr(0x4f5));
++	}
++	if (ok && (++frames % 300) == 1) {
++		printf("SWEET GPU: screen copy %u: %ux%u, cache clean %llu us, GPU %llu us per frame\n",
++		    frames, w, h, clean_us / (frames < 300 ? 1 : 300), gpu_us / (frames < 300 ? 1 : 300));
++		clean_us = gpu_us = 0;
++	}
++	lck_mtx_unlock(&sweet_gpu_mtx);
++	return ok ? 0 : -1;
+ }
+ 
+ void
+ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ {
++	lck_mtx_lock(&sweet_gpu_mtx);
++	gpu_cmd_locked(c, out, n);
++	lck_mtx_unlock(&sweet_gpu_mtx);
++}
++
++static void
++gpu_cmd_locked(const char *c, char *out, size_t n)
++{
+ 	printf("SWEET GPU: command \"%s\"\n", c);
+ 	if (strcmp(c, "gpu status") == 0) {
+ 		if (!g.powered || !g.res) {
+@@ -984,6 +1069,9 @@
+ 		gpu_clock(mhz, out, n);
+ 	} else if (strcmp(c, "gpu bench") == 0 && g.started) {
+ 		gpu_bench(out, n);
++	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
++		gpu_present_on = c[8] == 'n';
++		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
+ 	} else if (strcmp(c, "gpu zap") == 0) {
+ 		gpu_zap(out, n);
+ 	} else if (strcmp(c, "gpu unsecure") == 0 && g.started) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -42,6 +42,8 @@
+ extern "C" void topaz_modem_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
++extern "C" int sweet_gpu_present(uint64_t src_pa, uint32_t spitch, uint32_t sx, uint32_t sy,
++    uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h);        /* bsd/dev/sweet_gpu.c (0255) */
+ extern "C" int lavender_wled_init(void);             /* bsd/dev/lavender_wled.c (0202, boot-arg sweetwled=1) */
+ extern "C" int lavender_wled_set(uint32_t level);    /* 0..0xfff */
+ extern "C" void lavender_torch_selftest(void);
+@@ -196,6 +198,7 @@
+ 	uint32_t      fScanStride;
+ 	uint32_t      fBootSrc, fBootStride;
+ 	bool          directPresent(const uint8_t *rec);
++	bool          gpuPresent(const uint8_t *rec);
+ 	void          scanFrom(uint64_t pa, uint32_t stride);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+@@ -505,6 +508,12 @@
+ 		}
+ 	}
+ 	if (noMdp) {
++		int gfb = 0;
++		PE_parse_boot_argn("sweetgpufb", &gfb, sizeof(gfb));
++		if (gfb) {
++			/* 0255: screen-sized surfaces physically contiguous, for the GPU copy */
++			sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++		}
+ 		silverStart();
+ 	}
+ 	uint32_t hz = fShadow != NULL ? 20 : 10;
+@@ -1058,6 +1067,44 @@
+ 	return ok;
+ }
+ 
++/*
++ * 0255, no MDP: one full-screen contiguous surface is copied into the panel
++ * memory by the GPU (2D blit), skipping the shadow compose and the helper
++ * cores' copy. False: the CPU copy path.
++ */
++bool
++AppleCLCD::gpuPresent(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++			layer = i;
++			n++;
++		}
++	}
++	if (n != 1) {
++		return false;
++	}
++	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * layer));
++	if (s == NULL) {
++		return false;
++	}
++	bool ok = false;
++	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 && s != fSurface &&
++	    s->width >= fWidth && s->height >= fHeight && s->memory != NULL &&
++	    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
++		uint32_t ox = (s->width - fWidth) / 2, oy = (s->height - fHeight) / 2;
++		if (s->width == fLogicalW && s->height == fLogicalH) {
++			ox = (uint32_t)fOffX;
++			oy = (uint32_t)fOffY;
++		}
++		ok = sweet_gpu_present(s->scanoutPhys + s->offset, s->bytesPerRow, ox, oy,
++		    fPhys, fRowBytes, fWidth, fHeight) == 0;
++	}
++	s->release();
++	return ok;
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+@@ -1078,6 +1125,16 @@
+ 		if (!fConsolePaused) {
+ 			int quiet = 0;
+ 			fConsolePaused = true;
++			if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++				sweet_console_muted = 1;
++			}
++		}
++		return;
++	}
++	if (fVig0 == NULL && gpuPresent(rec)) {
++		if (!fConsolePaused) {
++			int quiet = 0;
++			fConsolePaused = true;
+ 			if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+ 				sweet_console_muted = 1;
+ 			}
