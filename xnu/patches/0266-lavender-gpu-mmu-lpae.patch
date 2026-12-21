@@ -1,0 +1,60 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0266: GPU MMU test with AArch32 long descriptors
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -911,7 +911,7 @@
+ }
+ 
+ static void
+-gpu_mmutest(char *out, size_t n)
++gpu_mmutest(char *out, size_t n, int lpae)
+ {
+ 	static uint32_t fence = 0x77000000u;
+ 	volatile uint32_t *res = (volatile uint32_t *)g.res;
+@@ -930,8 +930,18 @@
+ 	CBW(0x0, 0);
+ 	CBW(0x38, 0x44);
+ 	CBW(0x3c, 0);
+-	CBW(0x10, 1);
+-	CBW(0x30, 25u | (1u << 23));
++	if (lpae) {
++		/*
++		 * 0266: AArch32 long descriptors (IDR0 0x48016603: stage 1 only, no
++		 * AArch64 format flagged in IDR0; CBA2R 0): TTBCR EAE, T0SZ 0 (4 GiB,
++		 * level 1, 4 entries), EPD1.
++		 */
++		wr(smmu, 0x1800, 0);                    /* CBA2R0: AArch32 */
++		CBW(0x30, (1u << 31) | (1u << 23));
++	} else {
++		CBW(0x10, 1);
++		CBW(0x30, 25u | (1u << 23));
++	}
+ 	CBW(0x20, (uint32_t)g.pt_pa);
+ 	CBW(0x24, (uint32_t)(g.pt_pa >> 32));
+ 	CBW(0x58, 0xffffffffu);
+@@ -963,9 +973,9 @@
+ 		}
+ 		IOSleep(1);
+ 	}
+-	snprintf(out, n, "mmutest %s after %d ms: test write %08x (want 7e570001), FSR %08x FAR %08x%08x FSYNR0 %08x, end mark %08x; rptr %u wptr %u status %08x",
+-	    i < 200 ? "fence ok" : "fence MISSING", i, res[20], gr(0xb7a), gr(0xb7c), gr(0xb7b), gr(0xb7d), gr(0xb7e),
+-	    gr(0x806), g.wptr & 1023, gr(0x4f5));
++	snprintf(out, n, "mmutest%s %s %d ms: write %08x FSR %08x FAR %08x%08x FSYNR0 %08x mark %08x rptr %u wptr %u st %08x idr2 %08x idr7 %08x cba2r0 %08x",
++	    lpae ? "32" : "", i < 200 ? "ok" : "MISSING", i, res[20], gr(0xb7a), gr(0xb7c), gr(0xb7b), gr(0xb7d), gr(0xb7e),
++	    gr(0x806), g.wptr & 1023, gr(0x4f5), rd(smmu, 0x28), rd(smmu, 0x3c), rd(smmu, 0x1800));
+ 	if (i == 200) {
+ 		gpu_present_on = 0;
+ 	}
+@@ -1386,7 +1396,9 @@
+ 	} else if (strcmp(c, "gpu smmuread") == 0 && g.started) {
+ 		gpu_smmuread(out, n);
+ 	} else if (strcmp(c, "gpu mmutest") == 0 && g.started) {
+-		gpu_mmutest(out, n);
++		gpu_mmutest(out, n, 0);
++	} else if (strcmp(c, "gpu mmutest32") == 0 && g.started) {
++		gpu_mmutest(out, n, 1);
+ 	} else if (strcmp(c, "gpu mmuon") == 0 && g.started) {
+ 		gpu_mmuon(out, n);
+ 	} else if (strcmp(c, "gpu cbwrite") == 0 && g.started) {
