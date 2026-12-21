@@ -1,0 +1,119 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0253: GPU firmware saved on the iOS root, start at boot with sweetgpu=2
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -24,6 +24,11 @@
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <sys/vnode.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/uio.h>
++#include <sys/proc.h>
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);     /* 0242: not declared for bsd/ */
+@@ -722,6 +727,74 @@
+ 	thread_terminate(current_thread());
+ }
+ 
++/*
++ * 0253: the firmware kept on the iOS root, so the GPU can start at boot
++ * without the PC. "gpu savefw" writes what tools/sweet-gpu.py sent (pm4 and
++ * pfp already without their version dword, the zap .mdt and .b02) to
++ * /private/var/sweetgpu-N.bin; with sweetgpu=2 the boot thread reads them
++ * back and runs the start sequence (alloc, viacb 4, hw, cp, zap, unsecure).
++ * These are Qualcomm files from the phone's own vendor partition: they stay
++ * on the phone's card, never in git.
++ */
++static int
++gpu_fw_file(int i, int save)
++{
++	char path[64];
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	int resid = 0, e;
++	snprintf(path, sizeof(path), "/private/var/sweetgpu-%d.bin", i);
++	if (save) {
++		if (!g.fw[i] || !g.fw_len[i]) {
++			return ENOENT;
++		}
++		e = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, 0600, 0, &vp, ctx);
++		if (e) {
++			return e;
++		}
++		e = vn_rdwr(UIO_WRITE, vp, (caddr_t)g.fw[i], (int)g.fw_len[i], 0, UIO_SYSSPACE, IO_NOAUTH | IO_SYNC,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(vp, FWRITE, ctx);
++		return e ? e : (resid ? EIO : 0);
++	}
++	if (galloc(&g.fw[i], &g.fw_pa[i], FW_MAX)) {
++		return ENOMEM;
++	}
++	e = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (e) {
++		return e;
++	}
++	e = vn_rdwr(UIO_READ, vp, (caddr_t)g.fw[i], (int)FW_MAX, 0, UIO_SYSSPACE, IO_NOAUTH,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	vnode_close(vp, FREAD, ctx);
++	if (e) {
++		return e;
++	}
++	g.fw_len[i] = FW_MAX - (uint32_t)resid;
++	return g.fw_len[i] ? 0 : ENOENT;
++}
++
++static void
++gpu_autostart(void)
++{
++	static const char *const steps[] = { "gpu alloc", "gpu viacb 4", "gpu hw", "gpu cp", "gpu zap", "gpu unsecure", "gpu scratch" };
++	char out[300];
++	for (int i = 0; i < 4; i++) {
++		int e = gpu_fw_file(i, 0);
++		printf("SWEET GPU: firmware file %d: %u bytes (error %d)\n", i, g.fw_len[i], e);
++		if (e) {
++			printf("SWEET GPU: no saved firmware: start by hand (tools/sweet-gpu.py, then gpu savefw)\n");
++			return;
++		}
++	}
++	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
++		out[0] = 0;
++		sweet_gpu_cmd(steps[i], out, sizeof(out));
++		printf("SWEET GPU: auto %s -> %s\n", steps[i], out);
++	}
++	printf("SWEET GPU: auto start %s\n", gr(0xf400) == 0 && gr(0xb79) == 0x1234abcdu ? "OK: commands run" : "FAILED");
++}
++
+ void
+ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ {
+@@ -737,6 +810,15 @@
+ 	if (!gpu_ready(out, n)) {
+ 		return;
+ 	}
++	if (strcmp(c, "gpu savefw") == 0) {
++		int e[4];
++		for (int i = 0; i < 4; i++) {
++			e[i] = gpu_fw_file(i, 1);
++		}
++		snprintf(out, n, "savefw: pm4 %d pfp %d zap mdt %d zap seg %d (0 = saved; sizes %u %u %u %u)",
++		    e[0], e[1], e[2], e[3], g.fw_len[0], g.fw_len[1], g.fw_len[2], g.fw_len[3]);
++		return;
++	}
+ 	if (strcmp(c, "gpu cbprobe") == 0) {
+ 		thread_t t;
+ 		if (kernel_thread_start(gpu_cbprobe_thread, NULL, &t) == KERN_SUCCESS) {
+@@ -926,6 +1008,9 @@
+ 	}
+ 	g.powered = 1;
+ 	printf("SWEET GPU: probe done\n");
++	if (PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) && on == 2) {
++		gpu_autostart();
++	}
+ out:
+ 	thread_terminate(current_thread());
+ }
