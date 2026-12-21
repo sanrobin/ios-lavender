@@ -1,0 +1,61 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0263: GPU SMMU translation on, programmed by the CP
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -846,6 +846,7 @@
+  * pages stalled the bus (boots 190-194); a stall here would hang the GPU.
+  */
+ static void gpu_cbread(char *out, size_t n);
++static void gpu_mmuon(char *out, size_t n);
+ 
+ /*
+  * 0262: write harmless values into CB0 (unused: SID 0 goes to CB4) through
+@@ -861,6 +862,37 @@
+ 	gpu_cbread(out, n);
+ }
+ 
++/*
++ * 0263: translation on in the GPU's context bank, programmed by the CP
++ * through the GPU-offset window (boot 215: CB writes there stick). Route
++ * SID 0 to CB0 first ("gpu viacb 0"). The table is smmu_setup's identity
++ * map: 1 GiB blocks for 0-8 GiB, normal non-cacheable, unprivileged rw.
++ */
++#define CBW(off, v)     reg1((0x48000u + (off)) / 4, (v))
++static void
++gpu_mmuon(char *out, size_t n)
++{
++	volatile uint64_t *pt = (volatile uint64_t *)g.pt;
++	for (uint64_t i = 0; i < 512; i++) {
++		pt[i] = i < 8 ? ((i << 30) | (1ull << 10) | (1ull << 6) | 1ull) : 0;
++	}
++	flush_dcache64((addr64_t)g.pt_pa, (unsigned)PAGE_SIZE, TRUE);
++	pkt7(0x26, 0);                          /* CP_WAIT_FOR_IDLE */
++	CBW(0x0, 0);                            /* SCTLR off while changing */
++	CBW(0x38, 0x44);                        /* MAIR0: attr 0 normal non-cacheable */
++	CBW(0x3c, 0);
++	CBW(0x10, 1);                           /* TCR2: PASize 36 bits */
++	CBW(0x30, 25u | (1u << 23));            /* TCR: T0SZ 25 (39-bit, starts at level 1), 4K, EPD1 */
++	CBW(0x20, (uint32_t)g.pt_pa);           /* TTBR0, ASID 0 */
++	CBW(0x24, (uint32_t)(g.pt_pa >> 32));
++	CBW(0x58, 0xffffffffu);                 /* FSR: clear */
++	CBW(0x618, 0);                          /* TLBIALL */
++	CBW(0x7f0, 0);                          /* TLBSYNC */
++	CBW(0x0, 1u | (1u << 5) | (1u << 6));   /* SCTLR: M, CFRE, CFIE */
++	pkt7(0x26, 0);
++	gpu_cbread(out, n);
++}
++
+ static void
+ gpu_cbread(char *out, size_t n)
+ {
+@@ -1216,6 +1248,8 @@
+ 	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
+ 		gpu_present_on = c[8] == 'n';
+ 		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
++	} else if (strcmp(c, "gpu mmuon") == 0 && g.started) {
++		gpu_mmuon(out, n);
+ 	} else if (strcmp(c, "gpu cbwrite") == 0 && g.started) {
+ 		gpu_cbwrite(out, n);
+ 	} else if (strcmp(c, "gpu cbread") == 0 && g.started) {
