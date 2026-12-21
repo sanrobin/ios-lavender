@@ -1,0 +1,122 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0254: GPU clock from GPLL0 (200/300 MHz) and a copy benchmark
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -29,6 +29,7 @@
+ #include <sys/kauth.h>
+ #include <sys/uio.h>
+ #include <sys/proc.h>
++#include <kern/clock.h>
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);     /* 0242: not declared for bsd/ */
+@@ -612,12 +613,12 @@
+ 	ring_put((uint32_t)(g.res_pa + 32)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(fence);
+ 	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
+ 	gw(0x807, g.wptr & 1023);
+-	for (int i = 0; i < 500; i++) {
++	for (int i = 0; i < 200000; i++) {     /* 0254: fine polling for the bench, at most ~1 s */
+ 		flush_dcache64((addr64_t)g.res_pa, 64, TRUE);
+ 		if (((volatile uint32_t *)g.res)[8] == fence) {
+ 			break;
+ 		}
+-		IOSleep(1);
++		IODelay(5);
+ 	}
+ }
+ 
+@@ -686,6 +687,77 @@
+ 	    ((const uint32_t *)blit_dst)[0], ((const uint32_t *)blit_dst)[540], (int)first_bad, rep);
+ }
+ 
++/*
++ * 0254: the 3D core's clock. Boot default here is the crystal (19.2 MHz,
++ * rcg_xo). gfx3d_clk_src parent 5 is GCC's GPLL0 (600 MHz) through
++ * gcc_gpu_gpll0_clk (GCC 0x5200c bit 4), so 200 MHz (/3) and 300 MHz (/2)
++ * need no GPU PLL. Voltage: vdd_gfx is a stub; the corners map to CX levels
++ * (DT system-voltage 0x40 up to 266 MHz, 0x80 up to 370 MHz), both at or
++ * below what the running system keeps CX at.
++ */
++static void
++gpu_clock(uint32_t mhz, char *out, size_t n)
++{
++	uint32_t cfg;
++	if (mhz == 19) {
++		cfg = 0;
++	} else if (mhz == 200) {
++		cfg = (5u << 8) | (2 * 3 - 1);
++	} else if (mhz == 300) {
++		cfg = (5u << 8) | (2 * 2 - 1);
++	} else {
++		snprintf(out, n, "clock: 19, 200 or 300");
++		return;
++	}
++	wr(gcc, 0x5200c, rd(gcc, 0x5200c) | (1u << 4));        /* gcc_gpu_gpll0_clk */
++	IODelay(10);
++	wr(gpucc, GPUCC_GFX3D_CMD + 4, cfg);
++	wr(gpucc, GPUCC_GFX3D_CMD, rd(gpucc, GPUCC_GFX3D_CMD) | RCG_UPDATE | RCG_ROOT_EN);
++	int i;
++	for (i = 0; i < 500 && (rd(gpucc, GPUCC_GFX3D_CMD) & RCG_UPDATE); i++) {
++		IODelay(10);
++	}
++	snprintf(out, n, "clock %u MHz: rcg cmd 0x%08x cfg 0x%08x%s, gcc 0x5200c 0x%08x, gfx3d cbcr 0x%08x",
++	    mhz, rd(gpucc, GPUCC_GFX3D_CMD), rd(gpucc, GPUCC_GFX3D_CMD + 4), i == 500 ? " (UPDATE STUCK)" : "",
++	    rd(gcc, 0x5200c), rd(gpucc, GPUCC_GFX3D_CBCR));
++}
++
++static uint64_t
++us_since(uint64_t t0)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns / 1000;
++}
++
++/* 0254: 8 image copies of 1080x64 (552960 pixels) on the GPU, then on the CPU */
++static void
++gpu_bench(char *out, size_t n)
++{
++	static uint32_t fence = 0xbe000000u;
++	char tmp[16];
++	if (!blit_src) {
++		gpu_blit(tmp, sizeof(tmp), 0);  /* allocates and fills the buffers */
++	}
++	fence++;
++	blit_prologue();
++	for (int k = 0; k < 8; k++) {
++		blit_one(48, blit_src_pa, BLIT_PITCH, BLIT_W, BLIT_H, blit_dst_pa, BLIT_PITCH, 0, BLIT_W - 1, 0, BLIT_W - 1, BLIT_H);
++	}
++	uint64_t t0 = mach_absolute_time();
++	blit_kick(fence);
++	uint64_t gus = us_since(t0);
++	int ok = ((volatile uint32_t *)g.res)[8] == fence;
++	t0 = mach_absolute_time();
++	for (int k = 0; k < 8; k++) {
++		memcpy((void *)blit_dst, (const void *)blit_src, BLIT_PITCH * BLIT_H);
++	}
++	uint64_t cus = us_since(t0);
++	flush_dcache64((addr64_t)blit_dst_pa, BLIT_PITCH * BLIT_H, TRUE);
++	snprintf(out, n, "bench: 552960 px: GPU %llu us (%llu Mpx/s, fence %s), CPU memcpy %llu us (%llu Mpx/s); full screen GPU ~%llu us",
++	    gus, gus ? 552960 / gus : 0, ok ? "ok" : "MISSING", cus, cus ? 552960 / cus : 0, gus * 2527200 / 552960);
++}
++
+ static void
+ gpu_write(char *out, size_t n)
+ {
+@@ -904,6 +976,14 @@
+ 		gpu_blit(out, n, 0);
+ 	} else if (strcmp(c, "gpu blitfb") == 0 && g.started) {
+ 		gpu_blit(out, n, 1);
++	} else if (strncmp(c, "gpu clock ", 10) == 0) {
++		uint32_t mhz = 0;
++		for (const char *q = c + 10; *q >= '0' && *q <= '9'; q++) {
++			mhz = mhz * 10 + (uint32_t)(*q - '0');
++		}
++		gpu_clock(mhz, out, n);
++	} else if (strcmp(c, "gpu bench") == 0 && g.started) {
++		gpu_bench(out, n);
+ 	} else if (strcmp(c, "gpu zap") == 0) {
+ 		gpu_zap(out, n);
+ 	} else if (strcmp(c, "gpu unsecure") == 0 && g.started) {
