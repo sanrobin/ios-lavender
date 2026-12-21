@@ -1,0 +1,79 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0265: read the hardware SMMU registers through the CP
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -971,6 +971,63 @@
+ 	}
+ }
+ 
++/*
++ * 0265: boot 217: with translation on even a plain register write after
++ * it never ran (the CP's microcode fetch goes through the same MMU), so
++ * every walk fails. The global registers the CPU sees are the hypervisor's
++ * imitation; read the hardware's through the CP (SMMU at GPU byte offset
++ * 0x40000), and check CB0's TCR/TCR2/MAIR0 writes stick. No translation.
++ */
++static void
++gpu_smmuread(char *out, size_t n)
++{
++	static const uint16_t off[16] = {
++		0x0, 0x20, 0x24, 0x28,                  /* sCR0 IDR0 IDR1 IDR2 */
++		0x800, 0xc00, 0x1000, 0x1800,           /* SMR0 S2CR0 CBAR0 CBA2R0 */
++		0x1010, 0x1810, 0x48,                   /* CBAR4 CBA2R4 sGFSR */
++		0x8030, 0x8010, 0x8038, 0x8000, 0x8020, /* CB0 TCR TCR2 MAIR0 SCTLR TTBR0 */
++	};
++	static uint32_t fence = 0x5a000000u;
++	volatile uint32_t *slot = (volatile uint32_t *)(g.res + 256);
++	for (int i = 0; i < 16; i++) {
++		slot[i] = 0xdeaddeadu;
++	}
++	flush_dcache64((addr64_t)g.res_pa + 256, 64, TRUE);
++	fence++;
++	pkt7(0x26, 0);
++	CBW(0x30, 25u | (1u << 23));            /* CB0 TCR, TCR2, MAIR0 as mmuon writes them */
++	CBW(0x10, 1);
++	CBW(0x38, 0x44);
++	pkt7(0x26, 0);
++	for (int r = 0; r < 16; r++) {
++		uint64_t pa = g.res_pa + 256 + 4 * r;
++		pkt7(62, 3);                            /* CP_REG_TO_MEM */
++		ring_put((0x40000u + off[r]) / 4 | (1u << 18));
++		ring_put((uint32_t)pa); ring_put((uint32_t)(pa >> 32));
++	}
++	pkt7(0x26, 0);
++	pkt7(61, 3);
++	ring_put((uint32_t)(g.res_pa + 32)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(fence);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	int i;
++	for (i = 0; i < 200; i++) {
++		flush_dcache64((addr64_t)g.res_pa, 512, TRUE);
++		if (((volatile uint32_t *)g.res)[8] == fence) {
++			break;
++		}
++		IOSleep(1);
++	}
++	snprintf(out, n, "smmuread %s: hw scr0 %08x idr0 %08x idr1 %08x idr2 %08x smr0 %08x s2cr0 %08x cbar0 %08x cba2r0 %08x "
++	    "cbar4 %08x cba2r4 %08x sgfsr %08x | cb0 tcr %08x tcr2 %08x mair0 %08x sctlr %08x ttbr0 %08x | cpu view cbar0 %08x cba2r0 %08x s2cr0 %08x",
++	    i < 200 ? "done" : "TIMEOUT", slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
++	    slot[8], slot[9], slot[10], slot[11], slot[12], slot[13], slot[14], slot[15],
++	    rd(smmu, 0x1000), rd(smmu, 0x1800), rd(smmu, 0xc00));
++	if (i == 200) {
++		gpu_present_on = 0;
++	}
++}
++
+ static void
+ gpu_cbread(char *out, size_t n)
+ {
+@@ -1326,6 +1383,8 @@
+ 	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
+ 		gpu_present_on = c[8] == 'n';
+ 		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
++	} else if (strcmp(c, "gpu smmuread") == 0 && g.started) {
++		gpu_smmuread(out, n);
+ 	} else if (strcmp(c, "gpu mmutest") == 0 && g.started) {
+ 		gpu_mmutest(out, n);
+ 	} else if (strcmp(c, "gpu mmuon") == 0 && g.started) {
