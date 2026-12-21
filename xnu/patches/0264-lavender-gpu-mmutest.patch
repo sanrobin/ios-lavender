@@ -1,0 +1,100 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0264: GPU MMU test with the fault registers read into CP scratch
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -893,6 +893,84 @@
+ 	gpu_cbread(out, n);
+ }
+ 
++/*
++ * 0264: boot 216: after mmuon the CP still ran (the ring was prefetched)
++ * but no memory write landed, then it stuck. "gpu mmutest": translation on
++ * with CFRE off (a fault reads 0 / drops the write, no abort), one test
++ * write, then the CB's FSR, FAR and FSYNR0 copied to CP scratch registers
++ * 0xb7a-0xb7d (CP_REG_TO_SCRATCH + CP_SCRATCH_TO_REG: no memory), then
++ * translation off again and a fence.
++ */
++static void
++cb_to_scratch(uint32_t cboff, uint32_t sreg)
++{
++	pkt7(0x4a, 1);                          /* CP_REG_TO_SCRATCH -> ME scratch 0 */
++	ring_put((0x48000u + cboff) / 4);
++	pkt7(0x4d, 1);                          /* CP_SCRATCH_TO_REG scratch 0 -> sreg */
++	ring_put(sreg);
++}
++
++static void
++gpu_mmutest(char *out, size_t n)
++{
++	static uint32_t fence = 0x77000000u;
++	volatile uint32_t *res = (volatile uint32_t *)g.res;
++	volatile uint64_t *pt = (volatile uint64_t *)g.pt;
++	for (uint64_t i = 0; i < 512; i++) {
++		pt[i] = i < 8 ? ((i << 30) | (1ull << 10) | (1ull << 6) | 1ull) : 0;
++	}
++	flush_dcache64((addr64_t)g.pt_pa, (unsigned)PAGE_SIZE, TRUE);
++	res[20] = 0;
++	flush_dcache64((addr64_t)g.res_pa, 128, TRUE);
++	for (uint32_t r = 0xb7a; r <= 0xb7e; r++) {
++		gw(r, 0xdeaddead);
++	}
++	fence++;
++	pkt7(0x26, 0);
++	CBW(0x0, 0);
++	CBW(0x38, 0x44);
++	CBW(0x3c, 0);
++	CBW(0x10, 1);
++	CBW(0x30, 25u | (1u << 23));
++	CBW(0x20, (uint32_t)g.pt_pa);
++	CBW(0x24, (uint32_t)(g.pt_pa >> 32));
++	CBW(0x58, 0xffffffffu);
++	CBW(0x618, 0);
++	CBW(0x7f0, 0);
++	CBW(0x0, 1u | (1u << 6));               /* SCTLR: M, CFIE (no CFRE) */
++	pkt7(0x26, 0);
++	pkt7(61, 3);                            /* CP_MEM_WRITE through the translation */
++	ring_put((uint32_t)(g.res_pa + 80)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(0x7e570001u);
++	pkt7(0x26, 0);
++	cb_to_scratch(0x58, 0xb7a);             /* FSR */
++	cb_to_scratch(0x60, 0xb7b);             /* FAR lo */
++	cb_to_scratch(0x64, 0xb7c);             /* FAR hi */
++	cb_to_scratch(0x68, 0xb7d);             /* FSYNR0 */
++	CBW(0x0, 0);                            /* translation off again */
++	CBW(0x618, 0);
++	CBW(0x7f0, 0);
++	pkt7(0x26, 0);
++	reg1(0xb7e, 0xd0e0d0e0u);
++	pkt7(61, 3);
++	ring_put((uint32_t)(g.res_pa + 32)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(fence);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	int i;
++	for (i = 0; i < 200; i++) {
++		flush_dcache64((addr64_t)g.res_pa, 128, TRUE);
++		if (res[8] == fence) {
++			break;
++		}
++		IOSleep(1);
++	}
++	snprintf(out, n, "mmutest %s after %d ms: test write %08x (want 7e570001), FSR %08x FAR %08x%08x FSYNR0 %08x, end mark %08x; rptr %u wptr %u status %08x",
++	    i < 200 ? "fence ok" : "fence MISSING", i, res[20], gr(0xb7a), gr(0xb7c), gr(0xb7b), gr(0xb7d), gr(0xb7e),
++	    gr(0x806), g.wptr & 1023, gr(0x4f5));
++	if (i == 200) {
++		gpu_present_on = 0;
++	}
++}
++
+ static void
+ gpu_cbread(char *out, size_t n)
+ {
+@@ -1248,6 +1326,8 @@
+ 	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
+ 		gpu_present_on = c[8] == 'n';
+ 		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
++	} else if (strcmp(c, "gpu mmutest") == 0 && g.started) {
++		gpu_mmutest(out, n);
+ 	} else if (strcmp(c, "gpu mmuon") == 0 && g.started) {
+ 		gpu_mmuon(out, n);
+ 	} else if (strcmp(c, "gpu cbwrite") == 0 && g.started) {
