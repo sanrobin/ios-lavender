@@ -1,0 +1,119 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0260: GPU interrupt (SPI 300) through a sleh SPI hook
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -765,6 +765,79 @@
+ 	    gus, gus ? 552960 / gus : 0, ok ? "ok" : "MISSING", cus, cus ? 552960 / cus : 0, gus * 2527200 / 552960);
+ }
+ 
++/*
++ * 0260: the GPU interrupt. DT kgsl-3d0: SPI 300 (GIC INTID 332), level.
++ * No interrupt controller driver here: osfmk/arm64/sleh.c calls
++ * sweet_spi_handler for INTID >= 32. The GIC distributor is at 0x17a00000.
++ */
++#define GPU_INTID       332
++#define GICD_PA         0x17a00000ul
++extern void (*volatile sweet_spi_handler)(uint32_t intid);
++static volatile uint32_t *gicd;
++static volatile uint32_t gpu_irqs, gpu_irq_status, gpu_irq_other, gpu_irq_other_id;
++
++static void
++gpu_spi(uint32_t intid)
++{
++	if (intid == GPU_INTID && g.powered) {
++		uint32_t st = gr(0x4e1);                /* RBBM_INT_0_STATUS */
++		gw(0x37, st);                           /* RBBM_INT_CLEAR_CMD */
++		gpu_irq_status |= st;
++		gpu_irqs++;
++		return;
++	}
++	/* nobody's: keep it from firing again */
++	gpu_irq_other++;
++	gpu_irq_other_id = intid;
++	if (gicd != NULL && intid < 1020) {
++		gicd[(0x180 + 4 * (intid / 32)) / 4] = 1u << (intid % 32);      /* ICENABLER */
++	}
++}
++
++static void
++gpu_irq(char *out, size_t n)
++{
++	static uint32_t fence = 0x1a000000u;
++	uint32_t w = GPU_INTID / 32, b = 1u << (GPU_INTID % 32);
++	if (gicd == NULL) {
++		gicd = (volatile uint32_t *)ml_io_map(GICD_PA, 0x10000);
++	}
++	uint32_t grp0 = gicd[(0x80 + 4 * w) / 4];
++	if (sweet_spi_handler == NULL) {
++		gw(0x38, 0);                            /* RBBM_INT_0_MASK: none yet */
++		gw(0x37, 0xffffffffu);
++		sweet_spi_handler = gpu_spi;
++		gicd[(0x80 + 4 * w) / 4] = grp0 | b;    /* IGROUPR: group 1 */
++		((volatile uint8_t *)gicd)[0x400 + GPU_INTID] = 0xa0;   /* IPRIORITYR */
++		uint32_t cfg = gicd[(0xc00 + 4 * (GPU_INTID / 16)) / 4];
++		gicd[(0xc00 + 4 * (GPU_INTID / 16)) / 4] = cfg & ~(2u << (2 * (GPU_INTID % 16)));      /* level */
++		gicd[(0x6000 + 8 * GPU_INTID) / 4] = 0;                 /* IROUTER: IRM=1, any CPU */
++		gicd[(0x6000 + 8 * GPU_INTID) / 4 + 1] = 0;
++		gicd[(0x6000 + 8 * GPU_INTID) / 4] = 1u << 31;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		gicd[(0x100 + 4 * w) / 4] = b;          /* ISENABLER */
++		gw(0x38, 0x00100000u);                  /* RBBM_INT_0_MASK: CP_CACHE_FLUSH_TS */
++	}
++	uint32_t before = gpu_irqs;
++	fence++;
++	pkt7(0x46, 4);                          /* CP_EVENT_WRITE CACHE_FLUSH_TS | IRQ */
++	ring_put(4u | 0x80000000u);
++	ring_put((uint32_t)(g.res_pa + 64)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(fence);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	int i;
++	for (i = 0; i < 100 && gpu_irqs == before; i++) {
++		IOSleep(1);
++	}
++	flush_dcache64((addr64_t)g.res_pa, 128, TRUE);
++	snprintf(out, n, "irq: %u -> %u after %d ms, status seen 0x%08x, int0 now 0x%08x, ts %08x (want %08x), "
++	    "gicd igroup 0x%08x -> 0x%08x enable 0x%08x pending 0x%08x active 0x%08x prio 0x%02x router 0x%08x, other %u (last %u)",
++	    before, gpu_irqs, i, gpu_irq_status, gr(0x4e1), ((volatile uint32_t *)g.res)[16], fence,
++	    grp0, gicd[(0x80 + 4 * w) / 4], gicd[(0x100 + 4 * w) / 4], gicd[(0x200 + 4 * w) / 4],
++	    gicd[(0x300 + 4 * w) / 4], ((volatile uint8_t *)gicd)[0x400 + GPU_INTID],
++	    gicd[(0x6000 + 8 * GPU_INTID) / 4], gpu_irq_other, gpu_irq_other_id);
++}
++
+ static void
+ gpu_write(char *out, size_t n)
+ {
+@@ -1077,6 +1150,8 @@
+ 	} else if (strcmp(c, "gpu fb on") == 0 || strcmp(c, "gpu fb off") == 0) {
+ 		gpu_present_on = c[8] == 'n';
+ 		snprintf(out, n, "screen copies on the GPU: %d", gpu_present_on);
++	} else if (strcmp(c, "gpu irq") == 0 && g.started) {
++		gpu_irq(out, n);
+ 	} else if (strcmp(c, "gpu zap") == 0) {
+ 		gpu_zap(out, n);
+ 	} else if (strcmp(c, "gpu unsecure") == 0 && g.started) {
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1928,7 +1928,9 @@
+ #if defined(SWEET)
+ /* lavender bring-up: IRQs taken per kind (timer, IPI, other); IOKitInitializeTime prints them */
+ volatile uint32_t sweet_irq_count[3];
+ extern void sweet_pstore_irq(uint32_t intid, uint32_t pc);
++/* 0260: device SPIs (INTID >= 32); no interrupt controller driver here (bsd/dev/sweet_gpu.c) */
++void (*volatile sweet_spi_handler)(uint32_t intid);
+ #endif
+ 
+ void
+@@ -1968,7 +1970,9 @@
+ 	} else {
+ 		sweet_irq_count[2]++;
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+-		if (cdp->interrupt_handler) {
++		if (intid >= 32 && sweet_spi_handler != NULL) {
++			sweet_spi_handler(intid);
++		} else if (cdp->interrupt_handler) {
+ 			cdp->interrupt_handler(cdp->interrupt_target,
+ 			    cdp->interrupt_refCon,
+ 			    cdp->interrupt_nub,
