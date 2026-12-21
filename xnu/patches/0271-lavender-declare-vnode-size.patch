@@ -1,0 +1,14 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0271: declare vnode_size for the 0270 file commands
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -38,6 +38,7 @@
+ static void gpu_cmd_locked(const char *c, char *out, size_t n);
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern int vnode_size(vnode_t vp, off_t *sizep, vfs_context_t ctx);     /* 0271: bsd/vfs/vfs_subr.c, not in sys/vnode.h */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);     /* 0242: not declared for bsd/ */
+ int sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len);
+ void sweet_gpu_cmd(const char *c, char *out, size_t n);
