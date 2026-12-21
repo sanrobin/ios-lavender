@@ -4,7 +4,17 @@ Subject: [PATCH] lavender-0259: framebuffer frame statistics every 5 s
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -607,6 +607,9 @@
+@@ -36,6 +36,9 @@
+  */
+ #include "SweetSurface.h"
+ 
++/* 0259: frame statistics, logged every 5 s from the vsync timer */
++static uint32_t sweet_fbst_swaps, sweet_fbst_replaced, sweet_fbst_gpu, sweet_fbst_cpu1, sweet_fbst_cpun;
++
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_console_retarget(vm_offset_t va);   /* osfmk/console/video_console.c */
+ extern "C" void (*sweet_console_show_hook)(void);
+@@ -607,6 +610,9 @@
  	}
  	if ((count % 300) == 0) {
  		fb->silverLog("5 s");
@@ -14,16 +24,6 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	}
  	bool flush = fb->fDirty && count >= fb->fNextFlush && fb->silverIdle();
  	if (flush) {
-@@ -680,6 +683,9 @@
-  * shows the latest frame every fFlushTicks ticks (boot-arg sweetfb_hz,
-  * default 10 Hz).
-  */
-+/* 0259: frame statistics, logged every 5 s from the vsync timer */
-+static uint32_t sweet_fbst_swaps, sweet_fbst_replaced, sweet_fbst_gpu, sweet_fbst_cpu1, sweet_fbst_cpun;
-+
- void
- AppleCLCD::swap(const uint8_t *rec)
- {
 @@ -693,6 +699,10 @@
  	}
  	IOLockLock(fLock);
