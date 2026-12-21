@@ -379,6 +379,8 @@
   - **0257** (CI 50747356117): without the MDP only 2 scanout slots (backboardd's surfaces 2/3); USB setup log limited (first 64, then every 1000th). Boot 209 = 0257, sweetgpu=2 sweetgpufb=1, no sweetfb_direct=0.
   - **Boot 209**: same stop (no USB answer at 75 s, SD log ends at 1293 lines right after "screen copies on the GPU: yes"). Comparison: 208 (pool, no GPU) kept running and logging; 205 (GPU, pool off, so no GPU copies) ran. So the first GPU screen copy stops the kernel. Suspect: `flush_dcache64(dst_pa, ..., TRUE)` on the panel memory 0x9d400000 (reserved, not in the physical map).
   - **0258** (CI 50757803498): drops that flush, logs the first copy's addresses. Boot 210.
+  - **Boot 210: GPU screen copies work.** Phone stayed up; ring advanced (wptr 13 -> 529 -> 1561, rptr caught up). Log: scanout slots 0/1 contiguous (pa 0xacb64000, 0xb1958000), first copy src pitch 4608 at 20,48 -> 0x9d400000 pitch 4320 1080x2340; per frame cache clean 3.6-4.4 ms + GPU 2.6-3.1 ms. The user: picture correct, "looks the same"; home screen ~30 fps, App Library / widgets page stutter (CPU CoreAnimation rendering, and the 20 Hz present limit: fFlushTicks = 60/sweetfb_hz, default 20 with the shadow). So the first-copy flush on the panel memory was the stop (confirmed by elimination).
+  - **Boot 211**: same 0258 kernel + `sweetfb_hz=60`. Next ideas: drop the 4 ms source clean (map screen surfaces write-combined for the apps, or clean only dirty rows); then real rendering on the GPU (Metal path).
 
 ### Boots 48-51: voltage reads; Gold clock plan (Claude, 2026-12-16)
 
