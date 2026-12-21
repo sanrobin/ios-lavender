@@ -70,7 +70,7 @@ st = cmd('gpu status')
 if 'started 0' in st or 'powered 1 started' in st:
     steps = ('gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu zap', 'gpu unsecure', 'gpu scratch', 'gpu write', 'gpu blit', 'gpu savefw', 'gpu status')
 else:
-    steps = ('gpu status', 'gpu irq', 'gpu cbread', 'gpu status')   # 0261: CB registers via the CP
+    steps = ('gpu status', 'gpu cbread', 'gpu cbwrite', 'gpu status')   # 0262: CB0 write/read via the CP
 for c in steps:
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
