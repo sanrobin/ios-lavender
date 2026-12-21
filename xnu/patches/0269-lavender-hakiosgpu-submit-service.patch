@@ -1,0 +1,779 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0269: HakiosGPU service, GPU submissions and fences
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -41,6 +41,11 @@
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);     /* 0242: not declared for bsd/ */
+ int sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len);
+ void sweet_gpu_cmd(const char *c, char *out, size_t n);
++int sweet_gpu_submit(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence);   /* 0269 */
++int sweet_gpu_wait(uint32_t f, uint64_t timeout_us);
++uint32_t sweet_gpu_fence_done(void);
++uint32_t sweet_gpu_fence_last(void);
++int sweet_gpu_usable(void);
+ extern void IOSleep(unsigned int milliseconds);
+ extern void IODelay(unsigned int microseconds);
+ extern kern_return_t thread_terminate(thread_t thread);
+@@ -239,9 +244,16 @@
+ 	return (0x9669 >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1;
+ }
+ 
++static volatile uint32_t *ib_dst;        /* 0269: when set, packets go into this buffer, not the ring */
++static uint32_t ib_n;
++
+ static void
+ ring_put(uint32_t v)
+ {
++	if (ib_dst != NULL) {
++		ib_dst[ib_n++] = v;
++		return;
++	}
+ 	((volatile uint32_t *)g.ring)[g.wptr++ & 1023] = v;
+ }
+ 
+@@ -1321,12 +1333,134 @@
+ #define TRI_VB_AT 512     /* index of the address low word in tri_state */
+ /* 130 entries, 530 dwords */
+ 
+-static vm_offset_t tri_rt, tri_mem;
+-static uint64_t tri_rt_pa, tri_mem_pa;
++static vm_offset_t tri_rt, tri_mem, tri_ib;
++static uint64_t tri_rt_pa, tri_mem_pa, tri_ib_pa;
+ #define TRI_W 256
+ 
++/*
++ * 0269: submissions (the HakiosGPU user client, iokit/Kernel/arm/SweetGPU.cpp,
++ * Linux msm's model as hakios-metal uses it). Each command buffer runs as a
++ * CP_INDIRECT_BUFFER_PFE from the ring; then a colour-cache flush and a
++ * CACHE_FLUSH_TS event writes the submission's fence number to the result
++ * page at SUB_FENCE_OFF once everything before it is done. Fences count up
++ * from 1 on the one ring. No GPU MMU: buffers are physically contiguous and
++ * their GPU address is the physical one, so only root may open the service.
++ */
++#define SUB_FENCE_OFF   0x100u
++static uint32_t sub_seq;
++static volatile int gpu_hung;
++
++static int
++ring_room(uint32_t need)
++{
++	for (int i = 0; i < 100000; i++) {      /* up to ~1 s */
++		if (((g.wptr - gr(0x806)) & 1023) + need < 1000) {
++			return 0;
++		}
++		IODelay(10);
++	}
++	return -1;
++}
++
++uint32_t
++sweet_gpu_fence_done(void)
++{
++	if (!g.started) {
++		return 0;
++	}
++	flush_dcache64((addr64_t)(g.res_pa + SUB_FENCE_OFF), 64, TRUE);
++	return ((volatile uint32_t *)(g.res + SUB_FENCE_OFF))[0];
++}
++
++uint32_t
++sweet_gpu_fence_last(void)
++{
++	return sub_seq;
++}
++
++static int
++submit_locked(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
++{
++	if (!g.started || gpu_hung) {
++		return EIO;
++	}
++	if (n == 0 || n > 32) {
++		return EINVAL;
++	}
++	if (ring_room(n * 4 + 16)) {
++		gpu_hung = 1;
++		gpu_present_on = 0;
++		printf("SWEET GPU: submit: the ring did not drain (rptr %u wptr %u status %08x), GPU marked hung\n",
++		    gr(0x806), g.wptr & 1023, gr(0x4f5));
++		return EIO;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		pkt7(0x3f, 3);                  /* CP_INDIRECT_BUFFER_PFE */
++		ring_put((uint32_t)ib[i]); ring_put((uint32_t)(ib[i] >> 32)); ring_put(dwords[i]);
++	}
++	uint32_t f = ++sub_seq;
++	ev(29, g.res_pa + 64, 1);               /* PC_CCU_FLUSH_COLOR_TS */
++	pkt7(0x46, 4);                          /* CP_EVENT_WRITE CACHE_FLUSH_TS: the fence */
++	ring_put(4);
++	ring_put((uint32_t)(g.res_pa + SUB_FENCE_OFF)); ring_put((uint32_t)((g.res_pa + SUB_FENCE_OFF) >> 32)); ring_put(f);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	*fence = f;
++	return 0;
++}
++
++int
++sweet_gpu_submit(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
++{
++	lck_mtx_lock(&sweet_gpu_mtx);
++	int e = submit_locked(ib, dwords, n, fence);
++	lck_mtx_unlock(&sweet_gpu_mtx);
++	return e;
++}
++
++/* until fence F has passed: 0, ETIMEDOUT after TIMEOUT_US, EIO once the GPU is hung */
++int
++sweet_gpu_wait(uint32_t f, uint64_t timeout_us)
++{
++	uint64_t t0 = mach_absolute_time();
++	uint32_t rp0 = gr(0x806);
++	for (uint32_t spin = 0;; spin++) {
++		if ((int32_t)(sweet_gpu_fence_done() - f) >= 0) {
++			return 0;
++		}
++		if (gpu_hung) {
++			return EIO;
++		}
++		uint64_t us = us_since(t0);
++		if (us >= timeout_us) {
++			if (us >= 2000000 && gr(0x806) == rp0) {
++				gpu_hung = 1;
++				gpu_present_on = 0;
++				printf("SWEET GPU: fence %u not done after %llu ms, rptr stuck at %u (status %08x): GPU marked hung\n",
++				    f, us / 1000, rp0, gr(0x4f5));
++				return EIO;
++			}
++			return ETIMEDOUT;
++		}
++		if (spin < 200) {
++			IODelay(10);
++		} else {
++			IOSleep(1);
++		}
++	}
++}
++
++int
++sweet_gpu_usable(void)
++{
++	return g.started && !gpu_hung;
++}
++
++static void
++gpu_tri_show(char *out, size_t n);
++
+ static void
+-gpu_tri(char *out, size_t n)
++gpu_tri(char *out, size_t n, int via_ib)
+ {
+ 	static uint32_t fence = 0x7a100000u, frame;
+ 	static const uint32_t vs[6] = {
+@@ -1372,6 +1506,20 @@
+ 	uint32_t col[4] = { frame & 1 ? 0x3f800000u : 0, frame & 1 ? 0 : 0x3f800000u, frame & 1 ? 0x3f800000u : 0, 0x3f800000u };
+ 	uint32_t want = frame & 1 ? 0xffff00ffu : 0xff00ff00u;
+ 	fence++;
++	if (ring_room(760)) {
++		snprintf(out, n, "tri: the ring stays busy");
++		return;
++	}
++	volatile uint32_t *ib = NULL;
++	if (via_ib) {                           /* 0269: the same commands as an indirect buffer */
++		if (!tri_ib && galloc(&tri_ib, &tri_ib_pa, PAGE_SIZE)) {
++			snprintf(out, n, "tri: out of memory");
++			return;
++		}
++		ib = (volatile uint32_t *)tri_ib;
++		ib_dst = ib;
++		ib_n = 0;
++	}
+ 	ev(0x19, 0, 0);                         /* PC_CCU_INVALIDATE_COLOR */
+ 	reg1(0xe3b0, 1);                        /* PC_POWER_CNTL */
+ 	reg1(0xe4f0, 1);                        /* VFD_POWER_CNTL */
+@@ -1419,8 +1567,18 @@
+ 	ring_put(4u | (2u << 6)); ring_put(1); ring_put(3);
+ 	pkt7(0x26, 0);
+ 	uint32_t used = g.wptr & 1023;
+-	blit_kick(fence);                       /* CCU flush, cache flush, fence, wait */
+-	int ok = ((volatile uint32_t *)g.res)[8] == fence;
++	int ok;
++	if (via_ib) {
++		uint32_t dwords = ib_n, f = 0;
++		ib_dst = NULL;
++		flush_dcache64((addr64_t)tri_ib_pa, (unsigned)PAGE_SIZE, TRUE);
++		int e = submit_locked(&tri_ib_pa, &dwords, 1, &f);
++		ok = e == 0 && sweet_gpu_wait(f, 1000000) == 0;
++		used = dwords;
++	} else {
++		blit_kick(fence);               /* CCU flush, cache flush, fence, wait */
++		ok = ((volatile uint32_t *)g.res)[8] == fence;
++	}
+ 	flush_dcache64((addr64_t)tri_rt_pa, TRI_W * TRI_W * 4, TRUE);
+ 	uint32_t hit = 0, other = 0, untouched = 0;
+ 	for (int i = 0; i < TRI_W * TRI_W; i++) {
+@@ -1432,14 +1590,43 @@
+ 			other++;
+ 		}
+ 	}
+-	snprintf(out, n, "tri: fence %s, %u pixels %08x (want ~8192), %u untouched, %u other; centre %08x row100 %08x corner %08x%s; wptr %u status %08x hwfault %08x int0 %08x",
+-	    ok ? "ok" : "MISSING", hit, want, untouched, other, rt[128 * TRI_W + 128], rt[100 * TRI_W + 128], rt[5 * TRI_W + 5],
++	snprintf(out, n, "tri%s: fence %s, %u pixels %08x (want ~8192), %u untouched, %u other; centre %08x row100 %08x corner %08x%s; wptr %u status %08x hwfault %08x int0 %08x",
++	    via_ib ? " (indirect buffer)" : "", ok ? "ok" : "MISSING", hit, want, untouched, other, rt[128 * TRI_W + 128], rt[100 * TRI_W + 128], rt[5 * TRI_W + 5],
+ 	    hit > 4000 && hit < 12000 ? " TRIANGLE DRAWN" : "", used, gr(0x4f5), gr(0x4f4), gr(0x4e1));
+ 	if (!ok) {
+ 		gpu_present_on = 0;
+ 	}
+ }
+ 
++/* 0269: the last triangle on the panel (until the next screen update covers it) */
++static void
++gpu_tri_show(char *out, size_t n)
++{
++	static uint32_t fence = 0x5b0e0000u;
++	if (!tri_rt) {
++		snprintf(out, n, "trishow: no triangle yet");
++		return;
++	}
++	const uint32_t x0 = 412, y0 = 1000;
++	fence++;
++	blit_prologue();
++	for (uint32_t y = 0; y < TRI_W; y++) {
++		uint64_t s = tri_rt_pa + (uint64_t)y * TRI_W * 4;
++		uint64_t d = FB_PA + (uint64_t)(y0 + y) * FB_PITCH + x0 * 4;
++		uint32_t dshift = (uint32_t)(d & 63);
++		uint32_t w = TRI_W * 4, p = (w + dshift + 63) & ~63u;
++		blit_one(3, s, p, w, 1, d & ~63ull, p, 0, w - 1, dshift, dshift + w - 1, 1);
++		if ((y & 7) == 7) {
++			blit_kick(fence);
++			fence++;
++			blit_prologue();
++		}
++	}
++	blit_kick(fence);
++	snprintf(out, n, "trishow: 256x256 at %u,%u, fence %s", x0, y0,
++	    ((volatile uint32_t *)g.res)[8] == fence ? "ok" : "MISSING");
++}
++
+ static void
+ gpu_write(char *out, size_t n)
+ {
+@@ -1583,6 +1770,10 @@
+ 	if (!lck_mtx_try_lock(&sweet_gpu_mtx)) {
+ 		return -1;
+ 	}
++	if (((g.wptr - gr(0x806)) & 1023) > 600) {     /* 0269: the ring is full of submissions */
++		lck_mtx_unlock(&sweet_gpu_mtx);
++		return -1;
++	}
+ 	/*
+ 	 * 0258: no cache maintenance on the panel memory: it is reserved, outside
+ 	 * the kernel's physical map (a flush by PA there stopped boots 206-209),
+@@ -1765,7 +1956,11 @@
+ 	} else if (strcmp(c, "gpu cbread") == 0 && g.started) {
+ 		gpu_cbread(out, n);
+ 	} else if (strcmp(c, "gpu tri") == 0 && g.started) {
+-		gpu_tri(out, n);
++		gpu_tri(out, n, 0);
++	} else if (strcmp(c, "gpu ibtri") == 0 && g.started) {
++		gpu_tri(out, n, 1);
++	} else if (strcmp(c, "gpu trishow") == 0 && g.started) {
++		gpu_tri_show(out, n);
+ 	} else if (strcmp(c, "gpu cs") == 0 && g.started) {
+ 		gpu_cs(out, n);
+ 	} else if (strcmp(c, "gpu irq") == 0 && g.started) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -52,6 +52,7 @@
+ extern "C" int lavender_wled_set(uint32_t level);    /* 0..0xfff */
+ extern "C" void lavender_torch_selftest(void);
+ extern "C" void sweet_camin_start(void);           /* iokit/Kernel/arm/SweetCamIn.cpp */
++extern "C" void sweet_hakios_gpu_start(void);      /* iokit/Kernel/arm/SweetGPU.cpp (0269, boot-arg sweetgpu) */
+ 
+ /*
+  * lavender (0165): Silver helpers. The loader keeps the four Silver cores
+@@ -464,6 +465,7 @@
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(accel);
++	sweet_hakios_gpu_start();       /* 0269: the GPU for programs */
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
+ 	fIntf1 = noMdp ? NULL : (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
+ 	if (fIntf1 != NULL) {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -0,0 +1,463 @@
++/*
++ * lavender 0269: the GPU for programs: an IOService named HakiosGPU and its
++ * user client, with the requests of Linux's msm DRM driver
++ * (include/uapi/drm/msm_drm.h) as hakios-metal's src/iokit_transport.cpp and
++ * include/hakios-metal/gpu.hpp (MIT) call them: each request is a struct
++ * method whose selector is the request's number, its structure in and back;
++ * a buffer's memory is the client memory of the type that is its handle.
++ *
++ * Buffers are physically contiguous and their GPU address is the physical
++ * one (the GPU SMMU context bank stays in pass-through, see
++ * bsd/dev/sweet_gpu.c), so a client can make the GPU reach any memory: only
++ * root may open the service. The CPU mapping is cached: a submission cleans
++ * the cache over every buffer it names, CPU_PREP waits for the buffer's last
++ * submission and then cleans and invalidates it.
++ *
++ * Submissions go to sweet_gpu_submit: one CP_INDIRECT_BUFFER per command
++ * buffer on the one ring, then a fence. Submit queues all share that ring.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++
++extern "C" {
++int sweet_gpu_submit(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence);
++int sweet_gpu_wait(uint32_t f, uint64_t timeout_us);
++uint32_t sweet_gpu_fence_done(void);
++int sweet_gpu_usable(void);
++void flush_dcache64(addr64_t addr, unsigned count, int phys);
++void clean_dcache64(addr64_t addr, unsigned count, int phys);
++void proc_selfname(char *buf, int size);
++int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
++void sweet_hakios_gpu_start(void);
++uint64_t mach_continuous_time(void);
++}
++
++/* the requests (msm_drm.h numbers) and their structures */
++enum {
++	kGemClose = 0x09, kGetParam = 0x40, kGemNew = 0x42, kGemInfo = 0x43, kGemCpuPrep = 0x44,
++	kGemCpuFini = 0x45, kGemSubmit = 0x46, kWaitFence = 0x47, kSubmitQueueNew = 0x4a,
++	kSubmitQueueClose = 0x4b, kHakiosSurface = 0x7e,
++};
++struct MsmTimespec { int64_t seconds, nanoseconds; };
++struct MsmParam { uint32_t pipe, param; uint64_t value; uint32_t len, pad; };
++struct MsmGemNew { uint64_t size; uint32_t flags, handle; };
++struct MsmGemInfo { uint32_t handle, info; uint64_t value; uint32_t len, pad; };
++struct MsmGemCpuPrep { uint32_t handle, op; MsmTimespec timeout; };
++struct MsmGemCpuFini { uint32_t handle; };
++struct MsmSubmitCmd { uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs; uint64_t relocs; };
++struct MsmSubmitBo { uint32_t flags, handle; uint64_t presumed; };
++struct MsmGemSubmit {
++	uint32_t flags, fence, nr_bos, nr_cmds;
++	uint64_t bos, cmds;
++	int32_t fence_fd;
++	uint32_t queueid;
++	uint64_t in_syncobjs, out_syncobjs;
++	uint32_t nr_in_syncobjs, nr_out_syncobjs, syncobj_stride, pad;
++};
++struct MsmWaitFence { uint32_t fence, flags; MsmTimespec timeout; uint32_t queueid; };
++struct MsmSubmitQueue { uint32_t flags, prio, id; };
++struct DrmGemClose { uint32_t handle, pad; };
++static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGemInfo) == 24, "msm_drm.h layout");
++static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
++static_assert(sizeof(MsmWaitFence) == 32 && sizeof(MsmGemCpuPrep) == 24, "msm_drm.h layout");
++
++#define HG_MAX_BOS      1024
++#define HG_MAX_BO_SIZE  (128ull << 20)
++#define HG_SUBMIT_BOS   256
++#define HG_SUBMIT_CMDS  32
++
++class HakiosGPU : public IOService {
++	OSDeclareDefaultStructors(HakiosGPU);
++};
++OSDefineMetaClassAndStructors(HakiosGPU, IOService);
++
++class HakiosGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(HakiosGPUUserClient);
++
++	struct Bo {
++		IOBufferMemoryDescriptor *md;
++		uint64_t pa, size;
++		uint32_t lastFence;
++	};
++	Bo       *fBos;
++	IOLock   *fLock;
++	uint32_t  fQueues;
++	char      fName[32];
++
++	Bo *bo(uint32_t handle);
++	IOReturn waitDeadline(uint32_t fence, const MsmTimespec &t);
++	IOReturn gemNew(MsmGemNew *a);
++	IOReturn gemClose(uint32_t handle);
++	IOReturn submit(MsmGemSubmit *a);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(HakiosGPUUserClient, IOUserClient);
++
++static IOReturn
++hg_err(int e)
++{
++	switch (e) {
++	case 0: return kIOReturnSuccess;
++	case ENOMEM: return kIOReturnNoMemory;
++	case EINVAL: return kIOReturnBadArgument;
++	case ETIMEDOUT: return kIOReturnTimeout;
++	case EBUSY: return kIOReturnBusy;
++	case ENOENT: return kIOReturnNotFound;
++	case ENOSYS: return kIOReturnUnsupported;
++	default: return kIOReturnIOError;
++	}
++}
++
++static int64_t
++hg_now_ns(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
++	return (int64_t)ns;
++}
++
++bool
++HakiosGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	proc_selfname(fName, sizeof(fName));
++	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++		IOLog("SWEET HGPU: %s is not root: refused (GPU addresses are physical)\n", fName);
++		return false;
++	}
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fBos = IONew(Bo, HG_MAX_BOS);
++	fLock = IOLockAlloc();
++	if (fBos == NULL || fLock == NULL) {
++		return false;
++	}
++	bzero(fBos, sizeof(Bo) * HG_MAX_BOS);
++	IOLog("SWEET HGPU: %s opens the GPU\n", fName);
++	return true;
++}
++
++HakiosGPUUserClient::Bo *
++HakiosGPUUserClient::bo(uint32_t handle)
++{
++	if (handle == 0 || handle > HG_MAX_BOS || fBos[handle - 1].md == NULL) {
++		return NULL;
++	}
++	return &fBos[handle - 1];
++}
++
++IOReturn
++HakiosGPUUserClient::waitDeadline(uint32_t fence, const MsmTimespec &t)
++{
++	if (fence == 0 || (int32_t)(sweet_gpu_fence_done() - fence) >= 0) {
++		return kIOReturnSuccess;
++	}
++	int64_t left = t.seconds * 1000000000ll + t.nanoseconds - hg_now_ns();
++	return hg_err(sweet_gpu_wait(fence, left > 0 ? (uint64_t)left / 1000 : 0));
++}
++
++IOReturn
++HakiosGPUUserClient::gemNew(MsmGemNew *a)
++{
++	uint64_t size = (a->size + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
++	if (size == 0 || size > HG_MAX_BO_SIZE) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	uint32_t i;
++	for (i = 0; i < HG_MAX_BOS && fBos[i].md != NULL; i++) {
++	}
++	if (i == HG_MAX_BOS) {
++		IOLockUnlock(fLock);
++		return kIOReturnNoResources;
++	}
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0x0000000ffffff000ull);
++	if (md == NULL) {
++		IOLockUnlock(fLock);
++		return kIOReturnNoMemory;
++	}
++	bzero(md->getBytesNoCopy(), (size_t)size);
++	uint64_t pa = md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	flush_dcache64((addr64_t)pa, (unsigned)size, TRUE);
++	fBos[i].md = md;
++	fBos[i].pa = pa;
++	fBos[i].size = size;
++	fBos[i].lastFence = 0;
++	IOLockUnlock(fLock);
++	a->handle = i + 1;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::gemClose(uint32_t handle)
++{
++	IOLockLock(fLock);
++	Bo *b = bo(handle);
++	if (b == NULL) {
++		IOLockUnlock(fLock);
++		return kIOReturnBadArgument;
++	}
++	uint32_t f = b->lastFence;
++	IOBufferMemoryDescriptor *md = b->md;
++	b->md = NULL;
++	IOLockUnlock(fLock);
++	if (f != 0 && sweet_gpu_wait(f, 2000000) != 0) {
++		/* the GPU may still write it: keep the memory rather than hand it back */
++		IOLog("SWEET HGPU: %s closes a buffer of a submission still running (fence %u): kept\n", fName, f);
++		return kIOReturnSuccess;
++	}
++	md->release();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::submit(MsmGemSubmit *a)
++{
++	if (a->nr_cmds == 0 || a->nr_cmds > HG_SUBMIT_CMDS || a->nr_bos > HG_SUBMIT_BOS) {
++		return kIOReturnBadArgument;
++	}
++	MsmSubmitBo *bos = IONew(MsmSubmitBo, HG_SUBMIT_BOS);
++	MsmSubmitCmd cmds[HG_SUBMIT_CMDS];
++	if (bos == NULL) {
++		return kIOReturnNoMemory;
++	}
++	IOReturn ret = kIOReturnSuccess;
++	if ((a->nr_bos && copyin((user_addr_t)a->bos, bos, a->nr_bos * sizeof(MsmSubmitBo))) ||
++	    copyin((user_addr_t)a->cmds, cmds, a->nr_cmds * sizeof(MsmSubmitCmd))) {
++		IODelete(bos, MsmSubmitBo, HG_SUBMIT_BOS);
++		return kIOReturnBadArgument;
++	}
++	uint64_t ib[HG_SUBMIT_CMDS];
++	uint32_t dw[HG_SUBMIT_CMDS];
++	IOLockLock(fLock);
++	for (uint32_t i = 0; i < a->nr_bos && ret == kIOReturnSuccess; i++) {
++		Bo *b = bo(bos[i].handle);
++		if (b == NULL) {
++			ret = kIOReturnBadArgument;
++		}
++	}
++	for (uint32_t i = 0; i < a->nr_cmds && ret == kIOReturnSuccess; i++) {
++		Bo *b = cmds[i].submit_idx < a->nr_bos ? bo(bos[cmds[i].submit_idx].handle) : NULL;
++		if (b == NULL || cmds[i].nr_relocs != 0 || (cmds[i].size & 3) || cmds[i].size == 0 ||
++		    (uint64_t)cmds[i].submit_offset + cmds[i].size > b->size || (cmds[i].submit_offset & 3)) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		ib[i] = b->pa + cmds[i].submit_offset;
++		dw[i] = cmds[i].size / 4;
++	}
++	if (ret == kIOReturnSuccess) {
++		/* the CPU's writes, out to memory for the GPU */
++		for (uint32_t i = 0; i < a->nr_bos; i++) {
++			Bo *b = bo(bos[i].handle);
++			clean_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
++		}
++		uint32_t f = 0;
++		ret = hg_err(sweet_gpu_submit(ib, dw, a->nr_cmds, &f));
++		if (ret == kIOReturnSuccess) {
++			for (uint32_t i = 0; i < a->nr_bos; i++) {
++				bo(bos[i].handle)->lastFence = f;
++			}
++			a->fence = f;
++			a->fence_fd = -1;
++		}
++	}
++	IOLockUnlock(fLock);
++	IODelete(bos, MsmSubmitBo, HG_SUBMIT_BOS);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	union {
++		MsmParam param; MsmGemNew gemNew; MsmGemInfo info; MsmGemCpuPrep prep; MsmGemCpuFini fini;
++		MsmGemSubmit submit; MsmWaitFence wait; MsmSubmitQueue queue; DrmGemClose close;
++		uint8_t bytes[128];
++	} u;
++	uint32_t size = args->structureInputSize;
++	if (args->structureInput == NULL || size > sizeof(u) || args->structureOutput == NULL ||
++	    args->structureOutputSize < size) {
++		return kIOReturnBadArgument;
++	}
++	bcopy(args->structureInput, &u, size);
++#define NEED(t) do { if (size != sizeof(t)) return kIOReturnBadArgument; } while (0)
++	IOReturn ret = kIOReturnSuccess;
++	if (!sweet_gpu_usable() && selector != kGetParam && selector != kGemClose) {
++		return kIOReturnNotReady;
++	}
++	switch (selector) {
++	case kGetParam:
++		NEED(MsmParam);
++		switch (u.param.param) {
++		case 1: u.param.value = 512; break;                     /* GPU_ID */
++		case 2: u.param.value = 0x40000; break;                 /* GMEM_SIZE: 256 KiB */
++		case 3: u.param.value = 0x05010200; break;              /* CHIP_ID (dt qcom,chipid) */
++		case 4: u.param.value = 200000000; break;               /* MAX_FREQ: the 0254 clock */
++		case 5: u.param.value = mach_absolute_time(); break;    /* TIMESTAMP: the 19.2 MHz counter */
++		case 6: u.param.value = 0x100000; break;                /* GMEM_BASE */
++		case 7: u.param.value = 1; break;                       /* PRIORITIES */
++		case 8: u.param.value = 0; break;                       /* PP_PGTABLE: none */
++		case 9: u.param.value = sweet_gpu_usable() ? 0 : 1; break;      /* FAULTS */
++		case 10: u.param.value = 0; break;                      /* SUSPENDS */
++		case 0x10: u.param.value = 14; break;                   /* HIGHEST_BANK_BIT */
++		default: ret = kIOReturnBadArgument; break;
++		}
++		break;
++	case kGemNew:
++		NEED(MsmGemNew);
++		ret = gemNew(&u.gemNew);
++		break;
++	case kGemInfo: {
++		NEED(MsmGemInfo);
++		IOLockLock(fLock);
++		Bo *b = bo(u.info.handle);
++		if (b == NULL) {
++			ret = kIOReturnBadArgument;
++		} else if (u.info.info == 0) {
++			u.info.value = u.info.handle;           /* GET_OFFSET: the client memory type to map */
++		} else if (u.info.info == 1) {
++			u.info.value = b->pa;                   /* GET_IOVA */
++		} else {
++			ret = kIOReturnBadArgument;
++		}
++		IOLockUnlock(fLock);
++		break;
++	}
++	case kGemCpuPrep: {
++		NEED(MsmGemCpuPrep);
++		IOLockLock(fLock);
++		Bo *b = bo(u.prep.handle);
++		uint32_t f = b ? b->lastFence : 0;
++		uint64_t pa = b ? b->pa : 0, sz = b ? b->size : 0;
++		IOLockUnlock(fLock);
++		if (b == NULL) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		ret = waitDeadline(f, u.prep.timeout);
++		if (ret == kIOReturnSuccess) {
++			flush_dcache64((addr64_t)pa, (unsigned)sz, TRUE);       /* what the GPU wrote, to the CPU */
++		}
++		break;
++	}
++	case kGemCpuFini:
++		NEED(MsmGemCpuFini);
++		break;
++	case kGemSubmit:
++		NEED(MsmGemSubmit);
++		ret = submit(&u.submit);
++		break;
++	case kWaitFence:
++		NEED(MsmWaitFence);
++		ret = waitDeadline(u.wait.fence, u.wait.timeout);
++		break;
++	case kSubmitQueueNew:
++		NEED(MsmSubmitQueue);
++		u.queue.id = ++fQueues;
++		break;
++	case kSubmitQueueClose:
++		break;
++	case kGemClose:
++		NEED(DrmGemClose);
++		ret = gemClose(u.close.handle);
++		break;
++	default:
++		/* kHakiosSurface (an IOSurface as a buffer) is not here yet */
++		ret = kIOReturnUnsupported;
++		break;
++	}
++#undef NEED
++	if (ret == kIOReturnSuccess) {
++		bcopy(&u, args->structureOutput, size);
++		args->structureOutputSize = size;
++	}
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	IOLockLock(fLock);
++	Bo *b = bo(type);
++	if (b == NULL) {
++		IOLockUnlock(fLock);
++		return kIOReturnBadArgument;
++	}
++	b->md->retain();
++	*memory = b->md;
++	*options = 0;
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::clientClose(void)
++{
++	uint32_t n = 0;
++	for (uint32_t h = 1; fBos != NULL && h <= HG_MAX_BOS; h++) {
++		if (fBos[h - 1].md != NULL) {
++			(void)gemClose(h);
++			n++;
++		}
++	}
++	IOLog("SWEET HGPU: %s closes the GPU (%u buffers freed)\n", fName, n);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++HakiosGPUUserClient::free(void)
++{
++	if (fBos != NULL) {
++		IODelete(fBos, Bo, HG_MAX_BOS);
++		fBos = NULL;
++	}
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++void
++sweet_hakios_gpu_start(void)
++{
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("sweetgpu", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	HakiosGPU *gpu = OSTypeAlloc(HakiosGPU);
++	IOService *root = IOService::getResourceService();
++	if (gpu == NULL || !gpu->init() || root == NULL) {
++		OSSafeReleaseNULL(gpu);
++		return;
++	}
++	gpu->setProperty(kIOUserClientClassKey, "HakiosGPUUserClient");
++	gpu->setProperty("chip-id", 0x05010200ull, 32);
++	gpu->setName("HakiosGPU");
++	if (gpu->attach(root)) {
++		gpu->registerService();
++		IOLog("SWEET HGPU: HakiosGPU published (msm requests, physical GPU addresses, root only)\n");
++	}
++	gpu->release();
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/conf/files b/iokit/conf/files
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -165,2 +165,3 @@
+ iokit/Kernel/arm/SweetWlanController.cpp		optional iokitcpp
+ iokit/Kernel/arm/SweetCamIn.cpp			optional iokitcpp
++iokit/Kernel/arm/SweetGPU.cpp			optional iokitcpp
