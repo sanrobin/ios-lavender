@@ -70,7 +70,7 @@ st = cmd('gpu status')
 if 'started 0' in st or 'powered 1 started' in st:
     steps = ('gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu zap', 'gpu unsecure', 'gpu scratch', 'gpu write', 'gpu blit', 'gpu savefw', 'gpu status')
 else:
-    steps = ('gpu blit', 'gpu status')
+    steps = ('gpu blit', 'gpu bench', 'gpu clock 200', 'gpu bench', 'gpu blit', 'gpu clock 300', 'gpu bench', 'gpu blit', 'gpu status')
 for c in steps:
     print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
     cmd(c)
