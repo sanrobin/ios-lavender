@@ -1,0 +1,287 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0268: first GPU draw, one triangle in bypass mode
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1175,6 +1175,271 @@
+ 	}
+ }
+ 
++/*
++ * 0268: the first draw. One triangle into a 256x256 RGBA8 buffer in
++ * bypass (sysmem) mode, with the register state of Mesa's a5xx driver
++ * (fd5_emit_restore, fd5_emit_sysmem_prep, fd5_program_emit,
++ * fd5_emit_state; MIT), generated from the register database into
++ * tri_state below. The vertex shader passes the fetched position
++ * (r0.xyzw, from VFD) straight out; the fragment shader writes c0.
++ */
++static const uint32_t tri_state[] = {
++	0x0e78a, 1, 0xfffff, /* HLSQ_UPDATE_CNTL */
++	0x0e38c, 1, 0xffffffff, /* PC_RESTART_INDEX */
++	0x0e388, 1, 0x12, /* PC_RASTER_CNTL: fill triangles front and back */
++	0x0e099, 1, 0x0, /* GRAS_SU_CONSERVATIVE_RAS_CNTL */
++	0x0e0a4, 1, 0x0, /* GRAS_SC_SCREEN_SCISSOR_CNTL */
++	0x0e58a, 1, 0x0, /* SP_VS_CONFIG_MAX_CONST */
++	0x0e58b, 1, 0x0, /* SP_FS_CONFIG_MAX_CONST */
++	0x00cc6, 1, 0x42, /* RB_MODE_CNTL */
++	0x00cc4, 1, 0x100200, /* RB_DBG_ECO_CNTL (a512: dp2 clock gating off) */
++	0x00e42, 1, 0x0, /* VFD_MODE_CNTL */
++	0x00d02, 1, 0x1f, /* PC_MODE_CNTL */
++	0x00ec2, 1, 0xc, /* SP_MODE_CNTL (as the blit) */
++	0x00ec0, 1, 0x800, /* SP_DBG_ECO_CNTL */
++	0x00f02, 1, 0x4c4, /* TPL1_MODE_CNTL */
++	0x00e00, 2, 0x80, 0x0, /* HLSQ_TIMEOUT_THRESHOLD_0/1 */
++	0x00e60, 1, 0x800400, /* VPC_DBG_ECO_CNTL: ALLFLATOPTDIS, LMLOADKILLDIS (a512) */
++	0x00e06, 1, 0x2, /* HLSQ_MODE_CNTL (as the blit) */
++	0x00e62, 1, 0x0, /* VPC_MODE_CNTL */
++	0x0e0a1, 1, 0x0, /* GRAS_SC_BIN_CNTL */
++	0x0e2a0, 1, 0xff, /* VPC_FS_PRIMITIVEID_CNTL */
++	0x0e38e, 1, 0x0, /* PC_GS_PARAM */
++	0x0e38f, 1, 0x0, /* PC_HS_PARAM */
++	0x0e764, 1, 0x0, /* TPL1_TP_FS_ROTATION_CNTL */
++	0x0e004, 1, 0x0, /* GRAS_CL_ARRAY_SIZE */
++	0x0e093, 1, 0x0, /* GRAS_SU_LAYERED */
++	0x0e2a1, 1, 0x0, /* VPC_SO_BUF_CNTL */
++	0x0e38d, 1, 0x0, /* PC_GS_LAYERED */
++	0x0e600, 1, 0x0, /* SP_HS_CTRL_REG0 */
++	0x0e640, 1, 0x0, /* SP_GS_CTRL_REG0 */
++	0x0e700, 4, 0x0, 0x0, 0x0, 0x0, /* TPL1_VS/HS/DS/GS_TEX_COUNT */
++	0x0e750, 2, 0x0, 0x0, /* TPL1_FS/CS_TEX_COUNT */
++	0x0e21c, 1, 0x0, /* RB_CLEAR_CNTL */
++	0x0e141, 1, 0x0, /* RB_RENDER_CNTL: 3D (the 2D blit sets 0x8) */
++	0x0e0ea, 2, 0x0, 0xff00ff, /* GRAS_SC_WINDOW_SCISSOR_TL/BR */
++	0x0e211, 2, 0x0, 0xff00ff, /* RB_RESOLVE_CNTL_1/2 */
++	0x0e1d0, 1, 0x0, /* RB_WINDOW_OFFSET */
++	0x0e2a2, 1, 0x0, /* VPC_SO_OVERRIDE */
++	0x0e1b2, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_DEPTH_BUFFER_*: DEPTH5_NONE */
++	0x0e098, 1, 0x0, /* GRAS_SU_DEPTH_BUFFER_INFO */
++	0x0e240, 3, 0x0, 0x0, 0x0, /* RB_DEPTH_FLAG_BUFFER_* */
++	0x0e1c1, 1, 0x0, /* RB_STENCIL_INFO */
++	0x0e152, 5, 0x30, 0x10, 0x1000, 0, 0, /* RB_MRT[0] INFO RGBA8 linear, PITCH, ARRAY_PITCH, BASE (patched) */
++	0x0e5d3, 1, 0x30, /* SP_FS_MRT_REG[0] */
++	0x0e243, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[0] */
++	0x0e159, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_MRT[1] off */
++	0x0e5d4, 1, 0x0, /* SP_FS_MRT_REG[1] */
++	0x0e247, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[1] */
++	0x0e160, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_MRT[2] off */
++	0x0e5d5, 1, 0x0, /* SP_FS_MRT_REG[2] */
++	0x0e24b, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[2] */
++	0x0e167, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_MRT[3] off */
++	0x0e5d6, 1, 0x0, /* SP_FS_MRT_REG[3] */
++	0x0e24f, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[3] */
++	0x0e16e, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_MRT[4] off */
++	0x0e5d7, 1, 0x0, /* SP_FS_MRT_REG[4] */
++	0x0e253, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[4] */
++	0x0e175, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_MRT[5] off */
++	0x0e5d8, 1, 0x0, /* SP_FS_MRT_REG[5] */
++	0x0e257, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[5] */
++	0x0e17c, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_MRT[6] off */
++	0x0e5d9, 1, 0x0, /* SP_FS_MRT_REG[6] */
++	0x0e25b, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[6] */
++	0x0e183, 5, 0x0, 0x0, 0x0, 0x0, 0x0, /* RB_MRT[7] off */
++	0x0e5da, 1, 0x0, /* SP_FS_MRT_REG[7] */
++	0x0e25f, 4, 0x0, 0x0, 0x0, 0x0, /* RB_MRT_FLAG_BUFFER[7] */
++	0x0e704, 2, 0x0, 0x4, /* TPL1 MSAA: one sample */
++	0x0e142, 2, 0x0, 0x4, /* RB MSAA: one sample */
++	0x0e0a2, 2, 0x0, 0x4, /* GRAS MSAA: one sample */
++	0x0e78b, 5, 0x1, 0x3f03, 0x3f04, 0x3f04, 0x3f04, /* HLSQ_VS/FS/HS/DS/GS_CONFIG */
++	0x0e790, 1, 0x0, /* HLSQ_CS_CONFIG */
++	0x0e791, 5, 0x2, 0x2, 0x0, 0x0, 0x0, /* HLSQ_VS/FS/HS/DS/GS_CNTL */
++	0x0e584, 5, 0x1, 0x3f03, 0x3f04, 0x3f04, 0x3f04, /* SP_VS/FS/HS/DS/GS_CONFIG */
++	0x0e589, 1, 0x0, /* SP_CS_CONFIG */
++	0x0e7c3, 2, 0x0, 0x1, /* HLSQ_VS_CONSTLEN/INSTRLEN */
++	0x0e7d7, 2, 0x1, 0x1, /* HLSQ_FS_CONSTLEN/INSTRLEN */
++	0x0e7c8, 2, 0x0, 0x0, /* HLSQ_HS_CONSTLEN/INSTRLEN */
++	0x0e7cd, 2, 0x0, 0x0, /* HLSQ_DS_CONSTLEN/INSTRLEN */
++	0x0e7d2, 2, 0x0, 0x0, /* HLSQ_GS_CONSTLEN/INSTRLEN */
++	0x0e7dc, 2, 0x0, 0x0, /* HLSQ_CS_CONSTLEN/INSTRLEN */
++	0x0e590, 1, 0x406, /* SP_VS_CTRL_REG0 */
++	0x0e294, 4, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, /* VPC_VAR_DISABLE: no varyings */
++	0x0e593, 1, 0xf00, /* SP_VS_OUT_REG[0]: position = r0.xyzw */
++	0x0e5a3, 1, 0x0, /* SP_VS_VPC_DST_REG[0]: position at loc 0 */
++	0x0e5ac, 2, 0, 0, /* SP_VS_OBJ_START (patched) */
++	0x0e385, 1, 0x0, /* PC_PRIM_VTX_CNTL */
++	0x0e592, 1, 0x1, /* SP_PRIMITIVE_CNTL */
++	0x0e280, 1, 0x10004, /* VPC_CNTL_0 */
++	0x0e5c3, 2, 0, 0, /* SP_FS_OBJ_START (patched) */
++	0x0e784, 5, 0x880, 0x3f, 0xfcfcfcfc, 0xfcfcfcfc, 0xfcfcfcfc, /* HLSQ_CONTROL_0..4: no sysvals */
++	0x0e5c0, 1, 0x40406, /* SP_FS_CTRL_REG0 */
++	0x0e78a, 1, 0x20fffff, /* HLSQ_UPDATE_CNTL */
++	0x0e298, 1, 0xffff, /* VPC_GS_SIV_CNTL */
++	0x0e580, 1, 0x10, /* SP_SP_CNTL */
++	0x0e005, 1, 0x0, /* GRAS_CNTL */
++	0x0e144, 2, 0x0, 0x0, /* RB_RENDER_CONTROL0/1 */
++	0x0e5cb, 8, 0x0, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, /* SP_FS_OUTPUT_REG[0..7]: colour = r0 */
++	0x0e29d, 1, 0xff00, /* VPC_PACK */
++	0x0e282, 8, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, /* VPC_VARYING_INTERP_MODE */
++	0x0e28a, 8, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, /* VPC_VARYING_PS_REPL_MODE */
++	0x0e401, 5, 0xfcfcfc, 0xfcfc, 0xfcfc, 0xfc, 0x0, /* VFD_CONTROL_1..5 */
++	0x0e147, 1, 0xf, /* RB_RENDER_COMPONENTS */
++	0x0e1a8, 1, 0x0, /* RB_ALPHA_CONTROL */
++	0x0e1c0, 1, 0x0, /* RB_STENCIL_CONTROL */
++	0x0e100, 1, 0x0, /* GRAS_LRZ_CNTL */
++	0x0e1c6, 2, 0x0, 0x0, /* RB_STENCILREFMASK/BF */
++	0x0e1b1, 1, 0x0, /* RB_DEPTH_CNTL */
++	0x0e1b0, 1, 0x0, /* RB_DEPTH_PLANE_CNTL */
++	0x0e094, 1, 0x0, /* GRAS_SU_DEPTH_PLANE_CNTL */
++	0x0e0aa, 2, 0x0, 0xff00ff, /* GRAS_SC_SCREEN_SCISSOR */
++	0x0e010, 6, 0x43000000, 0x43000000, 0x43000000, 0x43000000, 0x0, 0x3f800000, /* GRAS_CL_VPORT_X/Y/Z OFFSET/SCALE */
++	0x0e0ca, 2, 0x0, 0xff00ff, /* GRAS_SC_VIEWPORT_SCISSOR */
++	0x0e070, 2, 0x0, 0x3f800000, /* GRAS_CL_VIEWPORT_ZCLAMP */
++	0x0e200, 2, 0x0, 0x3f800000, /* RB_VIEWPORT_ZCLAMP */
++	0x0e090, 1, 0x10, /* GRAS_SU_CNTL: no culling */
++	0x0e384, 1, 0x4, /* PC_PRIMITIVE_CNTL */
++	0x0e000, 1, 0x0, /* GRAS_CL_CNTL */
++	0x0e006, 1, 0x0, /* GRAS_CL_GUARDBAND_CLIP_ADJ */
++	0x0e146, 1, 0x1, /* RB_FS_OUTPUT_CNTL */
++	0x0e5ca, 1, 0x1f9f81, /* SP_FS_OUTPUT_CNTL */
++	0x0e150, 1, 0x7e0, /* RB_MRT_CONTROL[0]: copy, RGBA */
++	0x0e151, 1, 0x0, /* RB_MRT_BLEND_CONTROL[0] */
++	0x0e5c9, 1, 0x0, /* SP_BLEND_CNTL */
++	0x0e1a9, 1, 0xffff0000, /* RB_BLEND_CNTL */
++	0x0e700, 1, 0x0, /* TPL1_VS_TEX_COUNT */
++	0x0e750, 1, 0x0, /* TPL1_FS_TEX_COUNT */
++	0x0e40a, 4, 0, 0, 0x30, 0x10, /* VFD_FETCH[0] BASE (patched), SIZE, STRIDE */
++	0x0e48a, 2, 0xc8200000, 0x1, /* VFD_DECODE[0] RGBA32F, STEP_RATE */
++	0x0e4ca, 1, 0xf, /* VFD_DEST_CNTL[0] -> r0 */
++	0x0e400, 1, 0x1, /* VFD_CONTROL_0 */
++	0x0e408, 2, 0x0, 0x0, /* VFD_INDEX_OFFSET, VFD_INSTANCE_START_OFFSET */
++};
++#define TRI_RT_AT 141     /* index of the address low word in tri_state */
++#define TRI_VS_AT 344     /* index of the address low word in tri_state */
++#define TRI_FS_AT 357     /* index of the address low word in tri_state */
++#define TRI_VB_AT 512     /* index of the address low word in tri_state */
++/* 130 entries, 530 dwords */
++
++static vm_offset_t tri_rt, tri_mem;
++static uint64_t tri_rt_pa, tri_mem_pa;
++#define TRI_W 256
++
++static void
++gpu_tri(char *out, size_t n)
++{
++	static uint32_t fence = 0x7a100000u, frame;
++	static const uint32_t vs[6] = {
++		0x00000000, 0x00000000,         /* nop */
++		0x00000000, 0x00000000,         /* nop */
++		0x00000000, 0x03000000,         /* end */
++	};
++	static const uint32_t fs[12] = {
++		0x00000000, 0x20244000,         /* mov.f32f32 r0.x, c0.x */
++		0x00000001, 0x20244001,         /* mov.f32f32 r0.y, c0.y */
++		0x00000002, 0x20244002,         /* mov.f32f32 r0.z, c0.z */
++		0x00000003, 0x20244003,         /* mov.f32f32 r0.w, c0.w */
++		0x00000000, 0x00000500,         /* (rpt5)nop */
++		0x00000000, 0x03000000,         /* end */
++	};
++	/* x, y, z, w; clip space, the viewport maps -1..1 to 0..256 */
++	static const uint32_t vtx[12] = {
++		0xbf000000, 0xbf000000, 0, 0x3f800000,  /* (-0.5, -0.5) */
++		0x3f000000, 0xbf000000, 0, 0x3f800000,  /* ( 0.5, -0.5) */
++		0x00000000, 0x3f000000, 0, 0x3f800000,  /* ( 0.0,  0.5) */
++	};
++	if (!tri_rt && (galloc(&tri_rt, &tri_rt_pa, TRI_W * TRI_W * 4) || galloc(&tri_mem, &tri_mem_pa, PAGE_SIZE))) {
++		snprintf(out, n, "tri: out of memory");
++		tri_rt = 0;
++		return;
++	}
++	volatile uint32_t *m = (volatile uint32_t *)tri_mem;
++	for (int i = 0; i < 64; i++) {                  /* VS at +0, FS at +0x100: one unit each */
++		m[i] = i < 6 ? vs[i] : 0;
++		m[64 + i] = i < 12 ? fs[i] : 0;
++	}
++	for (int i = 0; i < 12; i++) {                  /* vertices at +0x200 */
++		m[128 + i] = vtx[i];
++	}
++	uint32_t *rt = (uint32_t *)tri_rt;
++	for (int i = 0; i < TRI_W * TRI_W; i++) {
++		rt[i] = 0x11223344;
++	}
++	flush_dcache64((addr64_t)tri_mem_pa, (unsigned)PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)tri_rt_pa, TRI_W * TRI_W * 4, TRUE);
++	frame++;
++	/* colour: magenta, then green on the next call (R, G, B, A floats) */
++	uint32_t col[4] = { frame & 1 ? 0x3f800000u : 0, frame & 1 ? 0 : 0x3f800000u, frame & 1 ? 0x3f800000u : 0, 0x3f800000u };
++	uint32_t want = frame & 1 ? 0xffff00ffu : 0xff00ff00u;
++	fence++;
++	ev(0x19, 0, 0);                         /* PC_CCU_INVALIDATE_COLOR */
++	reg1(0xe3b0, 1);                        /* PC_POWER_CNTL */
++	reg1(0xe4f0, 1);                        /* VFD_POWER_CNTL */
++	pkt7(0x26, 0);                          /* CP_WAIT_FOR_IDLE */
++	reg1(0x0cc7, 64u << 21);                /* RB_CCU_CNTL: bypass */
++	reg1(0xe140, 1u << 17);                 /* RB_CNTL: BYPASS */
++	pkt7(0x6c, 5);                          /* CP_SET_RENDER_MODE BYPASS */
++	ring_put(1); ring_put(0); ring_put(0); ring_put(0); ring_put(0);
++	pkt7(100, 1); ring_put(1);              /* CP_SET_VISIBILITY_OVERRIDE */
++	for (unsigned i = 0; i < sizeof(tri_state) / sizeof(tri_state[0]);) {
++		uint32_t reg = tri_state[i], cnt = tri_state[i + 1];
++		pkt4(reg, cnt);
++		for (uint32_t j = 0; j < cnt; j++) {
++			uint32_t at = i + 2 + j;
++			uint64_t a = at == TRI_RT_AT || at == TRI_RT_AT + 1 ? tri_rt_pa :
++			    at == TRI_VS_AT || at == TRI_VS_AT + 1 ? tri_mem_pa :
++			    at == TRI_FS_AT || at == TRI_FS_AT + 1 ? tri_mem_pa + 0x100 :
++			    at == TRI_VB_AT || at == TRI_VB_AT + 1 ? tri_mem_pa + 0x200 : 0;
++			if (at == TRI_RT_AT || at == TRI_VS_AT || at == TRI_FS_AT || at == TRI_VB_AT) {
++				ring_put((uint32_t)a);
++			} else if (at == TRI_RT_AT + 1 || at == TRI_VS_AT + 1 || at == TRI_FS_AT + 1 || at == TRI_VB_AT + 1) {
++				ring_put((uint32_t)(a >> 32));
++			} else {
++				ring_put(tri_state[at]);
++			}
++		}
++		i += 2 + cnt;
++	}
++	pkt7(48, 3 + 32);                       /* CP_LOAD_STATE4: VS program, direct, 1 unit */
++	ring_put((8u << 18) | (1u << 22)); ring_put(0); ring_put(0);
++	for (int i = 0; i < 32; i++) {
++		ring_put(m[i]);
++	}
++	pkt7(48, 3 + 32);                       /* CP_LOAD_STATE4: FS program */
++	ring_put((12u << 18) | (1u << 22)); ring_put(0); ring_put(0);
++	for (int i = 0; i < 32; i++) {
++		ring_put(m[64 + i]);
++	}
++	pkt7(48, 3 + 4);                        /* CP_LOAD_STATE4: FS constants c0 */
++	ring_put((12u << 18) | (1u << 22)); ring_put(1); ring_put(0);
++	for (int i = 0; i < 4; i++) {
++		ring_put(col[i]);
++	}
++	pkt7(56, 3);                            /* CP_DRAW_INDX_OFFSET: triangle list, auto index */
++	ring_put(4u | (2u << 6)); ring_put(1); ring_put(3);
++	pkt7(0x26, 0);
++	uint32_t used = g.wptr & 1023;
++	blit_kick(fence);                       /* CCU flush, cache flush, fence, wait */
++	int ok = ((volatile uint32_t *)g.res)[8] == fence;
++	flush_dcache64((addr64_t)tri_rt_pa, TRI_W * TRI_W * 4, TRUE);
++	uint32_t hit = 0, other = 0, untouched = 0;
++	for (int i = 0; i < TRI_W * TRI_W; i++) {
++		if (rt[i] == want) {
++			hit++;
++		} else if (rt[i] == 0x11223344) {
++			untouched++;
++		} else {
++			other++;
++		}
++	}
++	snprintf(out, n, "tri: fence %s, %u pixels %08x (want ~8192), %u untouched, %u other; centre %08x row100 %08x corner %08x%s; wptr %u status %08x hwfault %08x int0 %08x",
++	    ok ? "ok" : "MISSING", hit, want, untouched, other, rt[128 * TRI_W + 128], rt[100 * TRI_W + 128], rt[5 * TRI_W + 5],
++	    hit > 4000 && hit < 12000 ? " TRIANGLE DRAWN" : "", used, gr(0x4f5), gr(0x4f4), gr(0x4e1));
++	if (!ok) {
++		gpu_present_on = 0;
++	}
++}
++
+ static void
+ gpu_write(char *out, size_t n)
+ {
+@@ -1499,6 +1764,8 @@
+ 		gpu_cbwrite(out, n);
+ 	} else if (strcmp(c, "gpu cbread") == 0 && g.started) {
+ 		gpu_cbread(out, n);
++	} else if (strcmp(c, "gpu tri") == 0 && g.started) {
++		gpu_tri(out, n);
+ 	} else if (strcmp(c, "gpu cs") == 0 && g.started) {
+ 		gpu_cs(out, n);
+ 	} else if (strcmp(c, "gpu irq") == 0 && g.started) {
