@@ -1,0 +1,141 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0250: GPU zap shader through TrustZone PAS 13, CP_SET_SECURE_MODE 0
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1072,7 +1072,7 @@
+ static int
+ adsp_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
+ {
+-	if (region == 2 || region == 3) {
++	if (region >= 2 && region <= 5) {      /* 0250: 4/5 = the GPU zap shader */
+ 		return sweet_gpu_fw_write(region, off, p, len);
+ 	}
+ 	if (adsp.mdt == 0 || adsp.va == 0) {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -180,9 +180,9 @@
+ #define SMMU_CB0        0x8000u         /* IDR1: 4 KiB pages, NUMPAGENDXB 2 -> 8 pages before the CBs */
+ 
+ static struct {
+-	vm_offset_t fw[2], pt, ring, res;       /* kernel addresses */
+-	uint64_t    fw_pa[2], pt_pa, ring_pa, res_pa;
+-	uint32_t    fw_len[2];
++	vm_offset_t fw[4], pt, ring, res;       /* kernel addresses; fw: pm4, pfp, zap mdt, zap segment (0250) */
++	uint64_t    fw_pa[4], pt_pa, ring_pa, res_pa;
++	uint32_t    fw_len[4];
+ 	uint32_t    wptr, runs;
+ 	int         powered, started;
+ } g;
+@@ -241,7 +241,7 @@
+ int
+ sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
+ {
+-	if (region < 2 || region > 3) {
++	if (region < 2 || region > 5) {        /* 0250: 4 zap .mdt, 5 zap segment (.b02) */
+ 		return EINVAL;
+ 	}
+ 	int i = (int)region - 2;
+@@ -255,6 +255,84 @@
+ 	return 0;
+ }
+ 
++/*
++ * 0250: the zap shader through TrustZone PAS, as Linux's subsys-pil-tz for
++ * qcom,kgsl-hyp (pas-id 13, a512_zap): PAS_INIT_IMAGE(13, metadata) ->
++ * PAS_MEM_SETUP(13, region) -> the one loadable segment (phdr 2, pa 0x5000,
++ * 0x1334 bytes; relocatable, so at the region's start) -> AUTH_AND_RESET(13).
++ * Boot 197: the PFP fetches our packets but the ME executes none (scratch
++ * write lost, CP opcode error) and writing RBBM_SECVID_TRUST_CNTL stalls:
++ * the GPU stays secure until the zap shader runs and CP_SET_SECURE_MODE 0.
++ * Region: the start of the CDSP carve-out (0x94a00000, live.dts
++ * cdsp_fw_region), outside XNU's RAM; the CDSP is never started here.
++ */
++#define ZAP_PAS         13
++#define ZAP_PA          0x94a00000u
++#define ZAP_SIZE        0x00002000u
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++static uint64_t
++gpu_scm(uint32_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *r1)
++{
++	register uint64_t x0 __asm__("x0") = (uint64_t)(fn | 0x40000000u);   /* SMC64 */
++	register uint64_t x1 __asm__("x1") = arginfo;
++	register uint64_t x2 __asm__("x2") = a0;
++	register uint64_t x3 __asm__("x3") = a1;
++	register uint64_t x4 __asm__("x4") = a2;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	do {
++		__asm__ volatile ("smc #0"
++		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6)
++		    :
++		    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	} while (x0 == 1);              /* SCM_INTERRUPTED: resume */
++	*r1 = x1;
++	return x0;
++}
++#define GPU_SCM_FNID(s, c)  ((((s) & 0xffu) << 8) | ((c) & 0xffu) | 0x02000000u)
++
++static void
++gpu_zap(char *out, size_t n)
++{
++	uint64_t r1 = 0, rc;
++	if (g.fw_len[2] < 0x34 || g.fw_len[3] == 0 || g.fw_len[3] > ZAP_SIZE) {
++		snprintf(out, n, "zap: send a512_zap.mdt (region 4) and .b02 (region 5) first (%u, %u)", g.fw_len[2], g.fw_len[3]);
++		return;
++	}
++	flush_dcache64((addr64_t)g.fw_pa[2], FW_MAX, TRUE);
++	printf("SWEET GPU: zap: init image, metadata pa 0x%llx (%u bytes)\n", g.fw_pa[2], g.fw_len[2]);
++	IOSleep(2500);
++	rc = gpu_scm(GPU_SCM_FNID(2, 1), 2 | (2u << 6), ZAP_PAS, g.fw_pa[2], 0, &r1);
++	printf("SWEET GPU: zap: init -> %llu r1 %llu\n", rc, r1);
++	if (rc || r1) {
++		snprintf(out, n, "zap: init image failed: rc %llu r1 %llu", rc, r1);
++		return;
++	}
++	rc = gpu_scm(GPU_SCM_FNID(2, 2), 3, ZAP_PAS, ZAP_PA, ZAP_SIZE, &r1);
++	printf("SWEET GPU: zap: mem setup 0x%x + 0x%x -> %llu r1 %llu\n", ZAP_PA, ZAP_SIZE, rc, r1);
++	if (rc || r1) {
++		snprintf(out, n, "zap: mem setup failed: rc %llu r1 %llu", rc, r1);
++		return;
++	}
++	vm_offset_t va = ml_io_map_unmappable(ZAP_PA, ZAP_SIZE, VM_WIMG_IO);
++	if (va == 0) {
++		snprintf(out, n, "zap: map failed");
++		return;
++	}
++	volatile uint32_t *d = (volatile uint32_t *)va;
++	const uint32_t *src = (const uint32_t *)g.fw[3];
++	for (uint32_t i = 0; i < ZAP_SIZE / 4; i++) {
++		d[i] = i < (g.fw_len[3] + 3) / 4 ? src[i] : 0;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("SWEET GPU: zap: segment written (%u bytes); auth and reset\n", g.fw_len[3]);
++	IOSleep(2500);
++	rc = gpu_scm(GPU_SCM_FNID(2, 5), 1, ZAP_PAS, 0, 0, &r1);
++	printf("SWEET GPU: zap: auth and reset -> %llu r1 %llu\n", rc, r1);
++	snprintf(out, n, "zap: init ok, mem setup ok, auth and reset rc %llu r1 %llu", rc, r1);
++}
++
+ static void
+ smmu_setup(void)
+ {
+@@ -552,6 +630,15 @@
+ 		flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
+ 		gw(0x807, g.wptr & 1023);
+ 		IOSleep(20);
++		gpu_report(out, n);
++	} else if (strcmp(c, "gpu zap") == 0) {
++		gpu_zap(out, n);
++	} else if (strcmp(c, "gpu unsecure") == 0 && g.started) {
++		pkt7(0x66, 1);                  /* CP_SET_SECURE_MODE 0, as a5xx_hw_init after the zap */
++		ring_put(0);
++		flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++		gw(0x807, g.wptr & 1023);
++		IOSleep(20);
+ 		gpu_report(out, n);
+ 	} else if (strcmp(c, "gpu secvid") == 0) {
+ 		/* 0249: leave secure mode without the zap shader (Linux's fallback; may be refused) */
