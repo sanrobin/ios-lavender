@@ -1,0 +1,197 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0252: GPU 2D blitter test (buffer copy, framebuffer rows)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -508,6 +508,179 @@
+ 	gpu_report(out, n);
+ }
+ 
++/*
++ * 0252: the 2D blitter, as Mesa's fd5_blitter.c (MIT): emit_setup, then
++ * emit_blit (an RGBA8 image copy) or emit_blit_buffer (R8 rows), inside
++ * the sysmem prologue/epilogue of fd5_gmem.c (CCU bypass, CCU invalidate /
++ * flush events). Buffers are physical addresses (bank 4 passes through).
++ */
++#define BLIT_W          1080u
++#define BLIT_H          64u
++#define BLIT_PITCH      4352u                   /* 1080 * 4 rounded up to 64 bytes */
++#define FB_PA           0x9d400000u             /* ADT framebuffer (live.dts splash_region) */
++#define FB_PITCH        4320u
++static vm_offset_t blit_src, blit_dst;
++static uint64_t blit_src_pa, blit_dst_pa;
++
++static void
++pkt4(uint32_t reg, uint32_t cnt)
++{
++	ring_put(0x40000000u | cnt | (pm4_parity(cnt) << 7) | ((reg & 0x3ffff) << 8) | (pm4_parity(reg) << 27));
++}
++
++static void
++reg1(uint32_t reg, uint32_t v)
++{
++	pkt4(reg, 1);
++	ring_put(v);
++}
++
++static void
++ev(uint32_t event, uint64_t ts_pa, int ts)
++{
++	pkt7(0x46, ts ? 4 : 1);                 /* CP_EVENT_WRITE */
++	ring_put(event);
++	if (ts) {
++		ring_put((uint32_t)ts_pa); ring_put((uint32_t)(ts_pa >> 32)); ring_put(0);
++	}
++}
++
++static void
++blit_prologue(void)
++{
++	ev(0x19, 0, 0);                         /* PC_CCU_INVALIDATE_COLOR */
++	reg1(0xe3b0, 1);                        /* PC_POWER_CNTL: sp cores - 1 */
++	reg1(0xe4f0, 1);                        /* VFD_POWER_CNTL */
++	pkt7(0x26, 0);                          /* CP_WAIT_FOR_IDLE */
++	reg1(0x0cc7, 64u << 21);                /* RB_CCU_CNTL: COLOR_OFFSET 32 * sp cores (bypass) */
++	reg1(0xe140, 1u << 17);                 /* RB_CNTL: BYPASS */
++	/* emit_setup */
++	reg1(0xe141, 0x8);                      /* RB_RENDER_CNTL */
++	reg1(0x2100, 0x86000000u);              /* RB_2D_BLIT_CNTL: ROP_COPY, IFMT UNORM8, UNK31 */
++	reg1(0x2180, 0x86000000u);              /* GRAS_2D_BLIT_CNTL */
++	reg1(0x2184, 0x9);
++	reg1(0xe140, 1u << 17);                 /* RB_CNTL: BYPASS */
++	reg1(0x0cc6, 1u << 1);                  /* RB_MODE_CNTL: highest bank bit 14 - 13 */
++	reg1(0x0ec2, (1u << 2) | 0x8);          /* SP_MODE_CNTL */
++	reg1(0x0f02, 0x244 | (1u << 7));        /* TPL1_MODE_CNTL */
++	reg1(0x0e06, 0x2);                      /* HLSQ_MODE_CNTL */
++	reg1(0xe000, 0x181);                    /* GRAS_CL_CNTL */
++}
++
++/* one 2D blit: fmt 48 = RB5_R8G8B8A8_UNORM, 3 = RB5_R8_UNORM; linear, WZYX */
++static void
++blit_one(uint32_t fmt, uint64_t src, uint32_t spitch, uint32_t sw, uint32_t sh, uint64_t dst, uint32_t dpitch,
++    uint32_t sx1, uint32_t sx2, uint32_t dx1, uint32_t dx2, uint32_t h)
++{
++	pkt7(0x6c, 1); ring_put(5);             /* CP_SET_RENDER_MODE BLIT2D */
++	pkt4(0x2107, 9);                        /* RB_2D_SRC_INFO, SRC, SIZE, 5 x 0 */
++	ring_put(fmt); ring_put((uint32_t)src); ring_put((uint32_t)(src >> 32));
++	ring_put((spitch >> 6) | ((spitch * sh >> 6) << 16));
++	for (int i = 0; i < 5; i++) {
++		ring_put(0);
++	}
++	reg1(0x2181, fmt);                      /* GRAS_2D_SRC_INFO */
++	pkt4(0x2110, 9);                        /* RB_2D_DST_INFO, DST, SIZE, 5 x 0 */
++	ring_put(fmt); ring_put((uint32_t)dst); ring_put((uint32_t)(dst >> 32));
++	ring_put((dpitch >> 6) | ((dpitch * h >> 6) << 16));
++	for (int i = 0; i < 5; i++) {
++		ring_put(0);
++	}
++	reg1(0x2182, fmt);                      /* GRAS_2D_DST_INFO */
++	pkt4(0x2000, 5);                        /* TPL1_A2D_SRC_TEXTURE_INFO, SIZE, ADDR, PITCH */
++	ring_put(fmt); ring_put(sw | (sh << 15)); ring_put((uint32_t)src); ring_put((uint32_t)(src >> 32));
++	ring_put((spitch >> 6) << 9);
++	reg1(0x2040, fmt << 3);                 /* SP_A2D_OUTPUT_INFO: IFMT_TYPE float, COLOR_FORMAT */
++	pkt7(0x2c, 5);                          /* CP_BLIT BLIT_OP_SCALE */
++	ring_put(3);
++	ring_put(sx1 | (0u << 16)); ring_put(sx2 | ((h - 1) << 16));
++	ring_put(dx1 | (0u << 16)); ring_put(dx2 | ((h - 1) << 16));
++	pkt7(0x6c, 1); ring_put(8);             /* CP_SET_RENDER_MODE END2D */
++}
++
++static void
++blit_kick(uint32_t fence)
++{
++	ev(29, g.res_pa + 64, 1);               /* PC_CCU_FLUSH_COLOR_TS */
++	ev(4, g.res_pa + 64, 1);                /* CACHE_FLUSH_TS */
++	pkt7(61, 3);                            /* CP_MEM_WRITE fence -> res[8] */
++	ring_put((uint32_t)(g.res_pa + 32)); ring_put((uint32_t)(g.res_pa >> 32)); ring_put(fence);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	for (int i = 0; i < 500; i++) {
++		flush_dcache64((addr64_t)g.res_pa, 64, TRUE);
++		if (((volatile uint32_t *)g.res)[8] == fence) {
++			break;
++		}
++		IOSleep(1);
++	}
++}
++
++static void
++gpu_blit(char *out, size_t n, int to_fb)
++{
++	static uint32_t fence = 0xb1170000u;
++	if (!blit_src) {
++		if (galloc(&blit_src, &blit_src_pa, BLIT_PITCH * BLIT_H) || galloc(&blit_dst, &blit_dst_pa, BLIT_PITCH * BLIT_H)) {
++			snprintf(out, n, "blit: out of memory");
++			return;
++		}
++		for (uint32_t y = 0; y < BLIT_H; y++) {
++			uint32_t *row = (uint32_t *)(blit_src + y * BLIT_PITCH);
++			for (uint32_t x = 0; x < BLIT_W; x++) {
++				/* eight vertical bars; bytes in memory R, G, B, A */
++				static const uint32_t bars[8] = { 0xffffffff, 0xff00ffff, 0xffffff00, 0xff00ff00,
++				    0xffff00ff, 0xff0000ff, 0xffff0000, 0xff000000 };
++				row[x] = bars[x * 8 / BLIT_W] ^ (y & 1 ? 0 : 0x00101010);
++			}
++		}
++		flush_dcache64((addr64_t)blit_src_pa, BLIT_PITCH * BLIT_H, TRUE);
++		flush_dcache64((addr64_t)blit_dst_pa, BLIT_PITCH * BLIT_H, TRUE);
++	}
++	fence++;
++	blit_prologue();
++	if (!to_fb) {
++		blit_one(48, blit_src_pa, BLIT_PITCH, BLIT_W, BLIT_H, blit_dst_pa, BLIT_PITCH, 0, BLIT_W - 1, 0, BLIT_W - 1, BLIT_H);
++	} else {
++		/* the framebuffer pitch (4320) is not a multiple of 64: one R8 buffer blit per row */
++		for (uint32_t y = 0; y < BLIT_H; y++) {
++			uint64_t s = blit_src_pa + y * BLIT_PITCH;
++			uint64_t d = FB_PA + (1100 + y) * FB_PITCH;
++			uint32_t dshift = (uint32_t)(d & 63);
++			uint32_t w = BLIT_W * 4, p = (w + dshift + 63) & ~63u;
++			blit_one(3, s, p, w, 1, d & ~63ull, p, 0, w - 1, dshift, dshift + w - 1, 1);
++			if ((y & 7) == 7) {     /* keep within the 1024-dword ring */
++				blit_kick(fence);
++				fence++;
++				blit_prologue();
++			}
++		}
++	}
++	blit_kick(fence);
++	char rep[200];
++	gpu_report(rep, sizeof(rep));
++	if (to_fb) {
++		snprintf(out, n, "blitfb: rows 1100-%u, fence %s; %s", 1100 + BLIT_H - 1,
++		    ((volatile uint32_t *)g.res)[8] == fence ? "ok" : "MISSING", rep);
++		return;
++	}
++	flush_dcache64((addr64_t)blit_dst_pa, BLIT_PITCH * BLIT_H, TRUE);
++	uint32_t same = 0, first_bad = ~0u;
++	for (uint32_t y = 0; y < BLIT_H; y++) {
++		const uint32_t *a = (const uint32_t *)(blit_src + y * BLIT_PITCH), *b = (const uint32_t *)(blit_dst + y * BLIT_PITCH);
++		for (uint32_t x = 0; x < BLIT_W; x++) {
++			if (a[x] == b[x]) {
++				same++;
++			} else if (first_bad == ~0u) {
++				first_bad = y * BLIT_W + x;
++			}
++		}
++	}
++	snprintf(out, n, "blit: %u of %u pixels copied, fence %s, dst[0] %08x [540] %08x first bad %d; %s",
++	    same, BLIT_W * BLIT_H, ((volatile uint32_t *)g.res)[8] == fence ? "ok" : "MISSING",
++	    ((const uint32_t *)blit_dst)[0], ((const uint32_t *)blit_dst)[540], (int)first_bad, rep);
++}
++
+ static void
+ gpu_write(char *out, size_t n)
+ {
+@@ -645,6 +818,10 @@
+ 		gw(0x807, g.wptr & 1023);
+ 		IOSleep(20);
+ 		gpu_report(out, n);
++	} else if (strcmp(c, "gpu blit") == 0 && g.started) {
++		gpu_blit(out, n, 0);
++	} else if (strcmp(c, "gpu blitfb") == 0 && g.started) {
++		gpu_blit(out, n, 1);
+ 	} else if (strcmp(c, "gpu zap") == 0) {
+ 		gpu_zap(out, n);
+ 	} else if (strcmp(c, "gpu unsecure") == 0 && g.started) {
