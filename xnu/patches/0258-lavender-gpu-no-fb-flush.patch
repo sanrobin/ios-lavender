@@ -1,0 +1,23 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0258: no cache flush by PA on the panel memory
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -908,9 +908,14 @@
+ 	if (!lck_mtx_try_lock(&sweet_gpu_mtx)) {
+ 		return -1;
+ 	}
++	/*
++	 * 0258: no cache maintenance on the panel memory: it is reserved, outside
++	 * the kernel's physical map (a flush by PA there stopped boots 206-209),
++	 * and the kernel maps it uncached.
++	 */
+ 	if (!cleaned) {
+-		/* the panel memory: nothing the CPU wrote may be evicted over the GPU's frames */
+-		flush_dcache64((addr64_t)dst_pa, dpitch * h, TRUE);
++		printf("SWEET GPU: first screen copy: src %#llx pitch %u at %u,%u -> %#llx pitch %u, %ux%u\n",
++		    src_pa, spitch, sx, sy, dst_pa, dpitch, w, h);
+ 		cleaned = 1;
+ 	}
+ 	uint64_t t0 = mach_absolute_time();
