@@ -1,0 +1,72 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0273: sync card files after saves and before USB reboots
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -25,6 +25,8 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <sys/vnode.h>
++#include <sys/vnode_if.h>    /* 0273: VNOP_FSYNC */
++#include <sys/mount.h>
+ #include <sys/fcntl.h>
+ #include <sys/kauth.h>
+ #include <sys/uio.h>
+@@ -313,6 +315,15 @@
+ 	return q;
+ }
+ 
++/*
++ * 0273: boot 225 lost a 50976-byte gputest written and read back before a
++ * "SWEET reboot recovery": IO_SYNC wrote the data, but the file system's
++ * metadata was only in memory when the watchdog reset the phone. Now every
++ * save is fsynced and the file systems synced; "gpu sync" syncs by hand,
++ * and the USB reboot commands sync first.
++ */
++extern int sync_internal(void);
++
+ static void
+ gpu_fsave(const char *a, char *out, size_t n)
+ {
+@@ -329,9 +340,14 @@
+ 	if (e == 0) {
+ 		e = vn_rdwr(UIO_WRITE, vp, (caddr_t)file_buf, (int)len, 0, UIO_SYSSPACE, IO_NOAUTH | IO_SYNC,
+ 		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		int f = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+ 		vnode_close(vp, FWRITE, ctx);
++		if (e == 0) {
++			e = f;
++		}
++		(void)sync_internal();
+ 	}
+-	snprintf(out, n, "fsave: %s mode %o, %u bytes: error %d resid %d", path, mode, len, e, resid);
++	snprintf(out, n, "fsave: %s mode %o, %u bytes: error %d resid %d (synced)", path, mode, len, e, resid);
+ 	printf("SWEET FILE: %s\n", out);
+ }
+ 
+@@ -1958,6 +1974,10 @@
+ 		gpu_fread(c + 10, out, n);
+ 		return;
+ 	}
++	if (strcmp(c, "gpu sync") == 0) {
++		snprintf(out, n, "sync: %d", sync_internal());
++		return;
++	}
+ 	if (strncmp(c, "gpu fsave ", 10) == 0) {
+ 		gpu_fsave(c + 10, out, n);
+ 		return;
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -3196,6 +3196,10 @@
+ 			buf[--got] = 0;
+ 		}
+ 		printf("SWEET USB: command \"%s\"\n", buf);
++		if (strncmp(buf, "SWEET reboot ", 13) == 0) {
++			extern int sync_internal(void);         /* 0273: card writes first */
++			printf("SWEET USB: sync before reboot: %d\n", sync_internal());
++		}
+ 		if (strcmp(buf, "SWEET reboot recovery") == 0) {
+ 			sweet_wdt_request(1);
+ 		} else if (strcmp(buf, "SWEET reboot bootloader") == 0) {
