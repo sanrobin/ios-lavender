@@ -23,6 +23,8 @@ extern int printf(const char *, ...);
 extern int snprintf(char *, size_t, const char *, ...);
 extern uint64_t mach_continuous_time(void);
 extern int usleep(unsigned int);
+extern int access(const char *, int);
+extern int unlink(const char *);
 struct mach_timebase_info { uint32_t numer, denom; };
 extern kern_return_t mach_timebase_info(struct mach_timebase_info *);
 extern CFMutableDictionaryRef IOServiceMatching(const char *);
@@ -125,61 +127,90 @@ deadline_ns(uint64_t add)
 }
 
 /*
- * Stage two: a compute dispatch from userland, 4 workgroups of 64
- * invocations (cs_fill.asm). Every invocation writes its own slot of a
- * 1024-word buffer; the other 768 words must stay canary. The registers
- * are Mesa's fd5_compute.c (MIT) for this shader.
+ * Stage two: compute dispatches from userland. Boots 227-238: cs_fill (4
+ * workgroups of 64) never finished: first a CP opcode error with the shader
+ * inline (67 dwords), then, loaded from memory, an idle GPU whose fence
+ * never came. So each variant below waits 1 s at most (the kernel marks
+ * the GPU hung only after 2 s, which would stop the rest), from the
+ * simplest up:
+ *   0: no dispatch, only the state and the cache flush
+ *   1: the kernel's "gpu cs" shader (1 invocation, c0.xy = address, c0.z = value), from memory
+ *   2: the same, inline (as the kernel does it from the ring)
+ *   3: cs_fill, 1 workgroup of 64, from memory
+ *   4: cs_fill, 4 workgroups of 64, from memory
+ * Registers per Mesa's fd5_compute.c (MIT).
  */
-static void
-compute(struct bo *cmd, struct bo *mem)
+static const uint32_t cs_one[32] = {
+	0x00000000, 0x20244000, 0x00000001, 0x20244001, /* mov.f32f32 r0.x/y, c0.x/y */
+	0x00000002, 0x20244002, 0x00000000, 0x00000500, /* mov r0.z, c0.z; (rpt5)nop */
+	0x01800004, 0xc0c60100, 0x00000000, 0x03000000, /* stg.u32 g[r0.x], r0.z, 1; end */
+};
+
+static int
+cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 {
 	char t[120];
-	struct bo out;
-	const uint32_t canary = 0xdeadbeef, cval = 0x1234, K = 0x9e3779b1u;
-	int r = bo_new(&out, 4096);
-	if (r) {
-		snprintf(t, sizeof(t), "compute: buffer %#x", r);
-		say(t);
-		return;
-	}
+	const uint32_t canary = 0xdeadbeef, cval = 0x1234 + (uint32_t)v, K = 0x9e3779b1u;
+	const int fill = v >= 3, groups = v == 4 ? 4 : 1, local = fill ? 64 : 1, inl = v == 2;
+	const uint32_t *prog = fill ? cs_fill : cs_one;
+	const uint32_t units = fill ? CS_FILL_UNITS : 1;
+	uint64_t sh = mem->iova + 0x800, flag = mem->iova + 0xc00;
 	for (int i = 0; i < 1024; i++) {
-		out.cpu[i] = canary;
+		out->cpu[i] = canary;
 	}
+	for (unsigned i = 0; i < units * 32; i++) {
+		mem->cpu[0x200 + i] = i < (fill ? CS_FILL_UNITS * 32 : 32) ? prog[i] : 0;
+	}
+	mem->cpu[0x300] = 0;
 	cs = cmd->cpu;
 	csn = 0;
 	pkt7(0x26, 0);
-	reg1(0xe580, 0);                        /* SP_SP_CNTL */
-	reg1(0xe784, 0x880);                    /* HLSQ_CONTROL_0: CS TWO_QUADS */
-	reg1(0xe5f0, (5u << 10) | (3u << 25) | 6u);     /* SP_CS_CTRL_REG0: 5 full regs, branchstack 3 */
-	reg1(0xe790, 1);                        /* HLSQ_CS_CONFIG: enabled */
-	reg1(0xe796, CS_FILL_UNITS << 1);       /* HLSQ_CS_CNTL: INSTRLEN */
-	reg1(0xe589, 1);                        /* SP_CS_CONFIG: enabled */
-	pkt4(0xe7dc, 2); put(1); put(CS_FILL_UNITS);    /* HLSQ_CS_CONSTLEN, HLSQ_CS_INSTRLEN */
-	pkt4(0xe5f3, 2); put((uint32_t)(mem->iova + 0x800)); put((uint32_t)((mem->iova + 0x800) >> 32));
-	reg1(0xe78a, 0x1f00000);                /* HLSQ_UPDATE_CNTL */
-	pkt4(0xe7b7, 2);                        /* HLSQ_CS_CNTL_0: wgid r1.x, local id r0.x; CNTL_1 */
-	put(4u | (0xfcu << 8) | (0xfcu << 16) | (0u << 24)); put(1);
-	pkt7(48, 3 + CS_FILL_UNITS * 32);       /* CP_LOAD_STATE4: CS shader, direct */
-	put((13u << 18) | ((uint32_t)CS_FILL_UNITS << 22)); put(0); put(0);
-	for (unsigned i = 0; i < CS_FILL_UNITS * 32; i++) {
-		put(cs_fill[i]);
-		mem->cpu[0x200 + i] = cs_fill[i];
+	if (v > 0) {
+		reg1(0xe580, 0);                /* SP_SP_CNTL */
+		reg1(0xe784, 0x880);            /* HLSQ_CONTROL_0: CS TWO_QUADS */
+		reg1(0xe5f0, fill ? (5u << 10) | (3u << 25) | 6u : (1u << 10) | 6u);    /* SP_CS_CTRL_REG0 */
+		reg1(0xe790, 1);                /* HLSQ_CS_CONFIG: enabled */
+		reg1(0xe796, units << 1);       /* HLSQ_CS_CNTL: INSTRLEN */
+		reg1(0xe589, 1);                /* SP_CS_CONFIG: enabled */
+		pkt4(0xe7dc, 2); put(1); put(units);    /* HLSQ_CS_CONSTLEN, HLSQ_CS_INSTRLEN */
+		pkt4(0xe5f3, 2); put((uint32_t)sh); put((uint32_t)(sh >> 32));  /* SP_CS_OBJ_START */
+		reg1(0xe78a, 0x1f00000);        /* HLSQ_UPDATE_CNTL */
+		pkt4(0xe7b7, 2);                /* HLSQ_CS_CNTL_0/1 */
+		if (fill) {
+			put(4u | (0xfcu << 8) | (0xfcu << 16) | (0u << 24)); put(1);
+		} else {
+			put(0xfcfcfcfcu); put(0);
+		}
+		if (inl) {
+			pkt7(48, 3 + units * 32); put((13u << 18) | (units << 22)); put(0); put(0);
+			for (unsigned i = 0; i < units * 32; i++) {
+				put(mem->cpu[0x200 + i]);
+			}
+		} else {
+			pkt7(48, 3); put((2u << 16) | (13u << 18) | (units << 22));
+			put((uint32_t)sh & ~3u); put((uint32_t)(sh >> 32));
+		}
+		pkt7(48, 3 + 8);                /* CP_LOAD_STATE4: CS constants c0, c1 */
+		put((13u << 18) | (2u << 22)); put(1); put(0);
+		if (fill) {
+			put(cval); put(0); put(0); put(0);
+			put((uint32_t)out->iova); put((uint32_t)(out->iova >> 32)); put(0); put(0);
+		} else {
+			put((uint32_t)out->iova); put((uint32_t)(out->iova >> 32)); put(cval); put(0);
+			put(0); put(0); put(0); put(0);
+		}
+		reg1(0xe751, 0);                /* TPL1_CS_TEX_COUNT */
+		pkt4(0xe7b0, 7);                /* HLSQ_CS_NDRANGE */
+		put(1u | ((uint32_t)(local - 1) << 2)); put((uint32_t)(local * groups)); put(0); put(1); put(0); put(1); put(0);
+		pkt4(0xe7b9, 3); put(1); put(1); put(1);
+		pkt7(51, 4); put(0); put((uint32_t)groups); put(1); put(1);    /* CP_EXEC_CS */
+		pkt7(0x26, 0);
 	}
-	pkt7(48, 3 + 8);                        /* CP_LOAD_STATE4: CS constants c0, c1 */
-	put((13u << 18) | (2u << 22)); put(1); put(0);
-	put(cval); put(0); put(0); put(0);
-	put((uint32_t)out.iova); put((uint32_t)(out.iova >> 32)); put(0); put(0);
-	reg1(0xe751, 0);                        /* TPL1_CS_TEX_COUNT */
-	pkt4(0xe7b0, 7);                        /* HLSQ_CS_NDRANGE: 1 dim, local 64, global 256 */
-	put(1u | (63u << 2)); put(256); put(0); put(1); put(0); put(1); put(0);
-	pkt4(0xe7b9, 3); put(1); put(1); put(1);        /* HLSQ_CS_KERNEL_GROUP_X/Y/Z */
-	pkt7(51, 4); put(0); put(4); put(1); put(1);    /* CP_EXEC_CS: 4x1x1 groups */
-	pkt7(0x26, 0);
-	pkt7(0x46, 4); put(4);                  /* CACHE_FLUSH_TS: the stores out of UCHE */
-	put((uint32_t)(mem->iova + 0xc00)); put((uint32_t)((mem->iova + 0xc00) >> 32)); put(1);
+	pkt7(0x46, 4); put(4);                  /* CACHE_FLUSH_TS: 1 -> mem + 0xc00 */
+	put((uint32_t)flag); put((uint32_t)(flag >> 32)); put(1);
 	pkt7(0x26, 0);
 
-	struct MsmSubmitBo bos[3] = { { 1, cmd->handle, 0 }, { 3, mem->handle, 0 }, { 3, out.handle, 0 } };
+	struct MsmSubmitBo bos[3] = { { 1, cmd->handle, 0 }, { 3, mem->handle, 0 }, { 3, out->handle, 0 } };
 	struct MsmSubmitCmd cmds[1] = { { 1, 0, 0, csn * 4, 0, 0, 0 } };
 	struct MsmGemSubmit sub = { 0 };
 	sub.nr_bos = 3;
@@ -187,42 +218,49 @@ compute(struct bo *cmd, struct bo *mem)
 	sub.bos = (uint64_t)(uintptr_t)bos;
 	sub.cmds = (uint64_t)(uintptr_t)cmds;
 	uint64_t t0 = mach_continuous_time();
-	r = req(kGemSubmit, &sub, sizeof(sub));
+	int r = req(kGemSubmit, &sub, sizeof(sub));
 	if (r) {
-		snprintf(t, sizeof(t), "compute: submit %#x", r);
+		snprintf(t, sizeof(t), "cs %d: submit %#x", v, r);
 		say(t);
-		return;
+		return -1;
 	}
-	uint64_t dl = deadline_ns(2000000000ull);
-	struct MsmGemCpuPrep prep = { out.handle, 1, { (int64_t)(dl / 1000000000ull), (int64_t)(dl % 1000000000ull) } };
+	uint64_t dl = deadline_ns(1000000000ull);      /* 1 s: below the kernel's 2 s hang mark */
+	struct MsmGemCpuPrep prep = { out->handle, 1, { (int64_t)(dl / 1000000000ull), (int64_t)(dl % 1000000000ull) } };
 	r = req(kGemCpuPrep, &prep, sizeof(prep));
+	struct MsmGemCpuPrep prep2 = { mem->handle, 1, { (int64_t)(dl / 1000000000ull), (int64_t)(dl % 1000000000ull) } };
+	(void)req(kGemCpuPrep, &prep2, sizeof(prep2));
 	struct mach_timebase_info tb;
 	mach_timebase_info(&tb);
 	uint64_t us = (mach_continuous_time() - t0) * tb.numer / tb.denom / 1000;
-	uint32_t good = 0, bad = 0, kept = 0, first = 1024;
+	uint32_t n = fill ? 64u * (uint32_t)groups : 1, good = 0, kept = 0;
 	for (uint32_t i = 0; i < 1024; i++) {
-		uint32_t v = out.cpu[i];
-		if (i < 256) {
-			if (v == i * K + cval) {
-				good++;
-			} else {
-				bad++;
-				first = first < i ? first : i;
-			}
+		uint32_t want = fill ? i * K + cval : cval;
+		if (i < n) {
+			good += out->cpu[i] == want;
 		} else {
-			kept += v == canary;
+			kept += out->cpu[i] == canary;
 		}
 	}
-	snprintf(t, sizeof(t), "compute: %u words (dwords %u) fence %u prep %#x %llu us: %u of 256 right, %u wrong, %u of 768 canary",
-	    256u, csn, sub.fence, r, (unsigned long long)us, good, bad, kept);
+	snprintf(t, sizeof(t), "cs %d: %u dwords fence %u prep %#x %llu us, flag %u: %u of %u right, %u of %u canary, [0] %08x",
+	    v, csn, sub.fence, r, (unsigned long long)us, mem->cpu[0x300], good, v ? n : 0, kept, 1024 - n, out->cpu[0]);
 	say(t);
-	if (bad) {
-		snprintf(t, sizeof(t), "compute: first wrong [%u] = %08x (want %08x), [1] %08x [64] %08x", first,
-		    out.cpu[first], first * K + cval, out.cpu[1], out.cpu[64]);
+	return r == 0 ? 0 : -1;
+}
+
+static void
+compute(struct bo *cmd, struct bo *mem)
+{
+	char t[120];
+	struct bo out;
+	int r = bo_new(&out, 4096);
+	if (r) {
+		snprintf(t, sizeof(t), "compute: buffer %#x", r);
 		say(t);
+		return;
 	}
-	if (good == 256 && kept == 768) {
-		say("compute: COMPUTE FROM USERLAND (256 invocations, 4 workgroups)");
+	for (int v = 0; v <= 4; v++) {
+		(void)cs_variant(v, cmd, mem, &out);
+		usleep(200000);
 	}
 }
 
@@ -358,6 +396,24 @@ main(void)
 	snprintf(t, sizeof(t), "cpu_prep %#x after %llu us: %u pixels %08x, %u untouched, %u other%s", r,
 	    (unsigned long long)us, hit, want, untouched, other, hit > 4000 && hit < 12000 ? ": TRIANGLE FROM USERLAND" : "");
 	say(t);
+	/*
+	 * Boots 227-236: the compute dispatch hangs the GPU and, on most boots,
+	 * the phone with it. It now waits (up to 30 min) for a go file, made
+	 * over USB with tools/sweet-file.py once the PC is recording the live log.
+	 */
+	say("compute: waiting for /private/var/sweet-go-compute");
+	int go = 0;
+	for (int i = 0; i < 1800 && !(go = access("/private/var/sweet-go-compute", 0) == 0); i++) {
+		usleep(1000000);
+	}
+	if (!go) {
+		say("compute: no go file, skipped");
+		IOServiceClose(c);
+		return 0;
+	}
+	unlink("/private/var/sweet-go-compute");       /* one run per go file */
+	say("compute: go");
+	usleep(2000000);
 	compute(&cmd, &mem);
 	IOServiceClose(c);
 	return 0;

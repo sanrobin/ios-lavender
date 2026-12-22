@@ -247,9 +247,17 @@ __attribute__((noreturn)) static void serve(uint32_t k)
 		uint32_t ss = box->src_stride, ds = box->dst_stride, bytes = box->row_bytes, rows = box->rows;
 		if (parts > SILVERBOX_MAX)
 			parts = SILVERBOX_MAX;
-		if (k < parts) {
+		/*
+		 * Silver 0 keeps the watchdog and copies nothing when there are other
+		 * helpers: boot 238 (GPU hung, frames back on the helpers) left Silver 0
+		 * inside its strip for good, and with it the USB reboot requests and the
+		 * watchdog. The strips go to Silver 1..parts-1.
+		 */
+		uint32_t workers = parts > 1 ? (uint32_t)parts - 1 : (uint32_t)parts;
+		uint32_t idx = parts > 1 ? k - 1 : k;	/* k 0: wraps, so no strip */
+		if (idx < workers) {
 			if (job_ok(src, dst, ss, ds, bytes, rows)) {
-				uint32_t first = (uint32_t)(rows * k / parts), last = (uint32_t)(rows * (k + 1) / parts);
+				uint32_t first = (uint32_t)(rows * idx / workers), last = (uint32_t)(rows * (idx + 1) / workers);
 				uint64_t t0 = rsr("cntvct_el0");
 				copy_rows(src, dst, ss, ds, bytes, first, last - first);
 				__asm__ volatile("dsb sy" ::: "memory");
