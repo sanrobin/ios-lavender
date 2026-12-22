@@ -4,7 +4,8 @@
  * Mesa's freedreno_pm4.h (MIT).
  */
 #include "sgpu.h"
-#include "a5xx_draw.h"        /* generated: tools/ios/a5xx-tri-state.py --c */
+#include "a5xx_draw.h"
+#include "a5xx_draw_vc.h"        /* generated: tools/ios/a5xx-tri-state.py --c */
 
 typedef int kern_return_t;
 typedef struct __CFDictionary *CFMutableDictionaryRef;
@@ -450,9 +451,10 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		.rt = t->buf->gpu + t->offset, .vs = vs->code.gpu, .fs = fs->code.gpu, .vb = vb->gpu + vboffset + (uint64_t)stride * first,
 		.width = t->width, .height = t->height, .pitch = t->pitch, .swap = t->bgra ? 1 : 0,     /* WXYZ: Mesa fd5's B8G8R8A8 */
 		.vs_units = vs->units, .fs_units = fs->units, .vs_regs = vs->fullregs, .fs_regs = fs->fullregs,
-		.fs_constlen = nvec4 ? nvec4 : 1, .vb_size = stride * count, .vb_stride = stride,
+		.fs_constlen = nvec4 ? nvec4 : 1, .vb_size = stride * count, .vb_stride = stride, .yup = t->yup,
 	};
-	cb->n += a5xx_draw_state(cb->stream.cpu + cb->n, &p);
+	cb->n += (prim & SG_VCOLOR) ? a5xx_draw_state_vc(cb->stream.cpu + cb->n, &p) : a5xx_draw_state(cb->stream.cpu + cb->n, &p);
+	prim &= 0xff;
 	pkt7(cb, CP_LOAD_STATE4, 3);                            /* VS program, SB4_VS_SHADER */
 	put(cb, (SS4_INDIRECT << 16) | (8u << 18) | (vs->units << 22));
 	put(cb, ((uint32_t)vs->code.gpu & ~3u) | ST4_SHADER); put(cb, (uint32_t)(vs->code.gpu >> 32));

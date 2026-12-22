@@ -17,7 +17,8 @@ import sys
 COMP = 'xyzw'
 CAT2 = {'add.f': 0, 'add.u': 16, 'add.s': 17, 'sub.u': 18, 'sub.s': 19,
         'and.b': 34, 'or.b': 35, 'xor.b': 37, 'shl.b': 54, 'shr.b': 55,
-        'ashr.b': 56, 'mul.u24': 48, 'mul.s24': 49, 'mull.u': 50}
+        'ashr.b': 56, 'mul.u24': 48, 'mul.s24': 49, 'mull.u': 50,
+        'bary.f': 57}       # bary.f rD, inloc (immediate), r0.x (the i/j pair): a varying at the fragment
 CAT3 = {'mad.u16': 0, 'madsh.u16': 1, 'mad.s16': 2, 'madsh.m16': 3,
         'mad.u24': 4, 'mad.s24': 5}
 TYPES = {'f16': 0, 'f32': 1, 'u16': 2, 'u32': 3, 's16': 4, 's32': 5}
@@ -46,8 +47,13 @@ def one(line):
     if m:
         sy = 1 << 28                        # (sy): wait for earlier loads (bit 28 in cat0-3 and 6)
         line = line[m.end():]
+    ei = 0
+    m = re.match(r'\(ei\)\s*', line)
+    if m:
+        ei = 1 << 15                        # (ei): cat2's last use of the varyings (end input)
+        line = line[m.end():]
     lo, hi = one_op(line)
-    return lo, hi | sy
+    return lo, hi | sy | ei
 
 
 def one_op(line):

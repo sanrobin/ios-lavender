@@ -186,6 +186,73 @@ metal_surface(struct sg_device *d, id dev)
 	sg_log(d, t);
 }
 
+/*
+ * Step five (boot 278): per-vertex colour. A pipeline labelled
+ * "sweet.vertexcolor" (SweetMetal's second fixed pipeline): float4
+ * position + float4 colour a vertex, the colour interpolated (bary.f).
+ * Red at the bottom left, green bottom right, blue at the top, over black.
+ */
+extern void *CFStringCreateWithCString(void *, const char *, uint32_t);
+
+static void
+metal_vcolor(struct sg_device *d, id dev)
+{
+	char t[160];
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 256, 256, 0);
+	id tex = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+	id pd = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPipelineDescriptor"), SEL_("new"));
+	if (pd) {
+		((void (*)(id, SEL, void *))objc_msgSend)(pd, SEL_("setLabel:"), CFStringCreateWithCString(0, "sweet.vertexcolor", 0x08000100));
+	}
+	id pso = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, SEL_("newRenderPipelineStateWithDescriptor:error:"), pd, 0);
+	id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+	id a0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
+	    SEL_("objectAtIndexedSubscript:"), 0);
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	if (!tex || !pd || !pso || !a0 || !q) {
+		snprintf(t, sizeof(t), "mtldev: vcolor: texture %p descriptor %p pipeline %p: not set up", (void *)tex, (void *)pd, (void *)pso);
+		sg_log(d, t);
+		return;
+	}
+	MTLClearColor black = { 0, 0, 0, 1 };
+	((void (*)(id, SEL, id))objc_msgSend)(a0, SEL_("setTexture:"), tex);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 2);
+	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), black);
+	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
+	static const float vtx[24] = {
+		-0.5f, -0.5f, 0, 1, 1, 0, 0, 1,         /* bottom left: red */
+		0.5f, -0.5f, 0, 1, 0, 1, 0, 1,          /* bottom right: green */
+		0, 0.5f, 0, 1, 0, 0, 1, 1,              /* top: blue */
+	};
+	((void (*)(id, SEL, id))objc_msgSend)(enc, SEL_("setRenderPipelineState:"), pso);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
+	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
+	uint64_t t0 = sg_now_ns();
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+	uint64_t us = (sg_now_ns() - t0) / 1000;
+	uint64_t st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
+	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    pix, 1024, r, 0);
+	uint32_t lit = 0, grey = 0;
+	for (int i = 0; i < 256 * 256; i++) {
+		lit += pix[i] != 0xff000000u;
+		uint32_t b = pix[i] & 0xff, g = (pix[i] >> 8) & 0xff, rr = (pix[i] >> 16) & 0xff;
+		grey += pix[i] != 0xff000000u && b && g && rr;     /* all three mixed */
+	}
+	/* B,G,R,A in memory: near the red corner (72,186) mostly R, green (184,186) G, blue (128,72) B; middle (128,149) a mix */
+	uint32_t pr = pix[186 * 256 + 72], pg = pix[186 * 256 + 184], pb = pix[72 * 256 + 128], pm = pix[149 * 256 + 128];
+	int ok = st == 4 && lit > 7000 && lit < 9500 && ((pr >> 16) & 0xff) > 0xc0 && ((pg >> 8) & 0xff) > 0xc0 && (pb & 0xff) > 0xc0 &&
+	    (pm & 0xff) > 0x30 && ((pm >> 8) & 0xff) > 0x30 && ((pm >> 16) & 0xff) > 0x30;
+	snprintf(t, sizeof(t), "mtldev: vcolor: status %llu, %u lit (%u all three mixed), red corner %08x green %08x blue %08x middle %08x, %llu us%s",
+	    (unsigned long long)st, lit, grey, pr, pg, pb, pm, (unsigned long long)us, ok ? ": VERTEX COLOURS" : "");
+	sg_log(d, t);
+}
+
 static void
 metal_draw(struct sg_device *d, id dev)
 {
@@ -244,9 +311,11 @@ metal_draw(struct sg_device *d, id dev)
 		nblue += pix[i] == 0xff0000ffu;
 		other += pix[i] != 0xffff0000u && pix[i] != 0xff0000ffu;
 	}
-	snprintf(t, sizeof(t), "mtldev: draw: status %llu, %u red, %u blue, %u other, [0] %08x [128,100] %08x, %llu us%s",
-	    (unsigned long long)st, nred, nblue, other, pix[0], pix[100 * 256 + 128], (unsigned long long)us,
-	    st == 4 && nred > 4000 && nred < 12000 && nred + nblue == 65536 ? ": DRAWING THROUGH METAL" : "");
+	/* y up (Metal): the triangle's base (y +0.5) is row 64, so (70,70) is red; y down it was near the apex, blue */
+	snprintf(t, sizeof(t), "mtldev: draw: status %llu, %u red, %u blue, %u other, [128,100] %08x [70,70] %08x, %llu us%s%s",
+	    (unsigned long long)st, nred, nblue, other, pix[100 * 256 + 128], pix[70 * 256 + 70], (unsigned long long)us,
+	    st == 4 && nred > 4000 && nred < 12000 && nred + nblue == 65536 ? ": DRAWING THROUGH METAL" : "",
+	    pix[70 * 256 + 70] == 0xffff0000u ? ", Y UP" : ", y down?");
 	sg_log(d, t);
 	if (other) {
 		snprintf(t, sizeof(t), "mtldev: draw: other pixels from (%u,%u) %08x to (%u,%u) %08x, on %u rows",
@@ -350,6 +419,7 @@ main(void)
 	if (dev) {
 		metal_fill(&d, dev);
 		metal_draw(&d, dev);
+		metal_vcolor(&d, dev);
 		metal_surface(&d, dev);
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */

@@ -100,8 +100,15 @@ struct sg_target {
 	uint64_t offset;
 	uint32_t width, height, pitch;  /* pitch in bytes, a multiple of 64 */
 	uint32_t bgra;                  /* 1: B,G,R,A in memory (iOS surfaces), 0: R,G,B,A */
+	uint32_t yup;                   /* 1: y up (Metal: +1 is the top row), else y down */
 };
 enum { SG_TRIANGLES = 4, SG_TRISTRIP = 6 };     /* DI_PT_TRILIST, DI_PT_TRISTRIP */
+/*
+ * or'ed into prim: SG_VCOLOR, a second vertex attribute (RGBA32F at 16)
+ * goes to the FS as a varying at locations 0-3 (a5xx_draw_state_vc; the
+ * FS reads it with bary.f, fs_vcolor.asm; the VS needs 2 registers).
+ */
+enum { SG_VCOLOR = 0x100 };
 void sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
     uint32_t first, uint32_t count, uint32_t prim);

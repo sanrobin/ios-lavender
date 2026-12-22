@@ -3,6 +3,7 @@
 
   a5xx-tri-state.py a5xx.xml.h a5xx.xml > tri_state.h
   a5xx-tri-state.py a5xx.xml.h a5xx.xml --c > a5xx_draw.h
+  a5xx-tri-state.py a5xx.xml.h a5xx.xml --c-vc > a5xx_draw_vc.h
 The second form writes a C function a5xx_draw_state() instead, with the
 render target (address, size, pitch, colour swap), the shaders (address,
 length, registers, FS constants) and the vertex buffer as parameters
@@ -67,7 +68,8 @@ def fl(x):
     if isinstance(x, E): return E('a5xx_fl(%s)' % x)
     return struct.unpack('<I', struct.pack('<f', x))[0]
 _x()
-SYM = sys.argv[3:] == ['--c']
+VC = sys.argv[3:] == ['--c-vc']   # a5xx_draw_state_vc: a second attribute (colour, offset 16) to the FS as a varying
+SYM = sys.argv[3:] == ['--c'] or VC
 if SYM:
     W, H_, PITCH = E('p->width'), E('p->height'), E('p->pitch')
     VSU, FSU, FSC, VSR, FSR = E('p->vs_units'), E('p->fs_units'), E('p->fs_constlen'), E('p->vs_regs'), E('p->fs_regs')
@@ -157,25 +159,34 @@ w(R('HLSQ_FS_CONSTLEN'), [FSC, FSU], 'HLSQ_FS_CONSTLEN/INSTRLEN')
 for s in ('HS', 'DS', 'GS', 'CS'):
     w(R('HLSQ_%s_CONSTLEN' % s), [0, 0], 'HLSQ_%s_CONSTLEN/INSTRLEN' % s)
 w(R('SP_VS_CTRL_REG0'), F('SP_VS_CTRL_REG0_FULLREGFOOTPRINT', VSR) | B('SP_VS_CTRL_REG0_BUFFER') | 0x2, 'SP_VS_CTRL_REG0')
-w(R('VPC_VAR_DISABLE', 0), [0xffffffff] * 4, 'VPC_VAR_DISABLE: no varyings')
-w(R('SP_VS_OUT_REG', 0), F('SP_VS_OUT_REG_A_REGID', 0) | F('SP_VS_OUT_REG_A_COMPMASK', 0xf), 'SP_VS_OUT_REG[0]: position = r0.xyzw')
-w(R('SP_VS_VPC_DST_REG', 0), 0, 'SP_VS_VPC_DST_REG[0]: position at loc 0')
+# varyings (VC): Mesa ir3_link_shaders: the FS input first (loc 0-3), the position after it (loc 4-7)
+NV = 4 if VC else 0
+if VC:
+    w(R('VPC_VAR_DISABLE', 0), [0xfffffff0] + [0xffffffff] * 3, 'VPC_VAR_DISABLE: varying components 0-3')
+    w(R('SP_VS_OUT_REG', 0), F('SP_VS_OUT_REG_A_REGID', 4) | F('SP_VS_OUT_REG_A_COMPMASK', 0xf) |
+      F('SP_VS_OUT_REG_B_REGID', 0) | F('SP_VS_OUT_REG_B_COMPMASK', 0xf), 'SP_VS_OUT_REG[0]: colour = r1, position = r0')
+    w(R('SP_VS_VPC_DST_REG', 0), F('SP_VS_VPC_DST_REG_OUTLOC1', 4), 'SP_VS_VPC_DST_REG[0]: colour at 0, position at 4')
+else:
+    w(R('VPC_VAR_DISABLE', 0), [0xffffffff] * 4, 'VPC_VAR_DISABLE: no varyings')
+    w(R('SP_VS_OUT_REG', 0), F('SP_VS_OUT_REG_A_REGID', 0) | F('SP_VS_OUT_REG_A_COMPMASK', 0xf), 'SP_VS_OUT_REG[0]: position = r0.xyzw')
+    w(R('SP_VS_VPC_DST_REG', 0), 0, 'SP_VS_VPC_DST_REG[0]: position at loc 0')
 VSOBJ = len(seq)
 w(R('SP_VS_OBJ_START_LO'), [A(1, 0), A(1, 1)], 'SP_VS_OBJ_START (patched)')
 w(R('PC_PRIM_VTX_CNTL'), 0, 'PC_PRIM_VTX_CNTL')
-w(R('SP_PRIMITIVE_CNTL'), F('SP_PRIMITIVE_CNTL_VSOUT', 1), 'SP_PRIMITIVE_CNTL')
-w(R('VPC_CNTL_0'), F('VPC_CNTL_0_STRIDE_IN_VPC', 4) | 0x10000, 'VPC_CNTL_0')
+w(R('SP_PRIMITIVE_CNTL'), F('SP_PRIMITIVE_CNTL_VSOUT', 2 if VC else 1), 'SP_PRIMITIVE_CNTL')
+w(R('VPC_CNTL_0'), F('VPC_CNTL_0_STRIDE_IN_VPC', 4 + NV) | (B('VPC_CNTL_0_VARYING') if VC else 0) | 0x10000, 'VPC_CNTL_0')
 FSOBJ = len(seq)
 w(R('SP_FS_OBJ_START_LO'), [A(2, 0), A(2, 1)], 'SP_FS_OBJ_START (patched)')
-w(R('HLSQ_CONTROL_0_REG'), [0x880, F('HLSQ_CONTROL_1_REG_PRIMALLOCTHRESHOLD', 63), 0xfcfcfcfc, 0xfcfcfcfc, 0xfcfcfcfc], 'HLSQ_CONTROL_0..4: no sysvals')
-w(R('SP_FS_CTRL_REG0'), 0x40002 | B('SP_FS_CTRL_REG0_BUFFER') | F('SP_FS_CTRL_REG0_FULLREGFOOTPRINT', FSR), 'SP_FS_CTRL_REG0')
+w(R('HLSQ_CONTROL_0_REG'), [0x880, F('HLSQ_CONTROL_1_REG_PRIMALLOCTHRESHOLD', 63), 0xfcfcfcfc, 0xfcfcfc00 if VC else 0xfcfcfcfc, 0xfcfcfcfc],
+  'HLSQ_CONTROL_0..4: ' + ('IJ_PERSP_PIXEL in r0.xy' if VC else 'no sysvals'))
+w(R('SP_FS_CTRL_REG0'), 0x40002 | (B('SP_FS_CTRL_REG0_VARYING') if VC else 0) | B('SP_FS_CTRL_REG0_BUFFER') | F('SP_FS_CTRL_REG0_FULLREGFOOTPRINT', FSR), 'SP_FS_CTRL_REG0')
 w(R('HLSQ_UPDATE_CNTL'), 0x020fffff, 'HLSQ_UPDATE_CNTL')
 w(R('VPC_GS_SIV_CNTL'), 0xffff, 'VPC_GS_SIV_CNTL')
 w(R('SP_SP_CNTL'), 0x10, 'SP_SP_CNTL')
-w(R('GRAS_CNTL'), 0, 'GRAS_CNTL')
-w(R('RB_RENDER_CONTROL0'), [0, 0], 'RB_RENDER_CONTROL0/1')
-w(R('SP_FS_OUTPUT_REG', 0), [0] + [NONE] * 7, 'SP_FS_OUTPUT_REG[0..7]: colour = r0')
-w(R('VPC_PACK'), F('VPC_PACK_NUMNONPOSVAR', 0) | F('VPC_PACK_PSIZELOC', 0xff), 'VPC_PACK')
+w(R('GRAS_CNTL'), B('GRAS_CNTL_IJ_PERSP_PIXEL') if VC else 0, 'GRAS_CNTL')
+w(R('RB_RENDER_CONTROL0'), [B('RB_RENDER_CONTROL0_IJ_PERSP_PIXEL') if VC else 0, 0], 'RB_RENDER_CONTROL0/1')
+w(R('SP_FS_OUTPUT_REG', 0), [4 if VC else 0] + [NONE] * 7, 'SP_FS_OUTPUT_REG[0..7]: colour = ' + ('r1' if VC else 'r0'))
+w(R('VPC_PACK'), F('VPC_PACK_NUMNONPOSVAR', NV) | F('VPC_PACK_PSIZELOC', 0xff), 'VPC_PACK')
 w(R('VPC_VARYING_INTERP_MODE', 0), [0] * 8, 'VPC_VARYING_INTERP_MODE')
 w(R('VPC_VARYING_PS_REPL_MODE', 0), [0] * 8, 'VPC_VARYING_PS_REPL_MODE')
 w(R('VFD_CONTROL_1'), [F('VFD_CONTROL_1_REGID4VTX', NONE) | F('VFD_CONTROL_1_REGID4INST', NONE) | 0xfc0000, 0xfcfc, 0xfcfc, 0xfc, 0], 'VFD_CONTROL_1..5')
@@ -190,12 +201,13 @@ w(R('RB_DEPTH_PLANE_CNTL'), 0, 'RB_DEPTH_PLANE_CNTL')
 w(R('GRAS_SU_DEPTH_PLANE_CNTL'), 0, 'GRAS_SU_DEPTH_PLANE_CNTL')
 sc = F('GRAS_SC_SCREEN_SCISSOR_TL_0_X', W - 1) | F('GRAS_SC_SCREEN_SCISSOR_TL_0_Y', H_ - 1)
 w(R('GRAS_SC_SCREEN_SCISSOR_TL_0'), [0, sc], 'GRAS_SC_SCREEN_SCISSOR')
-w(R('GRAS_CL_VPORT_XOFFSET_0'), [fl(W / 2), fl(W / 2), fl(H_ / 2), fl(H_ / 2), fl(0.0), fl(1.0)], 'GRAS_CL_VPORT_X/Y/Z OFFSET/SCALE')
+YS = E('a5xx_fl(p->yup ? -(float)p->height / 2 : (float)p->height / 2)') if SYM else fl(H_ / 2)
+w(R('GRAS_CL_VPORT_XOFFSET_0'), [fl(W / 2), fl(W / 2), fl(H_ / 2), YS, fl(0.0), fl(1.0)], 'GRAS_CL_VPORT_X/Y/Z OFFSET/SCALE (yup: Metal, y up)')
 w(R('GRAS_SC_VIEWPORT_SCISSOR_TL_0'), [0, sc], 'GRAS_SC_VIEWPORT_SCISSOR')
 w(R('GRAS_CL_VIEWPORT_ZCLAMP_NEAR_0'), [fl(0.0), fl(1.0)], 'GRAS_CL_VIEWPORT_ZCLAMP')
 w(R('RB_VIEWPORT_ZCLAMP_NEAR'), [fl(0.0), fl(1.0)], 'RB_VIEWPORT_ZCLAMP')
 w(R('GRAS_SU_CNTL'), F('GRAS_SU_CNTL_LINEHALFWIDTH', 2), 'GRAS_SU_CNTL: no culling')
-w(R('PC_PRIMITIVE_CNTL'), F('PC_PRIMITIVE_CNTL_STRIDE_IN_VPC', 4), 'PC_PRIMITIVE_CNTL')
+w(R('PC_PRIMITIVE_CNTL'), F('PC_PRIMITIVE_CNTL_STRIDE_IN_VPC', 4 + NV), 'PC_PRIMITIVE_CNTL')
 w(R('GRAS_CL_CNTL'), 0, 'GRAS_CL_CNTL')
 w(R('GRAS_CL_GUARDBAND_CLIP_ADJ'), 0, 'GRAS_CL_GUARDBAND_CLIP_ADJ')
 w(R('RB_FS_OUTPUT_CNTL'), F('RB_FS_OUTPUT_CNTL_MRT', 1), 'RB_FS_OUTPUT_CNTL')
@@ -209,23 +221,34 @@ w(R('TPL1_FS_TEX_COUNT'), 0, 'TPL1_FS_TEX_COUNT')
 # vertex fetch: one RGBA32F attribute -> r0.xyzw
 VFD = len(seq)
 w(R('VFD_FETCH_BASE_LO', 0), [A(3, 0), A(3, 1), VBSZ, VBST], 'VFD_FETCH[0] BASE (patched), SIZE, STRIDE')
-w(R('VFD_DECODE_INSTR', 0), [F('VFD_DECODE_INSTR_IDX', 0) | F('VFD_DECODE_INSTR_FORMAT', 130) | B('VFD_DECODE_INSTR_UNK30') | B('VFD_DECODE_INSTR_FLOAT'), 1], 'VFD_DECODE[0] RGBA32F, STEP_RATE')
-w(R('VFD_DEST_CNTL', 0), F('VFD_DEST_CNTL_INSTR_WRITEMASK', 0xf) | F('VFD_DEST_CNTL_INSTR_REGID', 0), 'VFD_DEST_CNTL[0] -> r0')
-w(R('VFD_CONTROL_0'), F('VFD_CONTROL_0_VTXCNT', 1), 'VFD_CONTROL_0')
+DEC = F('VFD_DECODE_INSTR_IDX', 0) | F('VFD_DECODE_INSTR_FORMAT', 130) | B('VFD_DECODE_INSTR_UNK30') | B('VFD_DECODE_INSTR_FLOAT')
+DST = F('VFD_DEST_CNTL_INSTR_WRITEMASK', 0xf)
+if VC:
+    w(R('VFD_DECODE_INSTR', 0), [DEC, 1, DEC | (16 << 5), 1], 'VFD_DECODE[0..1] RGBA32F position, RGBA32F colour at 16')
+    w(R('VFD_DEST_CNTL', 0), [DST | F('VFD_DEST_CNTL_INSTR_REGID', 0), DST | F('VFD_DEST_CNTL_INSTR_REGID', 4)], 'VFD_DEST_CNTL[0..1] -> r0, r1')
+    w(R('VFD_CONTROL_0'), F('VFD_CONTROL_0_VTXCNT', 2), 'VFD_CONTROL_0')
+else:
+    w(R('VFD_DECODE_INSTR', 0), [DEC, 1], 'VFD_DECODE[0] RGBA32F, STEP_RATE')
+    w(R('VFD_DEST_CNTL', 0), DST | F('VFD_DEST_CNTL_INSTR_REGID', 0), 'VFD_DEST_CNTL[0] -> r0')
+    w(R('VFD_CONTROL_0'), F('VFD_CONTROL_0_VTXCNT', 1), 'VFD_CONTROL_0')
 w(R('VFD_INDEX_OFFSET'), [0, 0], 'VFD_INDEX_OFFSET, VFD_INSTANCE_START_OFFSET')
 def par(v):
     return (0x9669 >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1
 if SYM:
-    print('/* generated by tools/ios/a5xx-tri-state.py --c: one draw\'s state, Mesa fd5 order (MIT) */')
+    print('/* generated by tools/ios/a5xx-tri-state.py %s: one draw\'s state, Mesa fd5 order (MIT) */' % sys.argv[3])
+    print('#ifndef A5XX_DRAW_STRUCT')
+    print('#define A5XX_DRAW_STRUCT')
     print('struct a5xx_draw {')
     print('\tuint64_t rt, vs, fs, vb;')
     print('\tuint32_t width, height, pitch, swap;         /* pitch in bytes, a multiple of 64; swap 0 RGBA, 3 BGRA (WZYX) */')
     print('\tuint32_t vs_units, fs_units, vs_regs, fs_regs, fs_constlen;')
     print('\tuint32_t vb_size, vb_stride;')
+    print('\tuint32_t yup;                               /* 1: y up (Metal), viewport y scale negative */')
     print('};')
     print('static inline uint32_t a5xx_fl(float f) { union { float f; uint32_t u; } x = { f }; return x.u; }')
+    print('#endif')
     print('static uint32_t')
-    print('a5xx_draw_state(volatile uint32_t *o, const struct a5xx_draw *p)')
+    print('a5xx_draw_state%s(volatile uint32_t *o, const struct a5xx_draw *p)' % ('_vc' if VC else ''))
     print('{')
     print('\tuint32_t n = 0;')
     for reg, vals, c in seq:

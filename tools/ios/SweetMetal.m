@@ -39,6 +39,7 @@
  * CPU paths until the device can do real work.
  */
 #include "sgpu.h"
+#include "fs_vcolor.h"
 
 typedef signed char BOOL;
 @class Protocol;
@@ -53,6 +54,7 @@ extern id class_createInstance(Class, size_t);
 extern const char *NSGetSizeAndAlignment(const char *, unsigned long *, unsigned long *);
 typedef const struct __CFString *CFStringRef;
 extern CFStringRef CFStringCreateWithCString(void *, const char *, uint32_t);
+extern int CFStringGetCString(CFStringRef, char *, long, uint32_t);
 extern const char *getprogname(void);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int strcmp(const char *, const char *);
@@ -89,7 +91,7 @@ static const uint32_t fs_const[32] = {
 	0x00000002, 0x20244002, 0x00000003, 0x20244003,         /* r0.z/w */
 	0x00000000, 0x00000500, 0x00000000, 0x03000000,         /* (rpt5)nop, end */
 };
-static struct sg_kernel kvs, kfs;
+static struct sg_kernel kvs, kfs, kvs2, kfsvc;  /* kvs2/kfsvc: the vertex-colour pipeline (position r0, colour r1) */
 static struct sg_buffer fullscreen;     /* the clear's quad, a strip within the viewport (boot 258: a triangle out to 3,3 left 8192 of 65536 pixels) */
 static id device;                       /* the one device */
 static unsigned int accel;
@@ -200,6 +202,11 @@ resolve_zero(Class cls, const char *who, SEL asked)
 - (void)didModifyRange:(NSRange)r { (void)r; }  /* shared memory; the kernel cleans it at submit */
 @end
 
+@interface SweetMetalPipelineVC : SweetObject
+@end
+@implementation SweetMetalPipelineVC
+@end
+
 @interface SweetMetalPipeline : SweetObject {
 @public
 	struct sg_kernel k;
@@ -295,6 +302,7 @@ make(Class c)
 	uint64_t vboff;
 	uint32_t color[16 * 4];
 	uint32_t ncolor;
+	int vcolor;             /* the vertex-colour pipeline */
 }
 + (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc;
 @end
@@ -430,7 +438,7 @@ make(Class c)
 static struct sg_target
 target_of(SweetMetalTexture *t)
 {
-	struct sg_target g = { &t->b, t->base, t->width, t->height, t->pitch, t->format == 80 || t->format == 81 };
+	struct sg_target g = { &t->b, t->base, t->width, t->height, t->pitch, t->format == 80 || t->format == 81, 1 /* y up */ };
 	return g;
 }
 
@@ -463,7 +471,7 @@ target_of(SweetMetalTexture *t)
 }
 - (void)setRenderPipelineState:(id)p
 {
-	(void)p;        /* the one fixed pipeline */
+	vcolor = p && object_getClass(p) == (Class)[SweetMetalPipelineVC class];
 }
 - (void)setVertexBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
 {
@@ -510,7 +518,11 @@ target_of(SweetMetalTexture *t)
 		return;
 	}
 	struct sg_target g = target_of(target);
-	sg_draw(&owner->cb, &g, &kvs, &kfs, color, ncolor ? ncolor : 1, vb, vboff, 16, (uint32_t)first, (uint32_t)count, prim);
+	if (vcolor) {
+		sg_draw(&owner->cb, &g, &kvs2, &kfsvc, 0, 0, vb, vboff, 32, (uint32_t)first, (uint32_t)count, prim | SG_VCOLOR);
+	} else {
+		sg_draw(&owner->cb, &g, &kvs, &kfs, color, ncolor ? ncolor : 1, vb, vboff, 16, (uint32_t)first, (uint32_t)count, prim);
+	}
 }
 - (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count instanceCount:(uint64_t)n
 {
@@ -544,6 +556,7 @@ target_of(SweetMetalTexture *t)
 		0xbf800000, 0x3f800000, 0, 0x3f800000, 0x3f800000, 0x3f800000, 0, 0x3f800000,
 	};
 	if (sg_kernel_new(&dev, &kvs, vs_pass, 1, 1) || sg_kernel_new(&dev, &kfs, fs_const, 1, 1) ||
+	    sg_kernel_new(&dev, &kvs2, vs_pass, 1, 2) || sg_kernel_new(&dev, &kfsvc, fs_vcolor, FS_VCOLOR_UNITS, 2) ||
 	    sg_buffer_new(&dev, &fullscreen, 4096)) {
 		say("SweetMetal: no memory for the fixed pipeline");
 	} else {
@@ -651,11 +664,21 @@ target_of(SweetMetalTexture *t)
 
 - (id)newRenderPipelineStateWithDescriptor:(id)d error:(id *)err
 {
-	(void)d;
 	if (err) {
 		*err = (id)0;
 	}
-	return make([SweetObject class]);       /* the one fixed pipeline: nothing to hold */
+	/*
+	 * Two fixed pipelines until there is a shader compiler: position from
+	 * vertex buffer 0 (float4) and the colour from fragment bytes 0; or, for
+	 * a descriptor labelled "sweet.vertexcolor", float4 position + float4
+	 * colour per vertex (stride 32), the colour interpolated.
+	 */
+	char l[64] = "";
+	id label = d ? MSG(id)(d, sel_registerName("label")) : 0;
+	if (label) {
+		CFStringGetCString((CFStringRef)label, l, sizeof(l), 0x08000100 /* UTF-8 */);
+	}
+	return make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] : [SweetObject class]);
 }
 
 - (id)newCommandQueue
