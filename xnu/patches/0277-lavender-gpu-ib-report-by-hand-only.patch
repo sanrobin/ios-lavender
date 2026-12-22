@@ -1,0 +1,32 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0277: the IB report only by hand
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -549,6 +549,12 @@
+  */
+ /* ml_phys_read_word: machine_routines.h (0275) */
+ 
++/*
++ * 0277: only by hand ("gpu ib"). Boots 228, 229 and 231 lost the USB
++ * command thread (and the SD log) right after gputest's compute hang with
++ * this report in the hang and timeout paths; boot 227 without it stayed
++ * reachable. Reading the IB registers of a hung CP may stall the bus.
++ */
+ static void
+ gpu_ib_report(const char *why)
+ {
+@@ -1593,12 +1599,8 @@
+ 				gpu_present_on = 0;
+ 				printf("SWEET GPU: fence %u not done after %llu ms, rptr stuck at %u (status %08x): GPU marked hung\n",
+ 				    f, us / 1000, rp0, gr(0x4f5));
+-				gpu_ib_report("hang");
+ 				return EIO;
+ 			}
+-			if (gr(0xb18) != 0) {           /* 0274: a CP error: say where */
+-				gpu_ib_report("timeout with a CP error");
+-			}
+ 			return ETIMEDOUT;
+ 		}
+ 		if (spin < 200) {
