@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "tri_state.h"
+#include "cs_fill.h"
 
 /* --- the few system calls used (libSystem and IOKit stubs: tools/ios/libSystem.tbd, IOKit.tbd) --- */
 typedef unsigned int mach_port_t;
@@ -114,6 +115,116 @@ static void pkt7(uint32_t op, uint32_t cnt) { put(0x70000000u | cnt | (parity(cn
 static void reg1(uint32_t reg, uint32_t v) { pkt4(reg, 1); put(v); }
 
 #define W 256
+
+static uint64_t
+deadline_ns(uint64_t add)
+{
+	struct mach_timebase_info tb;
+	mach_timebase_info(&tb);
+	return mach_continuous_time() * tb.numer / tb.denom + add;
+}
+
+/*
+ * Stage two: a compute dispatch from userland, 4 workgroups of 64
+ * invocations (cs_fill.asm). Every invocation writes its own slot of a
+ * 1024-word buffer; the other 768 words must stay canary. The registers
+ * are Mesa's fd5_compute.c (MIT) for this shader.
+ */
+static void
+compute(struct bo *cmd, struct bo *mem)
+{
+	char t[120];
+	struct bo out;
+	const uint32_t canary = 0xdeadbeef, cval = 0x1234, K = 0x9e3779b1u;
+	int r = bo_new(&out, 4096);
+	if (r) {
+		snprintf(t, sizeof(t), "compute: buffer %#x", r);
+		say(t);
+		return;
+	}
+	for (int i = 0; i < 1024; i++) {
+		out.cpu[i] = canary;
+	}
+	cs = cmd->cpu;
+	csn = 0;
+	pkt7(0x26, 0);
+	reg1(0xe580, 0);                        /* SP_SP_CNTL */
+	reg1(0xe784, 0x880);                    /* HLSQ_CONTROL_0: CS TWO_QUADS */
+	reg1(0xe5f0, (5u << 10) | (3u << 25) | 6u);     /* SP_CS_CTRL_REG0: 5 full regs, branchstack 3 */
+	reg1(0xe790, 1);                        /* HLSQ_CS_CONFIG: enabled */
+	reg1(0xe796, CS_FILL_UNITS << 1);       /* HLSQ_CS_CNTL: INSTRLEN */
+	reg1(0xe589, 1);                        /* SP_CS_CONFIG: enabled */
+	pkt4(0xe7dc, 2); put(1); put(CS_FILL_UNITS);    /* HLSQ_CS_CONSTLEN, HLSQ_CS_INSTRLEN */
+	pkt4(0xe5f3, 2); put((uint32_t)(mem->iova + 0x800)); put((uint32_t)((mem->iova + 0x800) >> 32));
+	reg1(0xe78a, 0x1f00000);                /* HLSQ_UPDATE_CNTL */
+	pkt4(0xe7b7, 2);                        /* HLSQ_CS_CNTL_0: wgid r1.x, local id r0.x; CNTL_1 */
+	put(4u | (0xfcu << 8) | (0xfcu << 16) | (0u << 24)); put(1);
+	pkt7(48, 3 + CS_FILL_UNITS * 32);       /* CP_LOAD_STATE4: CS shader, direct */
+	put((13u << 18) | ((uint32_t)CS_FILL_UNITS << 22)); put(0); put(0);
+	for (unsigned i = 0; i < CS_FILL_UNITS * 32; i++) {
+		put(cs_fill[i]);
+		mem->cpu[0x200 + i] = cs_fill[i];
+	}
+	pkt7(48, 3 + 8);                        /* CP_LOAD_STATE4: CS constants c0, c1 */
+	put((13u << 18) | (2u << 22)); put(1); put(0);
+	put(cval); put(0); put(0); put(0);
+	put((uint32_t)out.iova); put((uint32_t)(out.iova >> 32)); put(0); put(0);
+	reg1(0xe751, 0);                        /* TPL1_CS_TEX_COUNT */
+	pkt4(0xe7b0, 7);                        /* HLSQ_CS_NDRANGE: 1 dim, local 64, global 256 */
+	put(1u | (63u << 2)); put(256); put(0); put(1); put(0); put(1); put(0);
+	pkt4(0xe7b9, 3); put(1); put(1); put(1);        /* HLSQ_CS_KERNEL_GROUP_X/Y/Z */
+	pkt7(51, 4); put(0); put(4); put(1); put(1);    /* CP_EXEC_CS: 4x1x1 groups */
+	pkt7(0x26, 0);
+	pkt7(0x46, 4); put(4);                  /* CACHE_FLUSH_TS: the stores out of UCHE */
+	put((uint32_t)(mem->iova + 0xc00)); put((uint32_t)((mem->iova + 0xc00) >> 32)); put(1);
+	pkt7(0x26, 0);
+
+	struct MsmSubmitBo bos[3] = { { 1, cmd->handle, 0 }, { 3, mem->handle, 0 }, { 3, out.handle, 0 } };
+	struct MsmSubmitCmd cmds[1] = { { 1, 0, 0, csn * 4, 0, 0, 0 } };
+	struct MsmGemSubmit sub = { 0 };
+	sub.nr_bos = 3;
+	sub.nr_cmds = 1;
+	sub.bos = (uint64_t)(uintptr_t)bos;
+	sub.cmds = (uint64_t)(uintptr_t)cmds;
+	uint64_t t0 = mach_continuous_time();
+	r = req(kGemSubmit, &sub, sizeof(sub));
+	if (r) {
+		snprintf(t, sizeof(t), "compute: submit %#x", r);
+		say(t);
+		return;
+	}
+	uint64_t dl = deadline_ns(2000000000ull);
+	struct MsmGemCpuPrep prep = { out.handle, 1, { (int64_t)(dl / 1000000000ull), (int64_t)(dl % 1000000000ull) } };
+	r = req(kGemCpuPrep, &prep, sizeof(prep));
+	struct mach_timebase_info tb;
+	mach_timebase_info(&tb);
+	uint64_t us = (mach_continuous_time() - t0) * tb.numer / tb.denom / 1000;
+	uint32_t good = 0, bad = 0, kept = 0, first = 1024;
+	for (uint32_t i = 0; i < 1024; i++) {
+		uint32_t v = out.cpu[i];
+		if (i < 256) {
+			if (v == i * K + cval) {
+				good++;
+			} else {
+				bad++;
+				first = first < i ? first : i;
+			}
+		} else {
+			kept += v == canary;
+		}
+	}
+	snprintf(t, sizeof(t), "compute: %u words (dwords %u) fence %u prep %#x %llu us: %u of 256 right, %u wrong, %u of 768 canary",
+	    256u, csn, sub.fence, r, (unsigned long long)us, good, bad, kept);
+	say(t);
+	if (bad) {
+		snprintf(t, sizeof(t), "compute: first wrong [%u] = %08x (want %08x), [1] %08x [64] %08x", first,
+		    out.cpu[first], first * K + cval, out.cpu[1], out.cpu[64]);
+		say(t);
+	}
+	if (good == 256 && kept == 768) {
+		say("compute: COMPUTE FROM USERLAND (256 invocations, 4 workgroups)");
+	}
+}
 
 int
 main(void)
@@ -247,6 +358,7 @@ main(void)
 	snprintf(t, sizeof(t), "cpu_prep %#x after %llu us: %u pixels %08x, %u untouched, %u other%s", r,
 	    (unsigned long long)us, hit, want, untouched, other, hit > 4000 && hit < 12000 ? ": TRIANGLE FROM USERLAND" : "");
 	say(t);
+	compute(&cmd, &mem);
 	IOServiceClose(c);
 	return 0;
 }
