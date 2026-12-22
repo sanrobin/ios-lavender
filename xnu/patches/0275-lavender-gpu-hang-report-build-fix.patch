@@ -1,0 +1,15 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0275: 0274 build fix (ml_phys_read_word is declared)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -547,7 +547,7 @@
+  * CP_INTERRUPT_STATUS = 1 (OPCODE_ERROR), rptr stuck, nothing written.
+  * IB1_BASE is the next fetch (the ROQ prefetches), IB1_BUFSZ what is left.
+  */
+-extern unsigned int ml_phys_read_word(addr64_t);
++/* ml_phys_read_word: machine_routines.h (0275) */
+ 
+ static void
+ gpu_ib_report(const char *why)
