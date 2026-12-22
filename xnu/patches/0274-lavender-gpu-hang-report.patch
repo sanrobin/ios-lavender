@@ -1,0 +1,65 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0274: where the CP stopped, on a hang and with "gpu ib"
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -542,6 +542,35 @@
+ 	    rd(smmu, 0xc00), rd(smmu, 0x1000));
+ }
+ 
++/*
++ * 0274: where the CP stopped. Boot 227: gputest's compute IB left
++ * CP_INTERRUPT_STATUS = 1 (OPCODE_ERROR), rptr stuck, nothing written.
++ * IB1_BASE is the next fetch (the ROQ prefetches), IB1_BUFSZ what is left.
++ */
++extern unsigned int ml_phys_read_word(addr64_t);
++
++static void
++gpu_ib_report(const char *why)
++{
++	uint64_t ib1 = gr(0xb1f) | ((uint64_t)gr(0xb20) << 32);
++	uint32_t ib1left = gr(0xb21);
++	uint64_t ib2 = gr(0xb22) | ((uint64_t)gr(0xb23) << 32);
++	uint32_t ib2left = gr(0xb24);
++	printf("SWEET GPU: %s: ib1 %llx left %u, ib2 %llx left %u, cpint %x hwfault %x status %08x rptr %u wptr %u\n",
++	    why, ib1, ib1left, ib2, ib2left, gr(0xb18), gr(0xb1a), gr(0x4f5), gr(0x806), g.wptr & 1023);
++	if (ib1 >= 0x80000000ull && ib1 < 0x200000000ull) {    /* RAM: the 24 dwords before the fetch point */
++		uint64_t a = (ib1 - 96) & ~3ull;
++		for (int r = 0; r < 3; r++) {
++			uint32_t v[8];
++			for (int i = 0; i < 8; i++) {
++				v[i] = ml_phys_read_word((addr64_t)(a + (uint64_t)(r * 8 + i) * 4));
++			}
++			printf("SWEET GPU:   %llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", a + (uint64_t)r * 32,
++			    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++		}
++	}
++}
++
+ static void
+ gpu_report(char *out, size_t n)
+ {
+@@ -1573,8 +1602,12 @@
+ 				gpu_present_on = 0;
+ 				printf("SWEET GPU: fence %u not done after %llu ms, rptr stuck at %u (status %08x): GPU marked hung\n",
+ 				    f, us / 1000, rp0, gr(0x4f5));
++				gpu_ib_report("hang");
+ 				return EIO;
+ 			}
++			if (gr(0xb18) != 0) {           /* 0274: a CP error: say where */
++				gpu_ib_report("timeout with a CP error");
++			}
+ 			return ETIMEDOUT;
+ 		}
+ 		if (spin < 200) {
+@@ -2096,6 +2129,9 @@
+ 		gpu_clock(mhz, out, n);
+ 	} else if (strcmp(c, "gpu bench") == 0 && g.started) {
+ 		gpu_bench(out, n);
++	} else if (strcmp(c, "gpu ib") == 0 && g.started) {       /* 0274 */
++		gpu_ib_report("ib");
++		snprintf(out, n, "ib1 %x%08x left %u cpint %x (details in the log)", gr(0xb20), gr(0xb1f), gr(0xb21), gr(0xb18));
+ 	} else if (strcmp(c, "gpu users on") == 0 && g.started) {      /* 0272: after a start by hand */
+ 		gpu_users_ok = 1;
+ 		snprintf(out, n, "open to programs");
