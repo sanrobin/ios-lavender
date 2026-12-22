@@ -40,6 +40,7 @@
  */
 #include "sgpu.h"
 #include "fs_vcolor.h"
+#include "fs_tex.h"
 
 typedef signed char BOOL;
 @class Protocol;
@@ -92,6 +93,8 @@ static const uint32_t fs_const[32] = {
 	0x00000000, 0x00000500, 0x00000000, 0x03000000,         /* (rpt5)nop, end */
 };
 static struct sg_kernel kvs, kfs, kvs2, kfsvc;  /* kvs2/kfsvc: the vertex-colour pipeline (position r0, colour r1) */
+static struct sg_kernel kfstex;                 /* the texture pipeline's FS (fs_tex.asm) */
+static struct sg_buffer border;                 /* zeroed border colours for the sampler */
 static struct sg_buffer fullscreen;     /* the clear's quad, a strip within the viewport (boot 258: a triangle out to 3,3 left 8192 of 65536 pixels) */
 static id device;                       /* the one device */
 static unsigned int accel;
@@ -206,6 +209,11 @@ resolve_zero(Class cls, const char *who, SEL asked)
 @end
 @implementation SweetMetalPipelineVC
 @end
+/* "sweet.texture": float4 position + float4 (u, v, -, -) a vertex; colour = fragment texture 0, nearest */
+@interface SweetMetalPipelineTex : SweetObject
+@end
+@implementation SweetMetalPipelineTex
+@end
 
 @interface SweetMetalPipeline : SweetObject {
 @public
@@ -303,6 +311,8 @@ make(Class c)
 	uint32_t color[16 * 4];
 	uint32_t ncolor;
 	int vcolor;             /* the vertex-colour pipeline */
+	int textured;           /* the texture pipeline */
+	id ftex;                /* fragment texture 0 (a SweetMetalTexture) */
 }
 + (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc;
 @end
@@ -315,6 +325,7 @@ make(Class c)
 		say("SweetMetal: no memory for a command buffer");
 		return (id)0;
 	}
+	b->cb.border = &border;
 	b->ok = 1;
 	sg_use(&b->cb, &b->upload, SG_READ);
 	return b;
@@ -472,6 +483,13 @@ target_of(SweetMetalTexture *t)
 - (void)setRenderPipelineState:(id)p
 {
 	vcolor = p && object_getClass(p) == (Class)[SweetMetalPipelineVC class];
+	textured = p && object_getClass(p) == (Class)[SweetMetalPipelineTex class];
+}
+- (void)setFragmentTexture:(id)t atIndex:(uint64_t)i
+{
+	if (i == 0) {
+		ftex = t;
+	}
 }
 - (void)setVertexBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
 {
@@ -518,7 +536,17 @@ target_of(SweetMetalTexture *t)
 		return;
 	}
 	struct sg_target g = target_of(target);
-	if (vcolor) {
+	if (textured) {
+		SweetMetalTexture *x = (SweetMetalTexture *)ftex;
+		if (x == 0 || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
+			owner->ok = 0;
+			say("SweetMetal: textured draw without a texture of ours: refused");
+			return;
+		}
+		struct sg_tex st = { &x->b, x->base, x->width, x->height, x->pitch, x->format == 80 || x->format == 81, 0 };
+		sg_texture(&owner->cb, &st);
+		sg_draw(&owner->cb, &g, &kvs2, &kfstex, 0, 0, vb, vboff, 32, (uint32_t)first, (uint32_t)count, prim | SG_TEXTURE);
+	} else if (vcolor) {
 		sg_draw(&owner->cb, &g, &kvs2, &kfsvc, 0, 0, vb, vboff, 32, (uint32_t)first, (uint32_t)count, prim | SG_VCOLOR);
 	} else {
 		sg_draw(&owner->cb, &g, &kvs, &kfs, color, ncolor ? ncolor : 1, vb, vboff, 16, (uint32_t)first, (uint32_t)count, prim);
@@ -557,6 +585,7 @@ target_of(SweetMetalTexture *t)
 	};
 	if (sg_kernel_new(&dev, &kvs, vs_pass, 1, 1) || sg_kernel_new(&dev, &kfs, fs_const, 1, 1) ||
 	    sg_kernel_new(&dev, &kvs2, vs_pass, 1, 2) || sg_kernel_new(&dev, &kfsvc, fs_vcolor, FS_VCOLOR_UNITS, 2) ||
+	    sg_kernel_new(&dev, &kfstex, fs_tex, FS_TEX_UNITS, 3) || sg_buffer_new(&dev, &border, 4096) ||
 	    sg_buffer_new(&dev, &fullscreen, 4096)) {
 		say("SweetMetal: no memory for the fixed pipeline");
 	} else {
@@ -678,7 +707,8 @@ target_of(SweetMetalTexture *t)
 	if (label) {
 		CFStringGetCString((CFStringRef)label, l, sizeof(l), 0x08000100 /* UTF-8 */);
 	}
-	return make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] : [SweetObject class]);
+	return make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] :
+	    strcmp(l, "sweet.texture") == 0 ? [SweetMetalPipelineTex class] : [SweetObject class]);
 }
 
 - (id)newCommandQueue

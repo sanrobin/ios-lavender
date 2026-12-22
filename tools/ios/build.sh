@@ -17,6 +17,7 @@ ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/gput
 # sgtest: the sgpu library's test (sgpu.c, sgtest.c)
 python3 "$D/ir3asm.py" "$D/cs_copy.asm" cs_copy > "$3/cs_copy.h"
 python3 "$D/ir3asm.py" "$D/fs_vcolor.asm" fs_vcolor > "$3/fs_vcolor.h"
+python3 "$D/ir3asm.py" "$D/fs_tex.asm" fs_tex > "$3/fs_tex.h"
 for f in sgpu sgtest; do
 	clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I"$3" -I"$D" -c "$D/$f.c" -o "$3/$f.o"
 done

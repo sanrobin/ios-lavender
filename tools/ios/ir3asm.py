@@ -98,6 +98,12 @@ def one_op(line):
         lo = (s1 | (1 << 12 if k1 == 'c' else 0)) | s3 << 16
         hi = reg(args[0]) | rpt << 8 | s2 << 15 | CAT3[op] << 23 | 3 << 29
         return lo, hi
+    if op == 'sam.f32':
+        # cat5 SAM (opc 3), (f32)(xyzw): sam.f32 rD, rCOORD (x, y in two registers), samp, tex
+        samp, tex = int(args[2], 0), int(args[3], 0)
+        lo = 1 | reg(args[1]) << 1 | samp << 21 | tex << 25
+        hi = reg(args[0]) | 0xf << 8 | 1 << 12 | 3 << 22 | 5 << 29
+        return lo, hi
     if op == 'stg.u32':
         a = re.fullmatch(r'g\[(r\d+\.[xyzw])\]', args[0])
         n = int(args[2], 0)

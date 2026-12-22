@@ -45,6 +45,12 @@ struct sg_kernel {
 
 struct sg_submit_bo { uint32_t flags, handle; uint64_t presumed; };
 
+struct sg_tex {
+	const struct sg_buffer *buf;
+	uint64_t offset;
+	uint32_t width, height, pitch, bgra;
+	uint32_t linear;                /* 1: bilinear, else nearest; clamped to the edge */
+};
 struct sg_cmdbuf {
 	struct sg_device *dev;
 	struct sg_buffer stream;        /* PM4; the last 64 bytes hold the end marker */
@@ -55,6 +61,8 @@ struct sg_cmdbuf {
 	uint32_t dispatches;
 	uint32_t draws;
 	int err;                        /* first error while filling; commit refuses */
+	struct sg_tex tex;               /* sg_texture: for SG_TEXTURE draws */
+	const struct sg_buffer *border;  /* zeroed: TPL1 border colours */
 };
 
 enum { SG_READ = 1, SG_WRITE = 2 };
@@ -109,6 +117,13 @@ enum { SG_TRIANGLES = 4, SG_TRISTRIP = 6 };     /* DI_PT_TRILIST, DI_PT_TRISTRIP
  * FS reads it with bary.f, fs_vcolor.asm; the VS needs 2 registers).
  */
 enum { SG_VCOLOR = 0x100 };
+/*
+ * SG_TEXTURE (with SG_VCOLOR's layout: the second attribute is the
+ * texture coordinate u, v, -, -): the FS samples texture 0 (fs_tex.asm),
+ * set by sg_texture for the draws after it.
+ */
+enum { SG_TEXTURE = 0x200 };
+void sg_texture(struct sg_cmdbuf *cb, const struct sg_tex *t);
 void sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
     uint32_t first, uint32_t count, uint32_t prim);

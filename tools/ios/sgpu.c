@@ -415,6 +415,47 @@ ccu_flush(struct sg_cmdbuf *cb)
  * CP_DRAW_INDX_OFFSET with auto indices.
  */
 void
+sg_texture(struct sg_cmdbuf *cb, const struct sg_tex *t)
+{
+	cb->tex = *t;
+	sg_use(cb, t->buf, SG_READ);
+}
+
+/*
+ * Texture 0 and sampler 0 for the FS, as Mesa fd5_emit.c emit_textures
+ * (MIT): CP_LOAD_STATE4 to SB4_FS_TEX (6), the sampler as ST4_SHADER (4
+ * dwords), the texture as ST4_CONSTANTS (12); TPL1_FS_TEX_COUNT 1 and the
+ * border colour base.
+ */
+static void
+emit_texture(struct sg_cmdbuf *cb)
+{
+	const struct sg_tex *t = &cb->tex;
+	uint64_t a = t->buf->gpu + t->offset;
+	uint32_t f = t->linear ? 1 : 0;
+	pkt7(cb, CP_LOAD_STATE4, 3 + 4);
+	put(cb, (SS4_DIRECT << 16) | (6u << 18) | (1u << 22));
+	put(cb, 0 /* ST4_SHADER */); put(cb, 0);
+	put(cb, f << 1 | f << 3 | 1u << 5 | 1u << 8 | 1u << 11);        /* TEX_SAMP_0: XY_MAG/MIN, WRAP_S/T/R clamp to edge */
+	put(cb, 0); put(cb, 0); put(cb, 0);                             /* TEX_SAMP_1..3: LOD 0, normalised coordinates */
+	pkt7(cb, CP_LOAD_STATE4, 3 + 12);
+	put(cb, (SS4_DIRECT << 16) | (6u << 18) | (1u << 22));
+	put(cb, ST4_CONSTANTS); put(cb, 0);
+	put(cb, 0u << 4 | 1u << 7 | 2u << 10 | 3u << 13 | 48u << 22 | (t->bgra ? 1u : 0u) << 30);     /* TEX_CONST_0: XYZW, TFMT5_8_8_8_8_UNORM, swap WXYZ for BGRA */
+	put(cb, t->width | t->height << 15);                            /* TEX_CONST_1 */
+	put(cb, t->pitch << 7 | 1u << 29);                              /* TEX_CONST_2: pitch in bytes, A5XX_TEX_2D */
+	put(cb, 0);                                                     /* TEX_CONST_3 */
+	put(cb, (uint32_t)a & ~31u); put(cb, (uint32_t)(a >> 32) | 1u << 17);     /* TEX_CONST_4/5: base, depth 1 */
+	for (int i = 6; i < 12; i++) {
+		put(cb, 0);
+	}
+	reg1(cb, 0xe750, 1);                                            /* TPL1_FS_TEX_COUNT */
+	if (cb->border) {
+		pkt4(cb, 0xe706, 2); put(cb, (uint32_t)cb->border->gpu); put(cb, (uint32_t)(cb->border->gpu >> 32));   /* TPL1_TP_BORDER_COLOR_BASE_ADDR */
+	}
+}
+
+void
 sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
     uint32_t first, uint32_t count, uint32_t prim)
@@ -453,7 +494,12 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		.vs_units = vs->units, .fs_units = fs->units, .vs_regs = vs->fullregs, .fs_regs = fs->fullregs,
 		.fs_constlen = nvec4 ? nvec4 : 1, .vb_size = stride * count, .vb_stride = stride, .yup = t->yup,
 	};
-	cb->n += (prim & SG_VCOLOR) ? a5xx_draw_state_vc(cb->stream.cpu + cb->n, &p) : a5xx_draw_state(cb->stream.cpu + cb->n, &p);
+	p.fs_outreg = (prim & SG_TEXTURE) ? 8 : 4;                              /* fs_tex.asm: r2, fs_vcolor.asm: r1 */
+	p.fs_ctrl = (prim & SG_TEXTURE) ? 0x00100000u : 0;                      /* SP_FS_CTRL_REG0_PIXLODENABLE */
+	cb->n += (prim & (SG_VCOLOR | SG_TEXTURE)) ? a5xx_draw_state_vc(cb->stream.cpu + cb->n, &p) : a5xx_draw_state(cb->stream.cpu + cb->n, &p);
+	if (prim & SG_TEXTURE) {
+		emit_texture(cb);
+	}
 	prim &= 0xff;
 	pkt7(cb, CP_LOAD_STATE4, 3);                            /* VS program, SB4_VS_SHADER */
 	put(cb, (SS4_INDIRECT << 16) | (8u << 18) | (vs->units << 22));
