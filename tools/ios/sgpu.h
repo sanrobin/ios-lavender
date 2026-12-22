@@ -68,6 +68,10 @@ int  sg_buffer_new(struct sg_device *d, struct sg_buffer *b, uint64_t size);
 /* an IOSurface's memory as a buffer (kernel 0280, request 0x7e; contiguous surfaces only). b NULL: describe only */
 struct sg_surface { uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
 int  sg_surface_buffer(struct sg_device *d, uint32_t surfaceID, struct sg_buffer *b, struct sg_surface *info);
+/* the same without a CPU mapping (b->cpu 0): a screen surface is 11 MB, a daemon's jetsam limit 6 MB */
+int  sg_surface_gpu(struct sg_device *d, uint32_t surfaceID, struct sg_buffer *b, struct sg_surface *info);
+/* map a buffer that has none (sg_surface_gpu) */
+int  sg_buffer_map(struct sg_device *d, struct sg_buffer *b);
 void sg_buffer_free(struct sg_device *d, struct sg_buffer *b);
 
 int  sg_kernel_new(struct sg_device *d, struct sg_kernel *k, const uint32_t *words, uint32_t units, uint32_t fullregs);

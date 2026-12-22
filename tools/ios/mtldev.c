@@ -23,6 +23,7 @@
  */
 #include "sgpu.h"
 #include "cs_fill.h"
+#include "cs_copy.h"
 
 typedef struct objc_object *id;
 typedef struct objc_selector *SEL;
@@ -82,7 +83,7 @@ typedef struct { double r, g, b, a; } MTLClearColor;
 typedef struct { uint64_t x, y, z, w, h, d; } MTLRegion;
 static uint32_t pix[256 * 256];
 
-static uint32_t row[8192];
+static uint32_t row[8192] __attribute__((unused));
 
 static void
 metal_surface(struct sg_device *d, id dev)
@@ -90,7 +91,13 @@ metal_surface(struct sg_device *d, id dev)
 	char t[120];
 	struct sg_surface s, best = { 0 };
 	uint32_t bestid = 0, found = 0, apart = 0, logged = 0;
-	for (uint32_t id = 1; id <= 512; id++) {
+	/* boot 272: searched before CoreAnimation made its screen buffers: try again for 90 s */
+	for (int tries = 0; tries < 30 && bestid == 0; tries++) {
+	if (tries) {
+		usleep(3000000);
+	}
+	found = apart = 0;
+	for (uint32_t id = 1; id <= 8192; id++) {      /* boot 270: the screen buffers were above 512 */
 		int r = sg_surface_buffer(d, id, 0, &s);
 		if (r == 0) {
 			found++;
@@ -107,6 +114,7 @@ metal_surface(struct sg_device *d, id dev)
 		} else if (r == (int)0xe00002c7) {      /* kIOReturnUnsupported: not in one piece */
 			apart++;
 		}
+	}
 	}
 	snprintf(t, sizeof(t), "mtldev: surfaces: %u the GPU reaches, %u not contiguous; taking %u (%ux%u)", found, apart, bestid,
 	    best.width, best.height);
@@ -143,15 +151,38 @@ metal_surface(struct sg_device *d, id dev)
 	uint64_t us = (sg_now_ns() - t0) / 1000;
 	uint64_t st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
 	/* the middle row: cyan from x = 0.2 w to 0.8 w at the triangle's half height */
-	MTLRegion r = { 0, best.height / 2, 0, best.width < 8192 ? best.width : 8192, 1, 1 };
-	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
-	    row, sizeof(row), r, 0);
-	uint32_t n = 0;
-	for (uint32_t x = 0; x < r.w; x++) {
-		n += row[x] == 0xff00ffffu;
+	/*
+	 * Read the middle row back on the GPU (cs_copy into a small buffer): a
+	 * CPU mapping of the 11 MB surface broke our 6 MB jetsam limit.
+	 */
+	struct sg_buffer sb, out;
+	struct sg_kernel kc;
+	struct sg_cmdbuf cc;
+	uint32_t w = best.width < 8192 ? best.width : 8192, n = 0, groups = (w + 63) / 64;
+	int e = sg_surface_gpu(d, bestid, &sb, 0);
+	if (e || (e = sg_buffer_new(d, &out, sizeof(row))) || (e = sg_kernel_new(d, &kc, cs_copy, CS_COPY_UNITS, 6)) ||
+	    (e = sg_cmdbuf_new(d, &cc, 16384))) {
+		snprintf(t, sizeof(t), "mtldev: surface %u: status %llu, GPU readback not set up: %#x", bestid, (unsigned long long)st, e);
+		sg_log(d, t);
+		return;
 	}
-	snprintf(t, sizeof(t), "mtldev: surface %u: status %llu, %u of %u cyan in the middle row, %llu us%s", bestid,
-	    (unsigned long long)st, n, (unsigned)r.w, (unsigned long long)us, st == 4 && n > r.w / 3 ? ": DRAWN INTO AN IOSURFACE" : "");
+	uint64_t in = sb.gpu + best.offset + (uint64_t)(best.height / 2) * best.rowBytes;
+	const uint32_t k[8] = { 0, 0, 0, 0, (uint32_t)out.gpu, (uint32_t)(out.gpu >> 32), (uint32_t)in, (uint32_t)(in >> 32) };
+	const uint32_t g[3] = { groups, 1, 1 }, l[3] = { 64, 1, 1 };
+	sg_cmdbuf_reset(&cc);
+	sg_use(&cc, &sb, SG_READ);
+	sg_use(&cc, &out, SG_WRITE);
+	sg_dispatch(&cc, &kc, k, 2, g, l);
+	e = sg_commit(&cc);
+	if (e == 0) {
+		e = sg_wait(&cc, 1000000000ull);
+	}
+	for (uint32_t x = 0; x < w; x++) {
+		n += out.cpu[x] == 0xff00ffffu;
+	}
+	snprintf(t, sizeof(t), "mtldev: surface %u: status %llu, readback %#x: %u of %u cyan in the middle row ([%u] %08x), %llu us%s", bestid,
+	    (unsigned long long)st, e, n, w, w / 2, out.cpu[w / 2], (unsigned long long)us,
+	    st == 4 && e == 0 && n + 2 >= w * 3 / 10 && n <= w * 3 / 10 + 2 ? ": DRAWN INTO AN IOSURFACE" : "");
 	sg_log(d, t);
 }
 

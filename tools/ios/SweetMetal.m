@@ -235,6 +235,9 @@ resolve_zero(Class cls, const char *who, SEL asked)
 - (void)getBytes:(void *)out bytesPerRow:(uint64_t)bpr fromRegion:(MTLRegion)r mipmapLevel:(uint64_t)l
 {
 	(void)l;
+	if (!b.cpu && sg_buffer_map(&dev, &b)) {
+		return;
+	}
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
 		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * 4;
 		unsigned char *dst = (unsigned char *)out + y * bpr;
@@ -246,6 +249,9 @@ resolve_zero(Class cls, const char *who, SEL asked)
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(uint64_t)l withBytes:(const void *)in bytesPerRow:(uint64_t)bpr
 {
 	(void)l;
+	if (!b.cpu && sg_buffer_map(&dev, &b)) {
+		return;
+	}
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
 		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * 4;
 		const unsigned char *src = (const unsigned char *)in + y * bpr;
@@ -627,7 +633,7 @@ target_of(SweetMetalTexture *t)
 	char t[120];
 	struct sg_surface info;
 	SweetMetalTexture *x = make([SweetMetalTexture class]);
-	int r = plane == 0 && sid ? sg_surface_buffer(&dev, sid, &x->b, &info) : -1;
+	int r = plane == 0 && sid ? sg_surface_gpu(&dev, sid, &x->b, &info) : -1;     /* mapped on first CPU use */
 	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
 	if (r || (info.rowBytes & 63) || (f != 70 && f != 71 && f != 80 && f != 81)) {
 		snprintf(t, sizeof(t), "SweetMetal: IOSurface %u as a texture: %#x (format %llu, rows %u bytes): refused", sid, r,

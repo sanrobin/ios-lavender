@@ -147,8 +147,37 @@ sg_buffer_new(struct sg_device *d, struct sg_buffer *b, uint64_t size)
 	return 0;
 }
 
+static int surface(struct sg_device *d, uint32_t id, struct sg_buffer *b, struct sg_surface *info, int map);
+
 int
 sg_surface_buffer(struct sg_device *d, uint32_t id, struct sg_buffer *b, struct sg_surface *info)
+{
+	return surface(d, id, b, info, 1);
+}
+
+int
+sg_surface_gpu(struct sg_device *d, uint32_t id, struct sg_buffer *b, struct sg_surface *info)
+{
+	return surface(d, id, b, info, 0);
+}
+
+int
+sg_buffer_map(struct sg_device *d, struct sg_buffer *b)
+{
+	uint64_t addr = 0, sz = 0;
+	if (b->cpu) {
+		return 0;
+	}
+	int r = IOConnectMapMemory64(d->conn, b->handle, mach_task_self_, &addr, &sz, 1 /* kIOMapAnywhere */);
+	if (r == 0) {
+		b->size = sz;
+		b->cpu = (volatile uint32_t *)(uintptr_t)addr;
+	}
+	return r;
+}
+
+static int
+surface(struct sg_device *d, uint32_t id, struct sg_buffer *b, struct sg_surface *info, int map)
 {
 	struct HakiosSurface h = { id, b ? 0 : 0xffffffffu, 0, 0, 0, 0, 0, 0, 0 };
 	int r = req(d, kHakiosSurface, &h, sizeof(h));
@@ -165,16 +194,14 @@ sg_surface_buffer(struct sg_device *d, uint32_t id, struct sg_buffer *b, struct 
 		return r;
 	}
 	struct MsmGemInfo i = { h.handle, 1, 0, 0, 0 };
-	uint64_t addr = 0, sz = 0;
-	if ((r = req(d, kGemInfo, &i, sizeof(i))) ||
-	    (r = IOConnectMapMemory64(d->conn, h.handle, mach_task_self_, &addr, &sz, 1 /* kIOMapAnywhere */))) {
+	if ((r = req(d, kGemInfo, &i, sizeof(i)))) {
 		return r;
 	}
 	b->handle = h.handle;
 	b->gpu = i.value;
-	b->size = sz;
-	b->cpu = (volatile uint32_t *)(uintptr_t)addr;
-	return 0;
+	b->size = h.size;
+	b->cpu = 0;
+	return map ? sg_buffer_map(d, b) : 0;
 }
 
 void
