@@ -1,28 +1,36 @@
 /*
- * SweetMetal: the plug-in Metal.framework loads for the lavender GPU, step
- * one: a device. How Metal finds it (hakios-metal's window-server/docs,
- * MIT, github.com/oosexgang/hakios-metal, took it apart; this follows the
- * shape of its plugin/HakiosMetal.m): MTLRegisterDevices matches
- * IOAcceleratorES (kernel patches 0138 + 0279, boot-arg sweetmetal=1),
- * reads MetalPluginName (the bundle in /System/Library/Extensions) and
- * MetalPluginClassName, takes the class with -[NSBundle classNamed:],
- * insists on a subclass of its private _MTLDevice, and sends
- * -initWithAcceleratorPort:. MTLAddDevice asserts the protocols MTLDevice
- * and MTLDeviceSPI.
+ * SweetMetal: the plug-in Metal.framework loads for the lavender GPU
+ * (Adreno 512), over the sgpu library (tools/ios/sgpu.c). How Metal finds
+ * it (hakios-metal's window-server/docs, MIT, github.com/oosexgang/hakios-metal,
+ * took it apart; this follows the shape of its plugin/HakiosMetal.m):
+ * MTLRegisterDevices matches IOAcceleratorES (kernel patches 0138 + 0279,
+ * boot-arg sweetmetal=1), reads MetalPluginName (the bundle in
+ * /System/Library/Extensions) and MetalPluginClassName, takes the class
+ * with -[NSBundle classNamed:], insists on a subclass of its private
+ * _MTLDevice, and sends -initWithAcceleratorPort:. MTLAddDevice asserts the
+ * protocols MTLDevice and MTLDeviceSPI.
  *
  * Boots 246-250: a class made at run time (objc_allocateClassPair) was
  * never taken: -[NSBundle classNamed:] answers only classes whose image is
- * the bundle's. So the class is compiled here, on _MTLDevice as Metal
- * exports it for its GPU drivers (tools/ios/Metal.tbd), without the SDK:
- * the few declarations it needs are below.
+ * the bundle's. So the classes are compiled here, the device on _MTLDevice
+ * as Metal exports it for its GPU drivers (tools/ios/Metal.tbd), without
+ * the SDK: the few declarations needed are below. Boot 254: Metal gives
+ * the device (MTLCreateSystemDefaultDevice).
+ *
+ * Step two (this): the objects of a compute pass, on NSObject: MTLBuffer
+ * (an sgpu buffer), MTLCommandQueue, MTLCommandBuffer (an sgpu command
+ * buffer), MTLComputeCommandEncoder, MTLComputePipelineState. With no
+ * shader compiler yet, a pipeline is made from ir3 words by the private
+ * -sweetComputePipelineWithWords:count:fullRegisters: (cs_fill.asm and the
+ * like). The binding ABI of such a kernel: [[buffer(i)]] is the constant
+ * vec4 c(i): a buffer's GPU address in .xy, or the bytes of -setBytes: (at
+ * most 16). The workgroup id is in r48.xyz, the local id in r0.xyz.
  *
  * Only the test program (sweet-gputest) gets a device: every other process
  * gets nil, as before 0279, so that CoreAnimation and the rest keep their
  * CPU paths until the device can do real work.
  */
 #include "sgpu.h"
-
-
 
 typedef signed char BOOL;
 @class Protocol;
@@ -33,12 +41,16 @@ struct objc_method_description { SEL name; char *types; };
 extern struct objc_method_description protocol_getMethodDescription(Protocol *, SEL, BOOL, BOOL);
 typedef void (*IMP)(void);
 extern BOOL class_addMethod(Class, SEL, IMP, const char *);
+extern id class_createInstance(Class, size_t);
 extern const char *NSGetSizeAndAlignment(const char *, unsigned long *, unsigned long *);
 typedef const struct __CFString *CFStringRef;
 extern CFStringRef CFStringCreateWithCString(void *, const char *, uint32_t);
 extern const char *getprogname(void);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int strcmp(const char *, const char *);
+
+typedef struct { uint64_t width, height, depth; } MTLSize;
+typedef struct { uint64_t location, length; } NSRange;
 
 __attribute__((objc_root_class))
 @interface NSObject {
@@ -53,17 +65,19 @@ __attribute__((objc_root_class))
 @interface SweetMetalDevice : _MTLDevice
 @end
 
-static struct sg_device logdev;         /* HakiosGPU, for the kernel log (and the GPU work later) */
+static struct sg_device dev;            /* HakiosGPU: the kernel log and the GPU work */
+static id device;                       /* the one device */
 static unsigned int accel;
 static CFStringRef name;
 
 static void
 say(const char *t)
 {
-	sg_log(logdev.conn ? &logdev : 0, t);
+	sg_log(dev.conn ? &dev : 0, t);
 }
 
-static Protocol *protos[4];
+/* --- answers for what nothing implements --- */
+static Protocol *protos[16];
 static int nprotos;
 
 /* zero answers by return type (AArch64: x0, s0, d0, x0+x1, or the memory x8 points at) */
@@ -79,6 +93,249 @@ static struct z24 zero_24(void) { struct z24 z = { { 0 } }; return z; }
 static struct z32 zero_32(void) { struct z32 z = { { 0 } }; return z; }
 static struct z48 zero_48(void) { struct z48 z = { { 0 } }; return z; }
 
+/*
+ * As hakios-metal does (MIT; it forwards through NSInvocation): a method
+ * of the declared protocols that is missing would end the process
+ * ("unrecognized selector": -featureProfile was the first, boot 252), so
+ * it is answered with zero of its return type, read from the protocol, and
+ * logged once (the method is added to CLS). What each should really answer
+ * is learned from this log, one message at a time.
+ */
+static BOOL
+resolve_zero(Class cls, const char *who, SEL asked)
+{
+	char t[120];
+	const char *types = 0;
+	for (int i = 0; i < nprotos && types == 0; i++) {
+		for (int req = 1; req >= 0 && types == 0; req--) {
+			types = protocol_getMethodDescription(protos[i], asked, (BOOL)req, 1).types;
+		}
+	}
+	unsigned long size = 0, align = 0;
+	IMP imp = 0;
+	if (types) {
+		const char *r = types;
+		while (*r == 'r' || *r == 'n' || *r == 'N' || *r == 'o' || *r == 'O' || *r == 'R' || *r == 'V') {
+			r++;    /* type qualifiers */
+		}
+		if (*r == 'f') {
+			imp = (IMP)zero_f;
+		} else if (*r == 'd') {
+			imp = (IMP)zero_d;
+		} else if (*r == '{') {
+			NSGetSizeAndAlignment(r, &size, &align);
+			imp = size <= 16 ? (IMP)zero_16 : size == 24 ? (IMP)zero_24 : size == 32 ? (IMP)zero_32 : size == 48 ? (IMP)zero_48 : 0;
+		} else {
+			imp = (IMP)zero_x;      /* integers, pointers, objects, BOOL, void */
+		}
+	}
+	snprintf(t, sizeof(t), "SweetMetal: %s asked, not implemented: -%s (%.24s)%s", who, sel_getName(asked),
+	    types ? types : "not in the protocols", imp ? ": zero" : "");
+	say(t);
+	return imp ? class_addMethod(cls, asked, imp, types) : 0;
+}
+
+/* --- the objects --- */
+@interface SweetObject : NSObject
+@end
+@implementation SweetObject
+- (id)device
+{
+	return device;
+}
+- (id)label
+{
+	return (id)0;
+}
+- (void)setLabel:(id)l
+{
+	(void)l;
+}
++ (BOOL)resolveInstanceMethod:(SEL)asked
+{
+	return resolve_zero((Class)self, "object", asked);
+}
+@end
+
+@interface SweetMetalBuffer : SweetObject {
+@public
+	struct sg_buffer b;
+	uint64_t length;
+}
+@end
+@implementation SweetMetalBuffer
+- (void *)contents { return (void *)b.cpu; }
+- (uint64_t)length { return length; }
+- (uint64_t)gpuAddress { return b.gpu; }
+- (uint64_t)allocatedSize { return b.size; }
+- (uint64_t)resourceOptions { return 0; }       /* MTLResourceStorageModeShared */
+- (uint64_t)storageMode { return 0; }
+- (uint64_t)cpuCacheMode { return 0; }
+- (uint64_t)hazardTrackingMode { return 0; }
+- (void)didModifyRange:(NSRange)r { (void)r; }  /* shared memory; the kernel cleans it at submit */
+@end
+
+@interface SweetMetalPipeline : SweetObject {
+@public
+	struct sg_kernel k;
+}
+@end
+@implementation SweetMetalPipeline
+- (uint64_t)maxTotalThreadsPerThreadgroup { return 1024; }
+- (uint64_t)threadExecutionWidth { return 64; }
+- (uint64_t)staticThreadgroupMemoryLength { return 0; }
+@end
+
+@interface SweetMetalCommandQueue : SweetObject
+@end
+
+@interface SweetMetalCommandBuffer : SweetObject {
+@public
+	struct sg_cmdbuf cb;
+	uint64_t status;        /* MTLCommandBufferStatus: 0 not enqueued, 2 committed, 4 completed, 5 error */
+	int ok;
+}
+@end
+
+@interface SweetMetalComputeEncoder : SweetObject {
+@public
+	SweetMetalCommandBuffer *owner;
+	SweetMetalPipeline *pipe;
+	uint32_t consts[16 * 4];        /* c0..c15: [[buffer(0..15)]] */
+	uint32_t nvec4;
+}
+@end
+
+static id
+make(Class c)
+{
+	return class_createInstance(c, 0);
+}
+
+@implementation SweetMetalCommandQueue
+- (id)commandBuffer
+{
+	SweetMetalCommandBuffer *b = make([SweetMetalCommandBuffer class]);
+	if (sg_cmdbuf_new(&dev, &b->cb, 16384) != 0) {
+		say("SweetMetal: no memory for a command buffer");
+		return (id)0;
+	}
+	b->ok = 1;
+	return b;
+}
+- (id)commandBufferWithUnretainedReferences
+{
+	return [self commandBuffer];
+}
+@end
+
+@implementation SweetMetalCommandBuffer
+- (id)computeCommandEncoder
+{
+	SweetMetalComputeEncoder *e = make([SweetMetalComputeEncoder class]);
+	e->owner = self;
+	return e;
+}
+- (id)computeCommandEncoderWithDispatchType:(uint64_t)t
+{
+	(void)t;        /* serial or concurrent: every dispatch waits for the one before (sg_dispatch) */
+	return [self computeCommandEncoder];
+}
+- (void)enqueue
+{
+}
+- (void)commit
+{
+	int r = ok ? sg_commit(&cb) : -1;
+	status = r == 0 ? 2 : 5;
+	if (r) {
+		char t[120];
+		snprintf(t, sizeof(t), "SweetMetal: commit %#x (encoding error %d)", r, cb.err);
+		say(t);
+	}
+}
+- (void)waitUntilCompleted
+{
+	if (status != 2) {
+		return;
+	}
+	int r = sg_wait(&cb, 2000000000ull);
+	status = r == 0 ? 4 : 5;
+	if (r) {
+		char t[120];
+		snprintf(t, sizeof(t), "SweetMetal: command buffer fence %u not done: %#x", cb.fence, r);
+		say(t);
+	}
+}
+- (void)waitUntilScheduled
+{
+}
+- (uint64_t)status
+{
+	return status;
+}
+- (id)error
+{
+	return (id)0;
+}
+@end
+
+@implementation SweetMetalComputeEncoder
+- (void)setComputePipelineState:(id)p
+{
+	pipe = p;
+}
+- (void)setBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
+{
+	if (i >= 16) {
+		owner->ok = 0;
+		return;
+	}
+	SweetMetalBuffer *b = buf;
+	uint64_t a = b ? b->b.gpu + off : 0;
+	consts[i * 4] = (uint32_t)a;
+	consts[i * 4 + 1] = (uint32_t)(a >> 32);
+	consts[i * 4 + 2] = consts[i * 4 + 3] = 0;
+	nvec4 = i + 1 > nvec4 ? (uint32_t)i + 1 : nvec4;
+	if (b) {
+		sg_use(&owner->cb, &b->b, SG_READ | SG_WRITE);
+	}
+}
+- (void)setBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
+{
+	if (i >= 16 || n > 16) {
+		owner->ok = 0;
+		say("SweetMetal: setBytes: more than 16 bytes or index 16 and up: refused");
+		return;
+	}
+	const unsigned char *s = p;
+	unsigned char *d = (unsigned char *)&consts[i * 4];
+	for (uint64_t j = 0; j < 16; j++) {
+		d[j] = j < n ? s[j] : 0;
+	}
+	nvec4 = i + 1 > nvec4 ? (uint32_t)i + 1 : nvec4;
+}
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)l
+{
+	if (pipe == 0) {
+		owner->ok = 0;
+		say("SweetMetal: dispatch without a pipeline: refused");
+		return;
+	}
+	const uint32_t gg[3] = { (uint32_t)g.width, (uint32_t)g.height, (uint32_t)g.depth };
+	const uint32_t ll[3] = { (uint32_t)l.width, (uint32_t)l.height, (uint32_t)l.depth };
+	sg_dispatch(&owner->cb, &pipe->k, consts, nvec4, gg, ll);
+}
+- (void)endEncoding
+{
+}
+- (uint64_t)dispatchType
+{
+	return 0;
+}
+@end
+
+/* --- the device --- */
 @implementation SweetMetalDevice
 
 - (id)initWithAcceleratorPort:(unsigned int)port
@@ -91,8 +348,9 @@ static struct z48 zero_48(void) { struct z48 z = { { 0 } }; return z; }
 	}
 	self = [super init];
 	accel = port;
+	device = self;
 	snprintf(t, sizeof(t), "SweetMetal: a device for accelerator port %u (%s), chip %#llx", port,
-	    self ? "made" : "_MTLDevice init gave nil", (unsigned long long)logdev.chip);
+	    self ? "made" : "_MTLDevice init gave nil", (unsigned long long)dev.chip);
 	say(t);
 	return self;
 }
@@ -105,59 +363,59 @@ static struct z48 zero_48(void) { struct z48 z = { { 0 } }; return z; }
 	return (id)name;
 }
 
-- (uint64_t)registryID
+- (uint64_t)registryID { return accel; }
+- (uint64_t)maxBufferLength { return 128ull << 20; }    /* HG_MAX_BO_SIZE */
+- (MTLSize)maxThreadsPerThreadgroup { MTLSize s = { 1024, 1024, 1024 }; return s; }
+- (BOOL)hasUnifiedMemory { return 1; }
+
+- (id)newBufferWithLength:(uint64_t)n options:(uint64_t)o
 {
-	return accel;
+	(void)o;
+	SweetMetalBuffer *b = make([SweetMetalBuffer class]);
+	if (n == 0 || sg_buffer_new(&dev, &b->b, n) != 0) {
+		return (id)0;
+	}
+	b->length = n;
+	return b;
 }
 
-- (uint64_t)maxBufferLength
+- (id)newBufferWithBytes:(const void *)p length:(uint64_t)n options:(uint64_t)o
 {
-	return 128ull << 20;    /* HG_MAX_BO_SIZE */
+	SweetMetalBuffer *b = [self newBufferWithLength:n options:o];
+	if (b) {
+		const unsigned char *s = p;
+		volatile unsigned char *d = (volatile unsigned char *)b->b.cpu;
+		for (uint64_t i = 0; i < n; i++) {
+			d[i] = s[i];
+		}
+	}
+	return b;
 }
 
-/*
- * What Metal asks of the device that nothing answers. As hakios-metal does
- * (MIT; it forwards through NSInvocation): a method of MTLDevice or
- * MTLDeviceSPI that is missing would end the process ("unrecognized
- * selector": -featureProfile was the first, boot 252), so it is answered
- * with zero of its return type, read from the protocol, and logged once
- * (the method is added). What each should really answer is learned from
- * this log, one message at a time.
- */
+- (id)newCommandQueue
+{
+	return make([SweetMetalCommandQueue class]);
+}
+
+- (id)newCommandQueueWithMaxCommandBufferCount:(uint64_t)n
+{
+	(void)n;
+	return [self newCommandQueue];
+}
+
+/* private: a compute pipeline from ir3 words (whole 16-instruction units: count is in 32-bit words) */
+- (id)sweetComputePipelineWithWords:(const uint32_t *)w count:(uint64_t)n fullRegisters:(uint64_t)regs
+{
+	SweetMetalPipeline *p = make([SweetMetalPipeline class]);
+	if (n == 0 || n % 32 || sg_kernel_new(&dev, &p->k, w, (uint32_t)(n / 32), (uint32_t)regs) != 0) {
+		return (id)0;
+	}
+	return p;
+}
+
 + (BOOL)resolveInstanceMethod:(SEL)asked
 {
-	char t[120];
-	const char *types = 0;
-	for (int i = 0; i < nprotos && types == 0; i++) {
-		for (int req = 1; req >= 0 && types == 0; req--) {
-			types = protocol_getMethodDescription(protos[i], asked, (BOOL)req, 1).types;
-		}
-	}
-	unsigned long size = 0, align = 0;
-	IMP imp = 0;
-	if (types) {
-		char r = types[0];
-		while (r == 'r' || r == 'n' || r == 'N' || r == 'o' || r == 'O' || r == 'R' || r == 'V') {
-			r = *++types;   /* type qualifiers */
-		}
-		if (r == 'f') {
-			imp = (IMP)zero_f;
-		} else if (r == 'd') {
-			imp = (IMP)zero_d;
-		} else if (r == '{') {
-			NSGetSizeAndAlignment(types, &size, &align);
-			imp = size <= 16 ? (IMP)zero_16 : size == 24 ? (IMP)zero_24 : size == 32 ? (IMP)zero_32 : size == 48 ? (IMP)zero_48 : 0;
-		} else {
-			imp = (IMP)zero_x;      /* integers, pointers, objects, BOOL, void */
-		}
-	}
-	snprintf(t, sizeof(t), "SweetMetal: asked, not implemented: -%s (%.24s)%s", sel_getName(asked),
-	    types ? types : "not in the protocols", imp ? ": zero" : "");
-	say(t);
-	if (imp == 0) {
-		return 0;
-	}
-	return class_addMethod((Class)self, asked, imp, types);
+	return resolve_zero((Class)self, "device", asked);
 }
 
 @end
@@ -165,17 +423,25 @@ static struct z48 zero_48(void) { struct z48 z = { { 0 } }; return z; }
 __attribute__((constructor)) static void
 sweetmetal_load(void)
 {
+	static const struct { const char *proto; int on; } list[] = {
+		{ "MTLDevice", 0 }, { "MTLDeviceSPI", 0 }, { "MTLBuffer", 1 }, { "MTLResource", 1 },
+		{ "MTLCommandQueue", 2 }, { "MTLCommandBuffer", 3 }, { "MTLComputeCommandEncoder", 4 },
+		{ "MTLCommandEncoder", 4 }, { "MTLComputePipelineState", 5 },
+	};
+	Class cls[6] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
+		[SweetMetalCommandBuffer class], [SweetMetalComputeEncoder class], [SweetMetalPipeline class] };
 	char t[120];
-	(void)sg_open(&logdev);
-	const char *const pnames[] = { "MTLDevice", "MTLDeviceSPI" };
-	for (int i = 0; i < 2; i++) {
-		Protocol *p = objc_getProtocol(pnames[i]);
-		int ok = p ? class_addProtocol((Class)[SweetMetalDevice class], p) : 0;
-		if (ok) {
+	(void)sg_open(&dev);
+	for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+		Protocol *p = objc_getProtocol(list[i].proto);
+		int ok = p ? class_addProtocol(cls[list[i].on], p) : 0;
+		if (p && nprotos < 16) {
 			protos[nprotos++] = p;
 		}
-		snprintf(t, sizeof(t), "SweetMetal: protocol %s %s", pnames[i], p ? ok ? "declared" : "not added" : "not in this Metal");
-		say(t);
+		if (!ok) {
+			snprintf(t, sizeof(t), "SweetMetal: protocol %s %s", list[i].proto, p ? "not added" : "not in this Metal");
+			say(t);
+		}
 	}
-	say("SweetMetal: loaded (SweetMetalDevice compiled in the bundle)");
+	say("SweetMetal: loaded (device, buffers, queue, command buffers, compute encoder)");
 }
