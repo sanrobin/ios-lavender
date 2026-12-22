@@ -1,0 +1,36 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0276: hang report without reading the IB, gpu ib replies in full
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -558,17 +558,8 @@
+ 	uint32_t ib2left = gr(0xb24);
+ 	printf("SWEET GPU: %s: ib1 %llx left %u, ib2 %llx left %u, cpint %x hwfault %x status %08x rptr %u wptr %u\n",
+ 	    why, ib1, ib1left, ib2, ib2left, gr(0xb18), gr(0xb1a), gr(0x4f5), gr(0x806), g.wptr & 1023);
+-	if (ib1 >= 0x80000000ull && ib1 < 0x200000000ull) {    /* RAM: the 24 dwords before the fetch point */
+-		uint64_t a = (ib1 - 96) & ~3ull;
+-		for (int r = 0; r < 3; r++) {
+-			uint32_t v[8];
+-			for (int i = 0; i < 8; i++) {
+-				v[i] = ml_phys_read_word((addr64_t)(a + (uint64_t)(r * 8 + i) * 4));
+-			}
+-			printf("SWEET GPU:   %llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", a + (uint64_t)r * 32,
+-			    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+-		}
+-	}
++	/* 0276: no dump of the IB here: boot 228 reset to recovery right after a hang with it (ml_phys_read_word) */
++	(void)ib1left;
+ }
+ 
+ static void
+@@ -2131,7 +2122,8 @@
+ 		gpu_bench(out, n);
+ 	} else if (strcmp(c, "gpu ib") == 0 && g.started) {       /* 0274 */
+ 		gpu_ib_report("ib");
+-		snprintf(out, n, "ib1 %x%08x left %u cpint %x (details in the log)", gr(0xb20), gr(0xb1f), gr(0xb21), gr(0xb18));
++		snprintf(out, n, "ib1 %x%08x left %u ib2 %x%08x left %u cpint %x hwfault %x status %08x rptr %u", gr(0xb20), gr(0xb1f),
++		    gr(0xb21), gr(0xb23), gr(0xb22), gr(0xb24), gr(0xb18), gr(0xb1a), gr(0x4f5), gr(0x806));
+ 	} else if (strcmp(c, "gpu users on") == 0 && g.started) {      /* 0272: after a start by hand */
+ 		gpu_users_ok = 1;
+ 		snprintf(out, n, "open to programs");
