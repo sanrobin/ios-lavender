@@ -1,0 +1,161 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0280: kHakiosSurface (0x7e), a contiguous IOSurface as a GPU buffer
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -23,6 +23,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include "SweetSurface.h"     /* 0280: kHakiosSurface */
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+@@ -66,6 +67,20 @@ struct MsmWaitFence { uint32_t fence, flags; MsmTimespec timeout; uint32_t queue
+ struct MsmSubmitQueue { uint32_t flags, prio, id; };
+ struct DrmGemClose { uint32_t handle, pad; };
+ static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGemInfo) == 24, "msm_drm.h layout");
++/*
++ * 0280: kHakiosSurface, an IOSurface's memory as a GPU buffer, as
++ * hakios-metal's gpu.hpp (MIT) describes the request: SURFACE the IOSurface
++ * ID in; HANDLE 0xffffffff to describe it alone, else the buffer's handle
++ * out (the same handle again while this client holds that surface); SIZE
++ * the buffer's bytes (whole pages), OFFSET where the pixels start,
++ * ROW_BYTES, WIDTH, HEIGHT, PIXEL_FORMAT (a FourCC) and PLANES. GPU
++ * addresses are physical, so only a physically contiguous surface can be
++ * one (the scanout slots of sweetgpufb=1, or memory that happens to be in
++ * one piece): kIOReturnUnsupported for others, kIOReturnNotFound without
++ * such a surface.
++ */
++struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
++static_assert(sizeof(HakiosSurface) == 40, "hakios-metal gpu.hpp layout");
+ static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
+ static_assert(sizeof(MsmWaitFence) == 32 && sizeof(MsmGemCpuPrep) == 24, "msm_drm.h layout");
+ 
+@@ -83,9 +98,10 @@ class HakiosGPUUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(HakiosGPUUserClient);
+ 
+ 	struct Bo {
+-		IOBufferMemoryDescriptor *md;
++		IOMemoryDescriptor *md;         /* our own buffer, or an IOSurface's memory (0280) */
+ 		uint64_t pa, size;
+ 		uint32_t lastFence;
++		uint32_t surface;               /* the IOSurface ID, 0 for our own */
+ 	};
+ 	Bo       *fBos;
+ 	IOLock   *fLock;
+@@ -97,6 +113,7 @@ class HakiosGPUUserClient : public IOUserClient {
+ 	IOReturn gemNew(MsmGemNew *a);
+ 	IOReturn gemClose(uint32_t handle);
+ 	IOReturn submit(MsmGemSubmit *a);
++	IOReturn surfaceBuffer(HakiosSurface *a);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -199,6 +216,7 @@ HakiosGPUUserClient::gemNew(MsmGemNew *a)
+ 	fBos[i].pa = pa;
+ 	fBos[i].size = size;
+ 	fBos[i].lastFence = 0;
++	fBos[i].surface = 0;
+ 	IOLockUnlock(fLock);
+ 	a->handle = i + 1;
+ 	return kIOReturnSuccess;
+@@ -214,8 +232,9 @@ HakiosGPUUserClient::gemClose(uint32_t handle)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	uint32_t f = b->lastFence;
+-	IOBufferMemoryDescriptor *md = b->md;
++	IOMemoryDescriptor *md = b->md;
+ 	b->md = NULL;
++	b->surface = 0;
+ 	IOLockUnlock(fLock);
+ 	if (f != 0 && sweet_gpu_wait(f, 2000000) != 0) {
+ 		/* the GPU may still write it: keep the memory rather than hand it back */
+@@ -226,6 +245,65 @@ HakiosGPUUserClient::gemClose(uint32_t handle)
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++HakiosGPUUserClient::surfaceBuffer(HakiosSurface *a)
++{
++	SweetSurface *s = a->surface ? sweet_surface_copy(a->surface) : NULL;
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	IOMemoryDescriptor *md = s->memory;
++	uint64_t len = md ? md->getLength() : 0, pa = 0;
++	IOByteCount seg = 0;
++	if (md != NULL) {
++		pa = s->scanoutPhys ? s->scanoutPhys : md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++		if (s->scanoutPhys) {
++			seg = len;
++		}
++	}
++	a->size = (len + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
++	a->offset = s->offset;
++	a->rowBytes = s->bytesPerRow;
++	a->width = s->width;
++	a->height = s->height;
++	a->pixelFormat = s->pixelFormat;
++	a->planes = s->planeCount;
++	IOReturn ret = kIOReturnSuccess;
++	if (md == NULL || pa == 0 || seg < len) {
++		ret = kIOReturnUnsupported;     /* not in one piece: the GPU (physical addresses) cannot reach it */
++	} else if (a->handle != 0xffffffffu) {
++		IOLockLock(fLock);
++		uint32_t i, freeAt = HG_MAX_BOS;
++		for (i = 0; i < HG_MAX_BOS; i++) {
++			if (fBos[i].md != NULL && fBos[i].surface == a->surface) {
++				break;
++			}
++			if (fBos[i].md == NULL && freeAt == HG_MAX_BOS) {
++				freeAt = i;
++			}
++		}
++		if (i == HG_MAX_BOS) {
++			if (freeAt == HG_MAX_BOS) {
++				ret = kIOReturnNoResources;
++			} else {
++				i = freeAt;
++				md->retain();
++				fBos[i].md = md;
++				fBos[i].pa = pa;
++				fBos[i].size = len;
++				fBos[i].lastFence = 0;
++				fBos[i].surface = a->surface;
++			}
++		}
++		if (ret == kIOReturnSuccess) {
++			a->handle = i + 1;
++		}
++		IOLockUnlock(fLock);
++	}
++	s->release();
++	return ret;
++}
++
+ IOReturn
+ HakiosGPUUserClient::submit(MsmGemSubmit *a)
+ {
+@@ -290,6 +368,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	union {
+ 		MsmParam param; MsmGemNew gemNew; MsmGemInfo info; MsmGemCpuPrep prep; MsmGemCpuFini fini;
+ 		MsmGemSubmit submit; MsmWaitFence wait; MsmSubmitQueue queue; DrmGemClose close;
++		HakiosSurface surf;
+ 		uint8_t bytes[128];
+ 	} u;
+ 	uint32_t size = args->structureInputSize;
+@@ -386,8 +465,11 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		u.bytes[119] = 0;
+ 		IOLog("SWEET HGPU: %s: %s\n", fName, (const char *)u.bytes);
+ 		break;
++	case kHakiosSurface:
++		NEED(HakiosSurface);
++		ret = surfaceBuffer(&u.surf);
++		break;
+ 	default:
+-		/* kHakiosSurface (an IOSurface as a buffer) is not here yet */
+ 		ret = kIOReturnUnsupported;
+ 		break;
+ 	}
