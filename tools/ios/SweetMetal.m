@@ -26,6 +26,14 @@
  * vec4 c(i): a buffer's GPU address in .xy, or the bytes of -setBytes: (at
  * most 16). The workgroup id is in r48.xyz, the local id in r0.xyz.
  *
+ * Step three: drawing. MTLTexture (BGRA8/RGBA8, linear, on an sgpu
+ * buffer), a render pipeline and MTLRenderCommandEncoder over sg_draw. No
+ * compiler yet, so every render pipeline is the same fixed one: the
+ * position is [[buffer(0)]] of the vertex stage (float4 a vertex, or
+ * -setVertexBytes:), the colour is the fragment stage's [[buffer(0)]]
+ * (float4, -setFragmentBytes:). A clear load action is a full-screen
+ * triangle of the clear colour.
+ *
  * Only the test program (sweet-gputest) gets a device: every other process
  * gets nil, as before 0279, so that CoreAnimation and the rest keep their
  * CPU paths until the device can do real work.
@@ -51,6 +59,13 @@ extern int strcmp(const char *, const char *);
 
 typedef struct { uint64_t width, height, depth; } MTLSize;
 typedef struct { uint64_t location, length; } NSRange;
+typedef struct { uint64_t x, y, z; } MTLOrigin;
+typedef struct { MTLOrigin origin; MTLSize size; } MTLRegion;
+typedef struct { double red, green, blue, alpha; } MTLClearColor;
+extern id objc_msgSend(void);
+extern SEL sel_registerName(const char *);
+extern Class object_getClass(id);
+#define MSG(ret, ...) ((ret (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 
 __attribute__((objc_root_class))
 @interface NSObject {
@@ -66,6 +81,15 @@ __attribute__((objc_root_class))
 @end
 
 static struct sg_device dev;            /* HakiosGPU: the kernel log and the GPU work */
+/* the fixed render pipeline's programs (gputest's, boot 224): VS position = r0 (the attribute); FS colour = c0 */
+static const uint32_t vs_pass[32] = { 0, 0, 0, 0, 0, 0x03000000 };             /* nop, nop, end */
+static const uint32_t fs_const[32] = {
+	0x00000000, 0x20244000, 0x00000001, 0x20244001,         /* mov.f32f32 r0.x/y, c0.x/y */
+	0x00000002, 0x20244002, 0x00000003, 0x20244003,         /* r0.z/w */
+	0x00000000, 0x00000500, 0x00000000, 0x03000000,         /* (rpt5)nop, end */
+};
+static struct sg_kernel kvs, kfs;
+static struct sg_buffer fullscreen;     /* the clear's quad, a strip within the viewport (boot 258: a triangle out to 3,3 left 8192 of 65536 pixels) */
 static id device;                       /* the one device */
 static unsigned int accel;
 static CFStringRef name;
@@ -189,9 +213,52 @@ resolve_zero(Class cls, const char *who, SEL asked)
 @interface SweetMetalCommandQueue : SweetObject
 @end
 
+@interface SweetMetalTexture : SweetObject {
+@public
+	struct sg_buffer b;
+	uint32_t width, height, pitch, format;
+}
+@end
+@implementation SweetMetalTexture
+- (uint64_t)width { return width; }
+- (uint64_t)height { return height; }
+- (uint64_t)depth { return 1; }
+- (uint64_t)pixelFormat { return format; }
+- (uint64_t)textureType { return 2; }           /* MTLTextureType2D */
+- (uint64_t)mipmapLevelCount { return 1; }
+- (uint64_t)sampleCount { return 1; }
+- (uint64_t)arrayLength { return 1; }
+- (uint64_t)storageMode { return 0; }
+- (uint64_t)usage { return 7; }
+- (void)getBytes:(void *)out bytesPerRow:(uint64_t)bpr fromRegion:(MTLRegion)r mipmapLevel:(uint64_t)l
+{
+	(void)l;
+	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
+		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + (r.origin.y + y) * pitch + r.origin.x * 4;
+		unsigned char *dst = (unsigned char *)out + y * bpr;
+		for (uint64_t i = 0; i < r.size.width * 4 && r.origin.x * 4 + i < (uint64_t)width * 4; i++) {
+			dst[i] = src[i];
+		}
+	}
+}
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(uint64_t)l withBytes:(const void *)in bytesPerRow:(uint64_t)bpr
+{
+	(void)l;
+	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
+		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + (r.origin.y + y) * pitch + r.origin.x * 4;
+		const unsigned char *src = (const unsigned char *)in + y * bpr;
+		for (uint64_t i = 0; i < r.size.width * 4 && r.origin.x * 4 + i < (uint64_t)width * 4; i++) {
+			dst[i] = src[i];
+		}
+	}
+}
+@end
+
 @interface SweetMetalCommandBuffer : SweetObject {
 @public
 	struct sg_cmdbuf cb;
+	struct sg_buffer upload;        /* -setVertexBytes: data, bump-allocated */
+	uint64_t used;
 	uint64_t status;        /* MTLCommandBufferStatus: 0 not enqueued, 2 committed, 4 completed, 5 error */
 	int ok;
 }
@@ -212,15 +279,28 @@ make(Class c)
 	return class_createInstance(c, 0);
 }
 
+@interface SweetMetalRenderEncoder : SweetObject {
+@public
+	SweetMetalCommandBuffer *owner;
+	SweetMetalTexture *target;
+	const struct sg_buffer *vb;
+	uint64_t vboff;
+	uint32_t color[16 * 4];
+	uint32_t ncolor;
+}
++ (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc;
+@end
+
 @implementation SweetMetalCommandQueue
 - (id)commandBuffer
 {
 	SweetMetalCommandBuffer *b = make([SweetMetalCommandBuffer class]);
-	if (sg_cmdbuf_new(&dev, &b->cb, 16384) != 0) {
+	if (sg_cmdbuf_new(&dev, &b->cb, 65536) != 0 || sg_buffer_new(&dev, &b->upload, 65536) != 0) {
 		say("SweetMetal: no memory for a command buffer");
 		return (id)0;
 	}
 	b->ok = 1;
+	sg_use(&b->cb, &b->upload, SG_READ);
 	return b;
 }
 - (id)commandBufferWithUnretainedReferences
@@ -230,6 +310,10 @@ make(Class c)
 @end
 
 @implementation SweetMetalCommandBuffer
+- (id)renderCommandEncoderWithDescriptor:(id)desc
+{
+	return [SweetMetalRenderEncoder encoderFor:self pass:desc];
+}
 - (id)computeCommandEncoder
 {
 	SweetMetalComputeEncoder *e = make([SweetMetalComputeEncoder class]);
@@ -335,6 +419,104 @@ make(Class c)
 }
 @end
 
+static struct sg_target
+target_of(SweetMetalTexture *t)
+{
+	struct sg_target g = { &t->b, 0, t->width, t->height, t->pitch, t->format == 80 || t->format == 81 };
+	return g;
+}
+
+@implementation SweetMetalRenderEncoder
++ (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc
+{
+	id atts = MSG(id)(desc, sel_registerName("colorAttachments"));
+	id a0 = MSG(id, uint64_t)(atts, sel_registerName("objectAtIndexedSubscript:"), 0);
+	SweetMetalTexture *tex = a0 ? MSG(id)(a0, sel_registerName("texture")) : 0;
+	if (tex == 0 || object_getClass((id)tex) != (Class)[SweetMetalTexture class]) {
+		say("SweetMetal: render pass without a texture of ours: refused");
+		cb->ok = 0;
+		return (id)0;
+	}
+	SweetMetalRenderEncoder *e = class_createInstance([SweetMetalRenderEncoder class], 0);
+	e->owner = cb;
+	e->target = tex;
+	if (MSG(uint64_t)(a0, sel_registerName("loadAction")) == 2) {           /* MTLLoadActionClear */
+		MTLClearColor c = MSG(MTLClearColor)(a0, sel_registerName("clearColor"));
+		const float f[4] = { (float)c.red, (float)c.green, (float)c.blue, (float)c.alpha };
+		uint32_t k[4];
+		for (int i = 0; i < 4; i++) {
+			union { float f; uint32_t u; } x = { f[i] };
+			k[i] = x.u;
+		}
+		struct sg_target g = target_of(tex);
+		sg_draw(&cb->cb, &g, &kvs, &kfs, k, 1, &fullscreen, 0, 16, 0, 4, SG_TRISTRIP);
+	}
+	return e;
+}
+- (void)setRenderPipelineState:(id)p
+{
+	(void)p;        /* the one fixed pipeline */
+}
+- (void)setVertexBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
+{
+	if (i == 0) {
+		vb = buf ? &((SweetMetalBuffer *)buf)->b : 0;
+		vboff = off;
+	}
+}
+- (void)setVertexBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
+{
+	SweetMetalCommandBuffer *o = owner;
+	if (i != 0 || o->used + n > o->upload.size) {
+		o->ok = 0;
+		return;
+	}
+	const unsigned char *s = p;
+	volatile unsigned char *d = (volatile unsigned char *)o->upload.cpu + o->used;
+	for (uint64_t j = 0; j < n; j++) {
+		d[j] = s[j];
+	}
+	vb = &o->upload;
+	vboff = o->used;
+	o->used = (o->used + n + 63) & ~63ull;
+}
+- (void)setFragmentBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
+{
+	if (i >= 16 || n > 16) {
+		owner->ok = 0;
+		return;
+	}
+	const unsigned char *s = p;
+	unsigned char *d = (unsigned char *)&color[i * 4];
+	for (uint64_t j = 0; j < 16; j++) {
+		d[j] = j < n ? s[j] : 0;
+	}
+	ncolor = i + 1 > ncolor ? (uint32_t)i + 1 : ncolor;
+}
+- (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count
+{
+	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : 0;     /* MTLPrimitiveTypeTriangle(Strip) */
+	if (prim == 0 || vb == 0) {
+		owner->ok = 0;
+		say("SweetMetal: draw of points/lines or without a vertex buffer: refused");
+		return;
+	}
+	struct sg_target g = target_of(target);
+	sg_draw(&owner->cb, &g, &kvs, &kfs, color, ncolor ? ncolor : 1, vb, vboff, 16, (uint32_t)first, (uint32_t)count, prim);
+}
+- (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count instanceCount:(uint64_t)n
+{
+	if (n == 1) {
+		[self drawPrimitives:type vertexStart:first vertexCount:count];
+	} else {
+		owner->ok = 0;
+	}
+}
+- (void)endEncoding
+{
+}
+@end
+
 /* --- the device --- */
 @implementation SweetMetalDevice
 
@@ -349,6 +531,18 @@ make(Class c)
 	self = [super init];
 	accel = port;
 	device = self;
+	static const uint32_t tri[16] = {
+		0xbf800000, 0xbf800000, 0, 0x3f800000, 0x3f800000, 0xbf800000, 0, 0x3f800000,
+		0xbf800000, 0x3f800000, 0, 0x3f800000, 0x3f800000, 0x3f800000, 0, 0x3f800000,
+	};
+	if (sg_kernel_new(&dev, &kvs, vs_pass, 1, 1) || sg_kernel_new(&dev, &kfs, fs_const, 1, 1) ||
+	    sg_buffer_new(&dev, &fullscreen, 4096)) {
+		say("SweetMetal: no memory for the fixed pipeline");
+	} else {
+		for (int i = 0; i < 16; i++) {
+			fullscreen.cpu[i] = tri[i];
+		}
+	}
 	snprintf(t, sizeof(t), "SweetMetal: a device for accelerator port %u (%s), chip %#llx", port,
 	    self ? "made" : "_MTLDevice init gave nil", (unsigned long long)dev.chip);
 	say(t);
@@ -392,6 +586,37 @@ make(Class c)
 	return b;
 }
 
+- (id)newTextureWithDescriptor:(id)d
+{
+	uint64_t w = MSG(uint64_t)(d, sel_registerName("width")), h = MSG(uint64_t)(d, sel_registerName("height"));
+	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
+	if (w == 0 || h == 0 || w > 8192 || h > 8192 || (f != 70 && f != 71 && f != 80 && f != 81)) {
+		char t[120];
+		snprintf(t, sizeof(t), "SweetMetal: texture %llux%llu format %llu: refused (RGBA8/BGRA8 only)",
+		    (unsigned long long)w, (unsigned long long)h, (unsigned long long)f);
+		say(t);
+		return (id)0;
+	}
+	SweetMetalTexture *t = make([SweetMetalTexture class]);
+	t->width = (uint32_t)w;
+	t->height = (uint32_t)h;
+	t->pitch = ((uint32_t)w * 4 + 63) & ~63u;
+	t->format = (uint32_t)f;
+	if (sg_buffer_new(&dev, &t->b, (uint64_t)t->pitch * h) != 0) {
+		return (id)0;
+	}
+	return t;
+}
+
+- (id)newRenderPipelineStateWithDescriptor:(id)d error:(id *)err
+{
+	(void)d;
+	if (err) {
+		*err = (id)0;
+	}
+	return make([SweetObject class]);       /* the one fixed pipeline: nothing to hold */
+}
+
 - (id)newCommandQueue
 {
 	return make([SweetMetalCommandQueue class]);
@@ -426,10 +651,12 @@ sweetmetal_load(void)
 	static const struct { const char *proto; int on; } list[] = {
 		{ "MTLDevice", 0 }, { "MTLDeviceSPI", 0 }, { "MTLBuffer", 1 }, { "MTLResource", 1 },
 		{ "MTLCommandQueue", 2 }, { "MTLCommandBuffer", 3 }, { "MTLComputeCommandEncoder", 4 },
-		{ "MTLCommandEncoder", 4 }, { "MTLComputePipelineState", 5 },
+		{ "MTLCommandEncoder", 4 }, { "MTLComputePipelineState", 5 }, { "MTLTexture", 6 },
+		{ "MTLRenderCommandEncoder", 7 },
 	};
-	Class cls[6] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
-		[SweetMetalCommandBuffer class], [SweetMetalComputeEncoder class], [SweetMetalPipeline class] };
+	Class cls[8] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
+		[SweetMetalCommandBuffer class], [SweetMetalComputeEncoder class], [SweetMetalPipeline class],
+		[SweetMetalTexture class], [SweetMetalRenderEncoder class] };
 	char t[120];
 	(void)sg_open(&dev);
 	for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {

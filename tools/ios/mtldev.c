@@ -8,6 +8,10 @@
  * through Metal's own calls: a buffer, a queue, a command buffer, a compute
  * encoder, commit, waitUntilCompleted; the pipeline from ir3 words by
  * SweetMetal's private -sweetComputePipelineWithWords:count:fullRegisters:.
+ * Step three (boot 258): drawing through Metal: a 256x256 BGRA8 texture
+ * (MTLTextureDescriptor), a render pass (MTLRenderPassDescriptor) that
+ * clears it to blue, a red triangle (-setVertexBytes:, -setFragmentBytes:,
+ * -drawPrimitives:), then -getBytes: and a count of the pixels.
  * It installs the bundle first (the card file tool makes no directories):
  * /private/var/sweet-SweetMetal and /private/var/sweet-SweetMetal.plist,
  * uploaded over USB, are copied into /System/Library/Extensions/SweetMetal.bundle.
@@ -32,7 +36,7 @@ extern int close(int);
 extern int mkdir(const char *, unsigned short);
 extern void *dlopen(const char *, int);
 extern char *dlerror(void);
-extern void *objc_getClass(const char *);
+extern id objc_getClass(const char *);
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -65,6 +69,79 @@ copy(const char *from, const char *to, int mode)
 
 typedef struct { uint64_t width, height, depth; } MTLSize;
 #define SEL_(n) sel_registerName(n)
+
+typedef struct { double r, g, b, a; } MTLClearColor;
+typedef struct { uint64_t x, y, z, w, h, d; } MTLRegion;
+static uint32_t pix[256 * 256];
+
+static void
+metal_draw(struct sg_device *d, id dev)
+{
+	char t[120];
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80 /* BGRA8Unorm */, 256, 256, 0);
+	id tex = td ? ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td) : 0;
+	id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+	id atts = rp ? ((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")) : 0;
+	id a0 = atts ? ((id (*)(id, SEL, uint64_t))objc_msgSend)(atts, SEL_("objectAtIndexedSubscript:"), 0) : 0;
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	id pso = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, SEL_("newRenderPipelineStateWithDescriptor:error:"), 0, 0);
+	snprintf(t, sizeof(t), "mtldev: draw: descriptor %p texture %p pass %p attachment %p queue %p pipeline %p",
+	    (void *)td, (void *)tex, (void *)rp, (void *)a0, (void *)q, (void *)pso);
+	sg_log(d, t);
+	if (!tex || !a0 || !q) {
+		return;
+	}
+	MTLClearColor blue = { 0, 0, 1, 1 };
+	((void (*)(id, SEL, id))objc_msgSend)(a0, SEL_("setTexture:"), tex);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 2);          /* clear */
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setStoreAction:"), 1);         /* store */
+	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), blue);
+	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	id enc = cb ? ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp) : 0;
+	if (!enc) {
+		sg_log(d, "mtldev: draw: no render encoder");
+		return;
+	}
+	static const float vtx[12] = { -0.5f, 0.5f, 0, 1, 0.5f, 0.5f, 0, 1, 0, -0.5f, 0, 1 };  /* gputest's: 8192 pixels */
+	static const float red[4] = { 1, 0, 0, 1 };
+	((void (*)(id, SEL, id))objc_msgSend)(enc, SEL_("setRenderPipelineState:"), pso);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setFragmentBytes:length:atIndex:"), red, sizeof(red), 0);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
+	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
+	uint64_t t0 = sg_now_ns();
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+	uint64_t us = (sg_now_ns() - t0) / 1000;
+	uint64_t st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
+	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    pix, 1024, r, 0);
+	uint32_t nred = 0, nblue = 0, other = 0, first = 0, last = 0, rows = 0, row = ~0u;
+	for (int i = 0; i < 256 * 256; i++) {
+		if (pix[i] != 0xffff0000u && pix[i] != 0xff0000ffu) {
+			if (other == 0) {
+				first = (uint32_t)i;
+			}
+			last = (uint32_t)i;
+			rows += (uint32_t)i / 256 != row;
+			row = (uint32_t)i / 256;
+		}
+		nred += pix[i] == 0xffff0000u;          /* B,G,R,A in memory: A ff, R ff */
+		nblue += pix[i] == 0xff0000ffu;
+		other += pix[i] != 0xffff0000u && pix[i] != 0xff0000ffu;
+	}
+	snprintf(t, sizeof(t), "mtldev: draw: status %llu, %u red, %u blue, %u other, [0] %08x [128,100] %08x, %llu us%s",
+	    (unsigned long long)st, nred, nblue, other, pix[0], pix[100 * 256 + 128], (unsigned long long)us,
+	    st == 4 && nred > 4000 && nred < 12000 && nred + nblue == 65536 ? ": DRAWING THROUGH METAL" : "");
+	sg_log(d, t);
+	if (other) {
+		snprintf(t, sizeof(t), "mtldev: draw: other pixels from (%u,%u) %08x to (%u,%u) %08x, on %u rows",
+		    first % 256, first / 256, pix[first], last % 256, last / 256, pix[last], rows);
+		sg_log(d, t);
+	}
+}
 
 static void
 metal_fill(struct sg_device *d, id dev)
@@ -147,6 +224,7 @@ main(void)
 	sg_log(&d, t);
 	if (dev) {
 		metal_fill(&d, dev);
+		metal_draw(&d, dev);
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */
 	void *h = dlopen(BUNDLE "/SweetMetal", 2 /* RTLD_NOW */);

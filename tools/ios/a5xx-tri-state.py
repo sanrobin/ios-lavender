@@ -2,6 +2,11 @@
 """The register state of one a5xx triangle draw in bypass mode, as a C table.
 
   a5xx-tri-state.py a5xx.xml.h a5xx.xml > tri_state.h
+  a5xx-tri-state.py a5xx.xml.h a5xx.xml --c > a5xx_draw.h
+The second form writes a C function a5xx_draw_state() instead, with the
+render target (address, size, pitch, colour swap), the shaders (address,
+length, registers, FS constants) and the vertex buffer as parameters
+(struct a5xx_draw): the state sgpu's sg_draw emits.
 
 a5xx.xml.h: Linux's drivers/gpu/drm/msm/adreno/a5xx.xml.h; a5xx.xml: Mesa's
 src/freedreno/registers/adreno/a5xx.xml (fallback for names the header lacks).
@@ -40,15 +45,42 @@ def _x():
 def R(name, i=None):
     if i is None: return regs[name]
     b, s = idx[name]; return b + s * i
+class E(str):
+    """A C expression over struct a5xx_draw *p (the --c form)."""
+    def _w(self, o): return o if isinstance(o, E) else '%#xu' % o if isinstance(o, int) else repr(o)
+    def __or__(self, o): return E('(%s | %s)' % (self, self._w(o)))
+    __ror__ = __or__
+    def __sub__(self, o): return E('(%s - %s)' % (self, self._w(o)))
+    def __mul__(self, o): return E('(%s * %s)' % (self, self._w(o)))
+    __rmul__ = __mul__
+    def __rshift__(self, o): return E('(%s >> %s)' % (self, self._w(o)))
+    def __truediv__(self, o): return E('((float)%s / %s)' % (self, o))
 def F(name, v):
     assert name in sh, name
+    if isinstance(v, E):
+        return E('((%s << %d) & %#xu)' % (v, sh[name], mk[name]))
     out = (v << sh[name]) & mk[name]
     assert out >> sh[name] == v, (name, v)
     return out
 def B(name): return bits[name]
-def fl(x): return struct.unpack('<I', struct.pack('<f', x))[0]
+def fl(x):
+    if isinstance(x, E): return E('a5xx_fl(%s)' % x)
+    return struct.unpack('<I', struct.pack('<f', x))[0]
 _x()
-W = H_ = 256
+SYM = sys.argv[3:] == ['--c']
+if SYM:
+    W, H_, PITCH = E('p->width'), E('p->height'), E('p->pitch')
+    VSU, FSU, FSC, VSR, FSR = E('p->vs_units'), E('p->fs_units'), E('p->fs_constlen'), E('p->vs_regs'), E('p->fs_regs')
+    SWAP = F('RB_MRT_BUF_INFO_COLOR_SWAP', E('p->swap'))
+    VBSZ, VBST = E('p->vb_size'), E('p->vb_stride')
+else:
+    W = H_ = 256
+    PITCH, VSU, FSU, FSC, VSR, FSR, SWAP, VBSZ, VBST = W * 4, 1, 1, 1, 1, 1, 0, 48, 16
+ADDR = ['p->rt', 'p->vs', 'p->fs', 'p->vb']
+def A(i, hi):
+    """address word: patched by the caller (table form) or a parameter (--c)"""
+    if SYM: return E('(uint32_t)(%s >> %d)' % (ADDR[i], 32 if hi else 0))
+    return (0xBBBB0000 if hi else 0xAAAA0000) | i
 NONE = 0xfc     # regid(63, 0)
 seq = []        # (reg, [values], comment)
 def w(reg, vals, c):
@@ -99,7 +131,7 @@ w(R('RB_DEPTH_FLAG_BUFFER_BASE_LO'), [0, 0, 0], 'RB_DEPTH_FLAG_BUFFER_*')
 w(R('RB_STENCIL_INFO'), 0, 'RB_STENCIL_INFO')
 # emit_mrt: RT0 = the target (patched in C), RT1-7 off
 MRT0 = len(seq)
-w(R('RB_MRT_BUF_INFO', 0), [F('RB_MRT_BUF_INFO_COLOR_FORMAT', 48), F('RB_MRT_PITCH', W * 4 >> 6), F('RB_MRT_ARRAY_PITCH', W * 4 * H_ >> 6), 0xAAAA0000, 0xBBBB0000], 'RB_MRT[0] INFO RGBA8 linear, PITCH, ARRAY_PITCH, BASE (patched)')
+w(R('RB_MRT_BUF_INFO', 0), [F('RB_MRT_BUF_INFO_COLOR_FORMAT', 48) | SWAP, F('RB_MRT_PITCH', PITCH >> 6), F('RB_MRT_ARRAY_PITCH', PITCH * H_ >> 6), A(0, 0), A(0, 1)], 'RB_MRT[0] INFO RGBA8 linear, PITCH, ARRAY_PITCH, BASE (patched)')
 w(R('SP_FS_MRT_REG', 0), F('SP_FS_MRT_REG_COLOR_FORMAT', 48), 'SP_FS_MRT_REG[0]')
 w(R('RB_MRT_FLAG_BUFFER', 0), [0, 0, 0, 0], 'RB_MRT_FLAG_BUFFER[0]')
 for i in range(1, 8):
@@ -115,28 +147,28 @@ w(R('HLSQ_VS_CONFIG'), [B('HLSQ_VS_CONFIG_ENABLED'), F('HLSQ_FS_CONFIG_CONSTOBJE
     F('HLSQ_HS_CONFIG_CONSTOBJECTOFFSET', 2) | F('HLSQ_HS_CONFIG_SHADEROBJOFFSET', 63), F('HLSQ_DS_CONFIG_CONSTOBJECTOFFSET', 2) | F('HLSQ_DS_CONFIG_SHADEROBJOFFSET', 63),
     F('HLSQ_GS_CONFIG_CONSTOBJECTOFFSET', 2) | F('HLSQ_GS_CONFIG_SHADEROBJOFFSET', 63)], 'HLSQ_VS/FS/HS/DS/GS_CONFIG')
 w(R('HLSQ_CS_CONFIG'), 0, 'HLSQ_CS_CONFIG')
-w(R('HLSQ_VS_CNTL'), [F('HLSQ_VS_CNTL_INSTRLEN', 1), F('HLSQ_FS_CNTL_INSTRLEN', 1), 0, 0, 0], 'HLSQ_VS/FS/HS/DS/GS_CNTL')
+w(R('HLSQ_VS_CNTL'), [F('HLSQ_VS_CNTL_INSTRLEN', VSU), F('HLSQ_FS_CNTL_INSTRLEN', FSU), 0, 0, 0], 'HLSQ_VS/FS/HS/DS/GS_CNTL')
 w(R('SP_VS_CONFIG'), [B('SP_VS_CONFIG_ENABLED'), F('SP_FS_CONFIG_CONSTOBJECTOFFSET', 1) | F('SP_FS_CONFIG_SHADEROBJOFFSET', 63) | B('SP_FS_CONFIG_ENABLED'),
     F('SP_HS_CONFIG_CONSTOBJECTOFFSET', 2) | F('SP_HS_CONFIG_SHADEROBJOFFSET', 63), F('SP_DS_CONFIG_CONSTOBJECTOFFSET', 2) | F('SP_DS_CONFIG_SHADEROBJOFFSET', 63),
     F('SP_GS_CONFIG_CONSTOBJECTOFFSET', 2) | F('SP_GS_CONFIG_SHADEROBJOFFSET', 63)], 'SP_VS/FS/HS/DS/GS_CONFIG')
 w(R('SP_CS_CONFIG'), 0, 'SP_CS_CONFIG')
-w(R('HLSQ_VS_CONSTLEN'), [0, 1], 'HLSQ_VS_CONSTLEN/INSTRLEN')
-w(R('HLSQ_FS_CONSTLEN'), [1, 1], 'HLSQ_FS_CONSTLEN/INSTRLEN')
+w(R('HLSQ_VS_CONSTLEN'), [0, VSU], 'HLSQ_VS_CONSTLEN/INSTRLEN')
+w(R('HLSQ_FS_CONSTLEN'), [FSC, FSU], 'HLSQ_FS_CONSTLEN/INSTRLEN')
 for s in ('HS', 'DS', 'GS', 'CS'):
     w(R('HLSQ_%s_CONSTLEN' % s), [0, 0], 'HLSQ_%s_CONSTLEN/INSTRLEN' % s)
-w(R('SP_VS_CTRL_REG0'), F('SP_VS_CTRL_REG0_FULLREGFOOTPRINT', 1) | B('SP_VS_CTRL_REG0_BUFFER') | 0x2, 'SP_VS_CTRL_REG0')
+w(R('SP_VS_CTRL_REG0'), F('SP_VS_CTRL_REG0_FULLREGFOOTPRINT', VSR) | B('SP_VS_CTRL_REG0_BUFFER') | 0x2, 'SP_VS_CTRL_REG0')
 w(R('VPC_VAR_DISABLE', 0), [0xffffffff] * 4, 'VPC_VAR_DISABLE: no varyings')
 w(R('SP_VS_OUT_REG', 0), F('SP_VS_OUT_REG_A_REGID', 0) | F('SP_VS_OUT_REG_A_COMPMASK', 0xf), 'SP_VS_OUT_REG[0]: position = r0.xyzw')
 w(R('SP_VS_VPC_DST_REG', 0), 0, 'SP_VS_VPC_DST_REG[0]: position at loc 0')
 VSOBJ = len(seq)
-w(R('SP_VS_OBJ_START_LO'), [0xAAAA0001, 0xBBBB0001], 'SP_VS_OBJ_START (patched)')
+w(R('SP_VS_OBJ_START_LO'), [A(1, 0), A(1, 1)], 'SP_VS_OBJ_START (patched)')
 w(R('PC_PRIM_VTX_CNTL'), 0, 'PC_PRIM_VTX_CNTL')
 w(R('SP_PRIMITIVE_CNTL'), F('SP_PRIMITIVE_CNTL_VSOUT', 1), 'SP_PRIMITIVE_CNTL')
 w(R('VPC_CNTL_0'), F('VPC_CNTL_0_STRIDE_IN_VPC', 4) | 0x10000, 'VPC_CNTL_0')
 FSOBJ = len(seq)
-w(R('SP_FS_OBJ_START_LO'), [0xAAAA0002, 0xBBBB0002], 'SP_FS_OBJ_START (patched)')
+w(R('SP_FS_OBJ_START_LO'), [A(2, 0), A(2, 1)], 'SP_FS_OBJ_START (patched)')
 w(R('HLSQ_CONTROL_0_REG'), [0x880, F('HLSQ_CONTROL_1_REG_PRIMALLOCTHRESHOLD', 63), 0xfcfcfcfc, 0xfcfcfcfc, 0xfcfcfcfc], 'HLSQ_CONTROL_0..4: no sysvals')
-w(R('SP_FS_CTRL_REG0'), 0x40002 | B('SP_FS_CTRL_REG0_BUFFER') | F('SP_FS_CTRL_REG0_FULLREGFOOTPRINT', 1), 'SP_FS_CTRL_REG0')
+w(R('SP_FS_CTRL_REG0'), 0x40002 | B('SP_FS_CTRL_REG0_BUFFER') | F('SP_FS_CTRL_REG0_FULLREGFOOTPRINT', FSR), 'SP_FS_CTRL_REG0')
 w(R('HLSQ_UPDATE_CNTL'), 0x020fffff, 'HLSQ_UPDATE_CNTL')
 w(R('VPC_GS_SIV_CNTL'), 0xffff, 'VPC_GS_SIV_CNTL')
 w(R('SP_SP_CNTL'), 0x10, 'SP_SP_CNTL')
@@ -176,11 +208,35 @@ w(R('TPL1_VS_TEX_COUNT'), 0, 'TPL1_VS_TEX_COUNT')
 w(R('TPL1_FS_TEX_COUNT'), 0, 'TPL1_FS_TEX_COUNT')
 # vertex fetch: one RGBA32F attribute -> r0.xyzw
 VFD = len(seq)
-w(R('VFD_FETCH_BASE_LO', 0), [0xAAAA0003, 0xBBBB0003, 48, 16], 'VFD_FETCH[0] BASE (patched), SIZE, STRIDE')
+w(R('VFD_FETCH_BASE_LO', 0), [A(3, 0), A(3, 1), VBSZ, VBST], 'VFD_FETCH[0] BASE (patched), SIZE, STRIDE')
 w(R('VFD_DECODE_INSTR', 0), [F('VFD_DECODE_INSTR_IDX', 0) | F('VFD_DECODE_INSTR_FORMAT', 130) | B('VFD_DECODE_INSTR_UNK30') | B('VFD_DECODE_INSTR_FLOAT'), 1], 'VFD_DECODE[0] RGBA32F, STEP_RATE')
 w(R('VFD_DEST_CNTL', 0), F('VFD_DEST_CNTL_INSTR_WRITEMASK', 0xf) | F('VFD_DEST_CNTL_INSTR_REGID', 0), 'VFD_DEST_CNTL[0] -> r0')
 w(R('VFD_CONTROL_0'), F('VFD_CONTROL_0_VTXCNT', 1), 'VFD_CONTROL_0')
 w(R('VFD_INDEX_OFFSET'), [0, 0], 'VFD_INDEX_OFFSET, VFD_INSTANCE_START_OFFSET')
+def par(v):
+    return (0x9669 >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1
+if SYM:
+    print('/* generated by tools/ios/a5xx-tri-state.py --c: one draw\'s state, Mesa fd5 order (MIT) */')
+    print('struct a5xx_draw {')
+    print('\tuint64_t rt, vs, fs, vb;')
+    print('\tuint32_t width, height, pitch, swap;         /* pitch in bytes, a multiple of 64; swap 0 RGBA, 3 BGRA (WZYX) */')
+    print('\tuint32_t vs_units, fs_units, vs_regs, fs_regs, fs_constlen;')
+    print('\tuint32_t vb_size, vb_stride;')
+    print('};')
+    print('static inline uint32_t a5xx_fl(float f) { union { float f; uint32_t u; } x = { f }; return x.u; }')
+    print('static uint32_t')
+    print('a5xx_draw_state(volatile uint32_t *o, const struct a5xx_draw *p)')
+    print('{')
+    print('\tuint32_t n = 0;')
+    for reg, vals, c in seq:
+        cnt = len(vals)
+        hdr = 0x40000000 | cnt | (par(cnt) << 7) | ((reg & 0x3ffff) << 8) | (par(reg) << 27)
+        print('\to[n++] = 0x%08xu;     /* %s */' % (hdr, c))
+        for v in vals:
+            print('\to[n++] = %s;' % (v if isinstance(v, E) else '%#xu' % v))
+    print('\treturn n;')
+    print('}')
+    sys.exit(0)
 ndw = 0
 print('static const uint32_t tri_state[] = {')
 patch = {}

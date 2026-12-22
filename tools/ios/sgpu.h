@@ -53,6 +53,7 @@ struct sg_cmdbuf {
 	struct sg_submit_bo bos[SG_MAX_BOS];
 	uint32_t fence;
 	uint32_t dispatches;
+	uint32_t draws;
 	int err;                        /* first error while filling; commit refuses */
 };
 
@@ -77,6 +78,26 @@ void sg_use(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint32_t how);
 void sg_dispatch(struct sg_cmdbuf *cb, const struct sg_kernel *k, const uint32_t *consts, uint32_t nvec4,
     const uint32_t groups[3], const uint32_t local[3]);
 void sg_barrier(struct sg_cmdbuf *cb);                  /* wait for idle, then a fresh UCHE */
+
+/*
+ * Drawing (boot 221 proved the pipeline, gputest drew the first triangle
+ * from userland on boot 224): bypass mode (no GMEM tiles), straight into
+ * linear memory, RGBA8 in 32-bit pixels. The vertex shader gets one
+ * RGBA32F attribute per vertex in r0 and writes the position from r0; the
+ * fragment shader writes the colour from r0 and may read nvec4 constants
+ * from c0 (no varyings yet). Viewport: x right, y down from (-1,-1) at the
+ * top left (not Metal's y up yet).
+ */
+struct sg_target {
+	const struct sg_buffer *buf;
+	uint64_t offset;
+	uint32_t width, height, pitch;  /* pitch in bytes, a multiple of 64 */
+	uint32_t bgra;                  /* 1: B,G,R,A in memory (iOS surfaces), 0: R,G,B,A */
+};
+enum { SG_TRIANGLES = 4, SG_TRISTRIP = 6 };     /* DI_PT_TRILIST, DI_PT_TRISTRIP */
+void sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
+    const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
+    uint32_t first, uint32_t count, uint32_t prim);
 int  sg_commit(struct sg_cmdbuf *cb);
 /* waits for the fence, then has the kernel hand each written buffer to the CPU */
 int  sg_wait(struct sg_cmdbuf *cb, uint64_t timeout_ns);

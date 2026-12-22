@@ -4,6 +4,7 @@
  * Mesa's freedreno_pm4.h (MIT).
  */
 #include "sgpu.h"
+#include "a5xx_draw.h"        /* generated: tools/ios/a5xx-tri-state.py --c */
 
 typedef int kern_return_t;
 typedef struct __CFDictionary *CFMutableDictionaryRef;
@@ -244,6 +245,7 @@ sg_cmdbuf_reset(struct sg_cmdbuf *cb)
 	cb->nbos = 0;
 	cb->fence = 0;
 	cb->dispatches = 0;
+	cb->draws = 0;
 	cb->err = 0;
 	sg_use(cb, &cb->stream, SG_READ | SG_WRITE);
 	pkt7(cb, CP_EVENT_WRITE, 1); put(cb, CACHE_INVALIDATE);
@@ -339,11 +341,87 @@ sg_dispatch(struct sg_cmdbuf *cb, const struct sg_kernel *k, const uint32_t *con
 	cb->dispatches++;
 }
 
+/* PC_CCU_FLUSH_COLOR_TS: what the colour cache holds, out to memory (the timestamp to the stream's end area) */
+static void
+ccu_flush(struct sg_cmdbuf *cb)
+{
+	uint64_t ts = cb->stream.gpu + (uint64_t)(cb->cap + 4) * 4;
+	pkt7(cb, CP_EVENT_WRITE, 4); put(cb, 0x1d); put64(cb, ts); put(cb, cb->draws);
+	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
+}
+
+/*
+ * One draw: gputest's prologue (bypass rendering), the state of
+ * a5xx_draw_state, both programs from their buffers, the FS constants and
+ * CP_DRAW_INDX_OFFSET with auto indices.
+ */
+void
+sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
+    const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
+    uint32_t first, uint32_t count, uint32_t prim)
+{
+	if (!room(cb, 600 + nvec4 * 4) || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
+	    (t->pitch & 63) || t->pitch < t->width * 4 || count == 0 || stride == 0 || nvec4 > 16 ||
+	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || vboffset + (uint64_t)stride * (first + count) > vb->size) {
+		cb->err = 1;
+		return;
+	}
+	sg_use(cb, t->buf, SG_WRITE);
+	sg_use(cb, &vs->code, SG_READ);
+	sg_use(cb, &fs->code, SG_READ);
+	sg_use(cb, vb, SG_READ);
+	/*
+	 * The colour cache: invalidated before the first draw only. Boot 260:
+	 * with the invalidate before every draw, the second draw threw away
+	 * the clear's last 8192 pixels (still in the CCU, never written).
+	 * Between draws it is flushed.
+	 */
+	if (cb->draws++ == 0) {
+		pkt7(cb, CP_EVENT_WRITE, 1); put(cb, 0x19);     /* PC_CCU_INVALIDATE_COLOR */
+	} else {
+		ccu_flush(cb);
+	}
+	reg1(cb, 0xe3b0, 1);                                    /* PC_POWER_CNTL */
+	reg1(cb, 0xe4f0, 1);                                    /* VFD_POWER_CNTL */
+	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
+	reg1(cb, 0x0cc7, 64u << 21);                            /* RB_CCU_CNTL: bypass */
+	reg1(cb, 0xe140, 1u << 17);                             /* RB_CNTL: BYPASS */
+	pkt7(cb, 0x6c, 5); put(cb, 1); put(cb, 0); put(cb, 0); put(cb, 0); put(cb, 0);     /* CP_SET_RENDER_MODE BYPASS */
+	pkt7(cb, 100, 1); put(cb, 1);                           /* CP_SET_VISIBILITY_OVERRIDE */
+	struct a5xx_draw p = {
+		.rt = t->buf->gpu + t->offset, .vs = vs->code.gpu, .fs = fs->code.gpu, .vb = vb->gpu + vboffset + (uint64_t)stride * first,
+		.width = t->width, .height = t->height, .pitch = t->pitch, .swap = t->bgra ? 1 : 0,     /* WXYZ: Mesa fd5's B8G8R8A8 */
+		.vs_units = vs->units, .fs_units = fs->units, .vs_regs = vs->fullregs, .fs_regs = fs->fullregs,
+		.fs_constlen = nvec4 ? nvec4 : 1, .vb_size = stride * count, .vb_stride = stride,
+	};
+	cb->n += a5xx_draw_state(cb->stream.cpu + cb->n, &p);
+	pkt7(cb, CP_LOAD_STATE4, 3);                            /* VS program, SB4_VS_SHADER */
+	put(cb, (SS4_INDIRECT << 16) | (8u << 18) | (vs->units << 22));
+	put(cb, ((uint32_t)vs->code.gpu & ~3u) | ST4_SHADER); put(cb, (uint32_t)(vs->code.gpu >> 32));
+	pkt7(cb, CP_LOAD_STATE4, 3);                            /* FS program, SB4_FS_SHADER */
+	put(cb, (SS4_INDIRECT << 16) | (12u << 18) | (fs->units << 22));
+	put(cb, ((uint32_t)fs->code.gpu & ~3u) | ST4_SHADER); put(cb, (uint32_t)(fs->code.gpu >> 32));
+	if (nvec4) {
+		pkt7(cb, CP_LOAD_STATE4, 3 + nvec4 * 4);         /* FS constants at c0 */
+		put(cb, (SS4_DIRECT << 16) | (12u << 18) | (nvec4 << 22));
+		put(cb, ST4_CONSTANTS); put(cb, 0);
+		for (uint32_t i = 0; i < nvec4 * 4; i++) {
+			put(cb, fsconsts[i]);
+		}
+	}
+	pkt7(cb, 56, 3); put(cb, prim | (2u << 6)); put(cb, 1); put(cb, count);       /* CP_DRAW_INDX_OFFSET: auto index, 1 instance */
+	/* FIRST is in the fetch base (VFD_INDEX_OFFSET stays 0) */
+	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
+}
+
 int
 sg_commit(struct sg_cmdbuf *cb)
 {
-	if (!room(cb, 8)) {
+	if (!room(cb, 16)) {
 		return -1;
+	}
+	if (cb->draws) {
+		ccu_flush(cb);
 	}
 	uint64_t end = cb->stream.gpu + (uint64_t)END_AT * 4;
 	cb->stream.cpu[END_AT] = 0;
