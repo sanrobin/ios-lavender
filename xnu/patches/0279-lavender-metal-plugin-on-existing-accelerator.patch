@@ -1,0 +1,67 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0279: name the Metal plug-in on the existing IOAcceleratorES (0278 defined a second class)
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -79,19 +79,6 @@ class HakiosGPU : public IOService {
+ };
+ OSDefineMetaClassAndStructors(HakiosGPU, IOService);
+ 
+-/*
+- * 0278: what Metal.framework looks for (hakios-metal's plugin/HakiosMetal.m,
+- * MIT, describes it): a service of class IOAcceleratorES whose properties
+- * MetalPluginName / MetalPluginClassName name a bundle in
+- * /System/Library/Extensions and a subclass of Metal's _MTLDevice in it.
+- * Published beside HakiosGPU with boot-arg sweetmetal=1 only. The bundle
+- * (tools/ios/SweetMetal.m) does the GPU work through HakiosGPU itself.
+- */
+-class IOAcceleratorES : public IOService {
+-	OSDeclareDefaultStructors(IOAcceleratorES);
+-};
+-OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+-
+ class HakiosGPUUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(HakiosGPUUserClient);
+ 
+@@ -479,18 +466,5 @@ sweet_hakios_gpu_start(void)
+ 		IOLog("SWEET HGPU: HakiosGPU published (msm requests, physical GPU addresses, root only)\n");
+ 	}
+ 	gpu->release();
+-	uint32_t metal = 0;
+-	(void)PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal));
+-	IOAcceleratorES *acc = metal ? OSTypeAlloc(IOAcceleratorES) : NULL;
+-	if (acc != NULL && acc->init()) {
+-		acc->setProperty("MetalPluginName", "SweetMetal");
+-		acc->setProperty("MetalPluginClassName", "SweetMetalDevice");
+-		acc->setName("IOAcceleratorES");
+-		if (acc->attach(root)) {
+-			acc->registerService();
+-			IOLog("SWEET HGPU: IOAcceleratorES published for Metal (plug-in SweetMetal)\n");
+-		}
+-	}
+-	OSSafeReleaseNULL(acc);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -330,4 +330,18 @@
+ 	if (accel != NULL && accel->init()) {
+ 		accel->setName("sgx");
++		/*
++		 * 0279: with boot-arg sweetmetal=1 this service names the Metal
++		 * plug-in, what Metal.framework looks for (hakios-metal's
++		 * plugin/HakiosMetal.m, MIT, describes it): a bundle in
++		 * /System/Library/Extensions and a subclass of Metal's _MTLDevice
++		 * in it (tools/ios/SweetMetal.c). Without them Metal passes it over.
++		 */
++		uint32_t metal = 0;
++		(void)PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal));
++		if (metal) {
++			accel->setProperty("MetalPluginName", "SweetMetal");
++			accel->setProperty("MetalPluginClassName", "SweetMetalDevice");
++			IOLog("SWEET FB: IOAcceleratorES names the Metal plug-in SweetMetal (sweetmetal=1)\n");
++		}
+ 		if (accel->attach(this)) {
+ 			accel->registerService();
