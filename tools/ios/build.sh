@@ -18,3 +18,11 @@ for f in sgpu sgtest; do
 	clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I"$3" -I"$D" -c "$D/$f.c" -o "$3/$f.o"
 done
 ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/sgtest" "$3/sgpu.o" "$3/sgtest.o" "$D/libSystem.tbd" "$D/IOKit.tbd"
+# SweetMetal.bundle (the Metal plug-in, step one) and mtldev (its test)
+CC="clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I$3 -I$D"
+$CC -x objective-c -fobjc-runtime=ios-16.0 -c "$D/SweetMetal.m" -o "$3/SweetMetal.o"
+$CC -c "$D/mtldev.c" -o "$3/mtldev.o"
+ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -bundle -o "$3/SweetMetal" "$3/SweetMetal.o" "$3/sgpu.o" \
+    "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd"
+ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/mtldev" "$3/mtldev.o" "$3/sgpu.o" \
+    "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd"
