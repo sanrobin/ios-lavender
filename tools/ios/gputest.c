@@ -168,21 +168,31 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 	 * one invocation with cs_fill's registers, storing r3.x at c1.xy.
 	 */
 	const int kv = v >= 10 && v <= 16;   /* 15: k_f, 16: k_g */
+	/* 17: cs_fill_c, 4 workgroups, the workgroup id from c2.x (boot 242: through r1.x, 76 of 256) */
+	/* 19: WGIDCONSTID 2, read c2.x; 20: WGIDCONSTID 8, read c8.x (unit vec4?) */
+	const int wc = v == 17 || v == 19 || v == 20;
+	const uint32_t wgcid = v == 19 ? 2u : 8u;
+	/* 18: cs_fill_l16 (gid = wgid * 16 + lid), 16 workgroups of 16 */
+	const int l16 = v == 18;
 	static const uint32_t *const kprog[7] = { k_a, k_b, k_c, k_d, k_e, k_f, k_g };
-	const int fill = v == 3 || v == 4 || v == 7 || v == 8 || kv, cfg = fill || v == 6;
-	const int groups = v == 4 ? 4 : 1, local = v == 5 || v == 3 || v == 4 || v == 8 ? 64 : 1, inl = v == 2;
-	const uint32_t *prog = kv ? kprog[v - 10] : fill ? cs_fill : cs_one;
-	const uint32_t units = kv ? 1 : fill ? CS_FILL_UNITS : 1;
-	uint64_t sh = mem->iova + 0x800, flag = mem->iova + 0xc00;
+	const int fill = v == 3 || v == 4 || v == 7 || v == 8 || kv || wc || l16, cfg = fill || v == 6;
+	const int groups = v == 4 || wc ? 4 : l16 ? 16 : 1, local = v == 5 || v == 3 || v == 4 || v == 8 || wc ? 64 : l16 ? 16 : 1, inl = v == 2;
+	const uint32_t *prog = l16 ? cs_fill_l16 : v == 20 ? cs_fill_c8 : wc ? cs_fill_c : kv ? kprog[v - 10] : fill ? cs_fill : cs_one;
+	const uint32_t units = l16 ? CS_FILL_L16_UNITS : wc ? CS_FILL_C_UNITS : kv ? 1 : fill ? CS_FILL_UNITS : 1;
+	/* each variant its own shader address, and CACHE_INVALIDATE first: boot 242 (second run)
+	 * hung cs 8 right after cs 1 had run from the same address; it had run after cs 7 (the same program) */
+	const uint32_t shoff = 0x1000 + (uint32_t)v * 0x100;
+	uint64_t sh = mem->iova + shoff, flag = mem->iova + 0x3f00;
 	for (int i = 0; i < 1024; i++) {
 		out->cpu[i] = canary;
 	}
 	for (unsigned i = 0; i < units * 32; i++) {
-		mem->cpu[0x200 + i] = prog[i];
+		mem->cpu[shoff / 4 + i] = prog[i];
 	}
-	mem->cpu[0x300] = 0;
+	mem->cpu[0x3f00 / 4] = 0;
 	cs = cmd->cpu;
 	csn = 0;
+	pkt7(0x46, 1); put(31);                 /* CACHE_INVALIDATE (UCHE) */
 	pkt7(0x26, 0);
 	if (v > 0) {
 		reg1(0xe580, 0);                /* SP_SP_CNTL */
@@ -191,19 +201,22 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 		reg1(0xe790, 1);                /* HLSQ_CS_CONFIG: enabled */
 		reg1(0xe796, units << 1);       /* HLSQ_CS_CNTL: INSTRLEN */
 		reg1(0xe589, 1);                /* SP_CS_CONFIG: enabled */
-		pkt4(0xe7dc, 2); put(1); put(units);    /* HLSQ_CS_CONSTLEN, HLSQ_CS_INSTRLEN */
+		pkt4(0xe7dc, 2); put(4); put(units);    /* HLSQ_CS_CONSTLEN, HLSQ_CS_INSTRLEN */
+		/* CONSTLEN 4, not 1: boot 242 (after 241) ran k_f (address in c0) and hung on k_g (the
+		 * same through c1); if the unit is a vec4, 1 gave the shader c0 alone */
 		pkt4(0xe5f3, 2); put((uint32_t)sh); put((uint32_t)(sh >> 32));  /* SP_CS_OBJ_START */
 		reg1(0xe78a, 0x1f00000);        /* HLSQ_UPDATE_CNTL */
 		pkt4(0xe7b7, 2);                /* HLSQ_CS_CNTL_0/1 */
 		if (cfg) {
-			put(4u | (0xfcu << 8) | (0xfcu << 16) | (0u << 24)); put(1);
+			put((wc ? wgcid : 0xc0u) |  /* workgroup id: shared r48.x */ (0xfcu << 8) | (0xfcu << 16) | (0u << 24));
+			put(0);         /* HLSQ_CS_CNTL_1: WORKITEMRASTORDER_LINEAR (1 is tiled: boot 242, only lid 0 of each wave wrote in workgroups after the first) */
 		} else {
 			put(0xfcfcfcfcu); put(0);
 		}
 		if (inl) {
 			pkt7(48, 3 + units * 32); put((13u << 18) | (units << 22)); put(0); put(0);
 			for (unsigned i = 0; i < units * 32; i++) {
-				put(mem->cpu[0x200 + i]);
+				put(mem->cpu[shoff / 4 + i]);
 			}
 		} else {
 			pkt7(48, 3); put((2u << 16) | (13u << 18) | (units << 22));
@@ -263,8 +276,35 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 		}
 	}
 	snprintf(t, sizeof(t), "cs %d: %u dwords fence %u prep %#x %llu us, flag %u: %u of %u right, %u of %u canary, [0] %08x",
-	    v, csn, sub.fence, r, (unsigned long long)us, mem->cpu[0x300], good, v ? n : 0, kept, 1024 - n, out->cpu[0]);
+	    v, csn, sub.fence, r, (unsigned long long)us, mem->cpu[0x3f00 / 4], good, v ? n : 0, kept, 1024 - n, out->cpu[0]);
 	say(t);
+	usleep(100000);                         /* late stores? read again after 100 ms */
+	(void)req(kGemCpuPrep, &prep2, sizeof(prep2));
+	struct MsmGemCpuPrep prep3 = { out->handle, 1, { (int64_t)(dl / 1000000000ull) + 2, 0 } };
+	(void)req(kGemCpuPrep, &prep3, sizeof(prep3));
+	uint32_t good2 = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		good2 += out->cpu[i] == (fill ? i * K + cval : cval);
+	}
+	if (fill && groups > 1 && good == n && kept == 1024 - n) {
+		snprintf(t, sizeof(t), "cs %d: COMPUTE FROM USERLAND: %d workgroups of %d, every slot right", v, groups, local);
+		say(t);
+	}
+	if (good2 != good) {
+		snprintf(t, sizeof(t), "cs %d: after 100 ms %u of %u right (late stores)", v, good2, n);
+		say(t);
+	}
+	if (groups > 1) {                       /* which slots: one bit per 8 words, groups 0..3 */
+		uint32_t m[4] = { 0 };
+		for (uint32_t i = 0; i < 256; i++) {
+			if (out->cpu[i] == i * K + cval) {
+				m[i / 64] |= 1u << ((i % 64) / 8);
+			}
+		}
+		snprintf(t, sizeof(t), "cs %d: right per 8 words: %02x %02x %02x %02x; [64] %08x want %08x, [65] %08x [128] %08x",
+		    v, m[0], m[1], m[2], m[3], out->cpu[64], 64 * K + cval, out->cpu[65], out->cpu[128]);
+		say(t);
+	}
 	return r == 0 ? 0 : -1;
 }
 
@@ -279,7 +319,7 @@ compute(struct bo *cmd, struct bo *mem)
 		say(t);
 		return;
 	}
-	static const int order[] = { 1, 15, 16, 10, 11, 12, 13, 14, 7, 8, 4 };
+	static const int order[] = { 1, 8, 4, 18, 4 };
 	for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
 		if (cs_variant(order[i], cmd, mem, &out)) {
 			say("compute: stopped at the first variant that did not finish");

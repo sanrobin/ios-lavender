@@ -8,6 +8,6 @@ D=$(dirname "$0")
 python3 "$D/a5xx-tri-state.py" "$1" "$2" > "$3/tri_state.h"
 python3 "$D/ir3asm.py" --selftest > /dev/null
 python3 "$D/ir3asm.py" "$D/cs_fill.asm" cs_fill > "$3/cs_fill.h"
-for k in a b c d e f g; do python3 "$D/ir3asm.py" "$D/csk/k_$k.asm" k_$k; done > "$3/csk.h"
+{ for k in a b c d e f g; do python3 "$D/ir3asm.py" "$D/csk/k_$k.asm" k_$k; done; python3 "$D/ir3asm.py" "$D/csk/cs_fill_c.asm" cs_fill_c; python3 "$D/ir3asm.py" "$D/csk/cs_fill_l16.asm" cs_fill_l16; python3 "$D/ir3asm.py" "$D/csk/cs_fill_c8.asm" cs_fill_c8; } > "$3/csk.h"
 clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I"$3" -c "$D/gputest.c" -o "$3/gputest.o"
 ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/gputest" "$3/gputest.o" "$D/libSystem.tbd" "$D/IOKit.tbd"
