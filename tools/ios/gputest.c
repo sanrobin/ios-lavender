@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include "tri_state.h"
 #include "cs_fill.h"
+#include "csk.h"
 
 /* --- the few system calls used (libSystem and IOKit stubs: tools/ios/libSystem.tbd, IOKit.tbd) --- */
 typedef unsigned int mach_port_t;
@@ -151,15 +152,33 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 {
 	char t[120];
 	const uint32_t canary = 0xdeadbeef, cval = 0x1234 + (uint32_t)v, K = 0x9e3779b1u;
-	const int fill = v >= 3, groups = v == 4 ? 4 : 1, local = fill ? 64 : 1, inl = v == 2;
-	const uint32_t *prog = fill ? cs_fill : cs_one;
-	const uint32_t units = fill ? CS_FILL_UNITS : 1;
+	/*
+	 * Boot 239: 0, 1 and 2 ran (the first compute from userland: 1 of 1
+	 * right, canary kept), 3 and 4 never finished (CP opcode error after).
+	 * So 5..8 take the differences of 3 one at a time:
+	 *   5: cs_one, 64 invocations in 1 workgroup (all store the same word)
+	 *   6: cs_one, 1 invocation, with cs_fill's registers (5 full regs,
+	 *      branchstack 3, wgid r1.x / local id r0.x, HLSQ_CS_CNTL_1 = 1)
+	 *   7: cs_fill, 1 invocation, cs_fill's registers
+	 *   8: = 3, cs_fill over 64 (the run stops at the first hang)
+	 */
+	/*
+	 * Boot 240: 1, 5, 6 ran; 7 (cs_fill's instructions, 1 invocation) did
+	 * not. 10..14 (tools/ios/csk/k_a..k_e.asm) add them one at a time, each
+	 * one invocation with cs_fill's registers, storing r3.x at c1.xy.
+	 */
+	const int kv = v >= 10 && v <= 16;   /* 15: k_f, 16: k_g */
+	static const uint32_t *const kprog[7] = { k_a, k_b, k_c, k_d, k_e, k_f, k_g };
+	const int fill = v == 3 || v == 4 || v == 7 || v == 8 || kv, cfg = fill || v == 6;
+	const int groups = v == 4 ? 4 : 1, local = v == 5 || v == 3 || v == 4 || v == 8 ? 64 : 1, inl = v == 2;
+	const uint32_t *prog = kv ? kprog[v - 10] : fill ? cs_fill : cs_one;
+	const uint32_t units = kv ? 1 : fill ? CS_FILL_UNITS : 1;
 	uint64_t sh = mem->iova + 0x800, flag = mem->iova + 0xc00;
 	for (int i = 0; i < 1024; i++) {
 		out->cpu[i] = canary;
 	}
 	for (unsigned i = 0; i < units * 32; i++) {
-		mem->cpu[0x200 + i] = i < (fill ? CS_FILL_UNITS * 32 : 32) ? prog[i] : 0;
+		mem->cpu[0x200 + i] = prog[i];
 	}
 	mem->cpu[0x300] = 0;
 	cs = cmd->cpu;
@@ -168,7 +187,7 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 	if (v > 0) {
 		reg1(0xe580, 0);                /* SP_SP_CNTL */
 		reg1(0xe784, 0x880);            /* HLSQ_CONTROL_0: CS TWO_QUADS */
-		reg1(0xe5f0, fill ? (5u << 10) | (3u << 25) | 6u : (1u << 10) | 6u);    /* SP_CS_CTRL_REG0 */
+		reg1(0xe5f0, cfg ? (5u << 10) | (3u << 25) | 6u : (1u << 10) | 6u);     /* SP_CS_CTRL_REG0 */
 		reg1(0xe790, 1);                /* HLSQ_CS_CONFIG: enabled */
 		reg1(0xe796, units << 1);       /* HLSQ_CS_CNTL: INSTRLEN */
 		reg1(0xe589, 1);                /* SP_CS_CONFIG: enabled */
@@ -176,7 +195,7 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 		pkt4(0xe5f3, 2); put((uint32_t)sh); put((uint32_t)(sh >> 32));  /* SP_CS_OBJ_START */
 		reg1(0xe78a, 0x1f00000);        /* HLSQ_UPDATE_CNTL */
 		pkt4(0xe7b7, 2);                /* HLSQ_CS_CNTL_0/1 */
-		if (fill) {
+		if (cfg) {
 			put(4u | (0xfcu << 8) | (0xfcu << 16) | (0u << 24)); put(1);
 		} else {
 			put(0xfcfcfcfcu); put(0);
@@ -192,7 +211,7 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 		}
 		pkt7(48, 3 + 8);                /* CP_LOAD_STATE4: CS constants c0, c1 */
 		put((13u << 18) | (2u << 22)); put(1); put(0);
-		if (fill) {
+		if (fill && v != 15) {
 			put(cval); put(0); put(0); put(0);
 			put((uint32_t)out->iova); put((uint32_t)(out->iova >> 32)); put(0); put(0);
 		} else {
@@ -232,9 +251,11 @@ cs_variant(int v, struct bo *cmd, struct bo *mem, struct bo *out)
 	struct mach_timebase_info tb;
 	mach_timebase_info(&tb);
 	uint64_t us = (mach_continuous_time() - t0) * tb.numer / tb.denom / 1000;
-	uint32_t n = fill ? 64u * (uint32_t)groups : 1, good = 0, kept = 0;
+	uint32_t n = fill ? (uint32_t)(local * groups) : 1, good = 0, kept = 0;
 	for (uint32_t i = 0; i < 1024; i++) {
-		uint32_t want = fill ? i * K + cval : cval;
+		uint32_t x = 4 * cval, d = (x & 0xffff) * (K & 0xffff);
+		uint32_t kwant[7] = { cval, 2 * cval, x, d, d + (((x & 0xffff) * (K >> 16)) << 16), cval, cval };
+		uint32_t want = kv ? kwant[v - 10] : fill ? i * K + cval : cval;
 		if (i < n) {
 			good += out->cpu[i] == want;
 		} else {
@@ -258,8 +279,12 @@ compute(struct bo *cmd, struct bo *mem)
 		say(t);
 		return;
 	}
-	for (int v = 0; v <= 4; v++) {
-		(void)cs_variant(v, cmd, mem, &out);
+	static const int order[] = { 1, 15, 16, 10, 11, 12, 13, 14, 7, 8, 4 };
+	for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+		if (cs_variant(order[i], cmd, mem, &out)) {
+			say("compute: stopped at the first variant that did not finish");
+			break;
+		}
 		usleep(200000);
 	}
 }

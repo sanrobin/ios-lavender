@@ -85,7 +85,11 @@ def one(line):
     if op == 'stg.u32':
         a = re.fullmatch(r'g\[(r\d+\.[xyzw])\]', args[0])
         n = int(args[2], 0)
-        return reg(args[1]) << 1 | 1 << 23 | n << 24, 0xc0c60100 | reg(a.group(1))
+        # dword1 is instr-a3xx.h's cat6c (dst_off form): off in bits 0-7,
+        # mustbe1 in bit 8, the address register in bits 9-16. (Before boot
+        # 242 the register went into the offset field: every store with an
+        # address other than r0.x went to r0.xy, and the GPU hung.)
+        return reg(args[1]) << 1 | 1 << 23 | n << 24, 0xc0c60100 | reg(a.group(1)) << 9
     raise ValueError('unknown instruction: ' + line)
 
 
@@ -113,6 +117,7 @@ SELFTEST = [
     ('mov.f32f32 r0.x, c0.x', 0, 0x20244000),
     ('mov.f32f32 r0.w, c0.w', 3, 0x20244003),
     ('stg.u32 g[r0.x], r0.z, 1', 0x01800004, 0xc0c60100),
+    ('stg.u32 g[r4.x], r3.x, 1', 0x01800018, 0xc0c62100),    # by the cat6c layout, not a Mesa word
 ]
 
 
