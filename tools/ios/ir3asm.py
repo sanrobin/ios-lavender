@@ -41,6 +41,16 @@ def src(s):
 
 
 def one(line):
+    sy = 0
+    m = re.match(r'\(sy\)\s*', line)
+    if m:
+        sy = 1 << 28                        # (sy): wait for earlier loads (bit 28 in cat0-3 and 6)
+        line = line[m.end():]
+    lo, hi = one_op(line)
+    return lo, hi | sy
+
+
+def one_op(line):
     rpt = 0
     m = re.match(r'\(rpt(\d)\)\s*', line)
     if m:
@@ -90,6 +100,15 @@ def one(line):
         # 242 the register went into the offset field: every store with an
         # address other than r0.x went to r0.xy, and the GPU hung.)
         return reg(args[1]) << 1 | 1 << 23 | n << 24, 0xc0c60100 | reg(a.group(1)) << 9
+    if op == 'ldg.u32':
+        # cat6a (src_off form): mustbe1 bit 0, offset bits 1-13, the address
+        # register bits 14-21, src3_im bit 23, the count bits 24-31; dword1:
+        # dst, type u32 bits 17-19, opc 0 (LDG), cat 6. Not yet checked
+        # against a Mesa word: the phone tries it last (sgtest).
+        m = re.fullmatch(r'g\[(r\d+\.[xyzw])(?:\+(\d+))?\]', args[1])
+        off = int(m.group(2) or 0)
+        n = int(args[2], 0)
+        return 1 | (off & 0x1fff) << 1 | reg(m.group(1)) << 14 | 1 << 23 | n << 24, 0xc0060000 | reg(args[0])
     raise ValueError('unknown instruction: ' + line)
 
 
@@ -118,6 +137,8 @@ SELFTEST = [
     ('mov.f32f32 r0.w, c0.w', 3, 0x20244003),
     ('stg.u32 g[r0.x], r0.z, 1', 0x01800004, 0xc0c60100),
     ('stg.u32 g[r4.x], r3.x, 1', 0x01800018, 0xc0c62100),    # by the cat6c layout, not a Mesa word
+    ('ldg.u32 r3.x, g[r4.x], 1', 0x01840001, 0xc006000c),    # by the cat6a layout, not a Mesa word
+    ('(sy)add.u r3.x, r3.x, c0.x', 0x1000000c, 0x5210000c),
 ]
 
 

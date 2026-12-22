@@ -1,0 +1,85 @@
+/*
+ * sgpu: the userland core of the lavender GPU (Adreno 512, a5xx) on top of
+ * the kernel's HakiosGPU service (iokit/Kernel/arm/SweetGPU.cpp, patch 0269).
+ * It is the layer a Metal plug-in sits on: a device, buffers, compute
+ * kernels and command buffers that are filled, committed and waited for.
+ * Shaped after hakios-metal's gpu/command/compute layers (MIT,
+ * github.com/oosexgang/hakios-metal), which are a6xx; the a5xx state here
+ * is what tools/ios/gputest.c proved on the phone (boots 239-242), with the
+ * registers from Mesa's fd5_compute.c (MIT).
+ *
+ * Built freestanding against the libSystem/IOKit stubs (tools/ios, the .tbd files).
+ */
+#ifndef SGPU_H
+#define SGPU_H
+#include <stdint.h>
+#include <stddef.h>
+
+typedef unsigned int mach_port_t;
+typedef mach_port_t io_object_t, io_service_t, io_connect_t;
+
+struct sg_device {
+	io_connect_t conn;
+	uint64_t chip;                  /* GET_PARAM CHIP_ID */
+};
+
+/* GPU memory: physically contiguous, mapped into the program. GPU addresses
+ * are physical (the GPU MMU is in pass-through), so only root may open. */
+struct sg_buffer {
+	uint32_t handle;
+	uint64_t gpu, size;
+	volatile uint32_t *cpu;
+};
+
+/* A compute kernel: ir3 words for the a5xx (whole units of 16 instructions)
+ * in a buffer of its own: a shader address is never reused for another
+ * program (boot 242: the GPU ran a stale one from UCHE). The workgroup id
+ * comes in r48.xyz, the local id in r0.xyz. */
+struct sg_kernel {
+	struct sg_buffer code;
+	uint32_t units;                 /* 16-instruction units */
+	uint32_t fullregs;              /* highest full register used + 1 */
+};
+
+#define SG_MAX_BOS 64
+
+struct sg_submit_bo { uint32_t flags, handle; uint64_t presumed; };
+
+struct sg_cmdbuf {
+	struct sg_device *dev;
+	struct sg_buffer stream;        /* PM4; the last 64 bytes hold the end marker */
+	uint32_t n, cap;
+	uint32_t nbos;
+	struct sg_submit_bo bos[SG_MAX_BOS];
+	uint32_t fence;
+	uint32_t dispatches;
+	int err;                        /* first error while filling; commit refuses */
+};
+
+enum { SG_READ = 1, SG_WRITE = 2 };
+
+int  sg_open(struct sg_device *d);
+void sg_close(struct sg_device *d);
+void sg_log(struct sg_device *d, const char *text);    /* stdout and the kernel log */
+uint64_t sg_now_ns(void);
+
+int  sg_buffer_new(struct sg_device *d, struct sg_buffer *b, uint64_t size);
+void sg_buffer_free(struct sg_device *d, struct sg_buffer *b);
+
+int  sg_kernel_new(struct sg_device *d, struct sg_kernel *k, const uint32_t *words, uint32_t units, uint32_t fullregs);
+void sg_kernel_free(struct sg_device *d, struct sg_kernel *k);
+
+int  sg_cmdbuf_new(struct sg_device *d, struct sg_cmdbuf *cb, uint32_t bytes);
+void sg_cmdbuf_free(struct sg_cmdbuf *cb);
+void sg_cmdbuf_reset(struct sg_cmdbuf *cb);
+void sg_use(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint32_t how);
+/* consts: nvec4 vec4s loaded at c0; grid in workgroups, local size in invocations */
+void sg_dispatch(struct sg_cmdbuf *cb, const struct sg_kernel *k, const uint32_t *consts, uint32_t nvec4,
+    const uint32_t groups[3], const uint32_t local[3]);
+void sg_barrier(struct sg_cmdbuf *cb);                  /* wait for idle, then a fresh UCHE */
+int  sg_commit(struct sg_cmdbuf *cb);
+/* waits for the fence, then has the kernel hand each written buffer to the CPU */
+int  sg_wait(struct sg_cmdbuf *cb, uint64_t timeout_ns);
+uint32_t sg_end_marker(const struct sg_cmdbuf *cb);     /* 1 once the GPU passed the end of the last commit */
+
+#endif

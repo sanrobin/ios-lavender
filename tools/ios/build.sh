@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build tools/ios/gputest for the phone (iOS 16 arm64), in WSL:
 #   sh tools/ios/build.sh A5XX_XML_H A5XX_XML OUTDIR
+#   (also sgtest, the sgpu library test)
 # The .tbd files stand in for the SDK: the program links only against the
 # libSystem and IOKit symbols they list (the dylibs are in the shared cache).
 set -e
@@ -11,3 +12,9 @@ python3 "$D/ir3asm.py" "$D/cs_fill.asm" cs_fill > "$3/cs_fill.h"
 { for k in a b c d e f g; do python3 "$D/ir3asm.py" "$D/csk/k_$k.asm" k_$k; done; python3 "$D/ir3asm.py" "$D/csk/cs_fill_c.asm" cs_fill_c; python3 "$D/ir3asm.py" "$D/csk/cs_fill_l16.asm" cs_fill_l16; python3 "$D/ir3asm.py" "$D/csk/cs_fill_c8.asm" cs_fill_c8; } > "$3/csk.h"
 clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I"$3" -c "$D/gputest.c" -o "$3/gputest.o"
 ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/gputest" "$3/gputest.o" "$D/libSystem.tbd" "$D/IOKit.tbd"
+# sgtest: the sgpu library's test (sgpu.c, sgtest.c)
+python3 "$D/ir3asm.py" "$D/cs_copy.asm" cs_copy > "$3/cs_copy.h"
+for f in sgpu sgtest; do
+	clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I"$3" -I"$D" -c "$D/$f.c" -o "$3/$f.o"
+done
+ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/sgtest" "$3/sgpu.o" "$3/sgtest.o" "$D/libSystem.tbd" "$D/IOKit.tbd"
