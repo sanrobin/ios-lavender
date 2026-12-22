@@ -12,6 +12,11 @@
  * (MTLTextureDescriptor), a render pass (MTLRenderPassDescriptor) that
  * clears it to blue, a red triangle (-setVertexBytes:, -setFragmentBytes:,
  * -drawPrimitives:), then -getBytes: and a count of the pixels.
+ * Step four (boot 264): IOSurfaces as render targets (kernel 0280): the
+ * surfaces the GPU can reach (contiguous) are listed; the largest 32-bit
+ * one (the panel's, if it is among them) is taken through
+ * IOSurfaceLookup + -newTextureWithDescriptor:iosurface:plane: and a cyan
+ * triangle is drawn into it, over what it holds (load action Load).
  * It installs the bundle first (the card file tool makes no directories):
  * /private/var/sweet-SweetMetal and /private/var/sweet-SweetMetal.plist,
  * uploaded over USB, are copied into /System/Library/Extensions/SweetMetal.bundle.
@@ -37,6 +42,7 @@ extern int mkdir(const char *, unsigned short);
 extern void *dlopen(const char *, int);
 extern char *dlerror(void);
 extern id objc_getClass(const char *);
+extern void *IOSurfaceLookup(uint32_t);
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -73,6 +79,79 @@ typedef struct { uint64_t width, height, depth; } MTLSize;
 typedef struct { double r, g, b, a; } MTLClearColor;
 typedef struct { uint64_t x, y, z, w, h, d; } MTLRegion;
 static uint32_t pix[256 * 256];
+
+static uint32_t row[8192];
+
+static void
+metal_surface(struct sg_device *d, id dev)
+{
+	char t[120];
+	struct sg_surface s, best = { 0 };
+	uint32_t bestid = 0, found = 0, apart = 0, logged = 0;
+	for (uint32_t id = 1; id <= 512; id++) {
+		int r = sg_surface_buffer(d, id, 0, &s);
+		if (r == 0) {
+			found++;
+			if (logged++ < 8) {
+				snprintf(t, sizeof(t), "mtldev: surface %u: %ux%u rows %u offset %u format %08x planes %u, %llu bytes: the GPU reaches it",
+				    id, s.width, s.height, s.rowBytes, s.offset, s.pixelFormat, s.planes, (unsigned long long)s.size);
+				sg_log(d, t);
+			}
+			if (s.rowBytes >= s.width * 4 && (s.rowBytes & 63) == 0 && s.planes == 0 &&
+			    (uint64_t)s.width * s.height > (uint64_t)best.width * best.height) {
+				best = s;
+				bestid = id;
+			}
+		} else if (r == (int)0xe00002c7) {      /* kIOReturnUnsupported: not in one piece */
+			apart++;
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: surfaces: %u the GPU reaches, %u not contiguous; taking %u (%ux%u)", found, apart, bestid,
+	    best.width, best.height);
+	sg_log(d, t);
+	if (bestid == 0) {
+		return;
+	}
+	void *ref = IOSurfaceLookup(bestid);
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, best.width, best.height, 0);
+	id tex = ref ? ((id (*)(id, SEL, id, void *, uint64_t))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:iosurface:plane:"), td, ref, 0) : 0;
+	id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+	id a0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
+	    SEL_("objectAtIndexedSubscript:"), 0);
+	snprintf(t, sizeof(t), "mtldev: surface %u: IOSurfaceLookup %p, texture %p", bestid, ref, (void *)tex);
+	sg_log(d, t);
+	if (!tex) {
+		return;
+	}
+	((void (*)(id, SEL, id))objc_msgSend)(a0, SEL_("setTexture:"), tex);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 1);          /* load: keep what is there */
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
+	static const float vtx[12] = { -0.6f, 0.4f, 0, 1, 0.6f, 0.4f, 0, 1, 0, -0.4f, 0, 1 };
+	static const float cyan[4] = { 0, 1, 1, 1 };
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setFragmentBytes:length:atIndex:"), cyan, sizeof(cyan), 0);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
+	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
+	uint64_t t0 = sg_now_ns();
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+	uint64_t us = (sg_now_ns() - t0) / 1000;
+	uint64_t st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+	/* the middle row: cyan from x = 0.2 w to 0.8 w at the triangle's half height */
+	MTLRegion r = { 0, best.height / 2, 0, best.width < 8192 ? best.width : 8192, 1, 1 };
+	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    row, sizeof(row), r, 0);
+	uint32_t n = 0;
+	for (uint32_t x = 0; x < r.w; x++) {
+		n += row[x] == 0xff00ffffu;
+	}
+	snprintf(t, sizeof(t), "mtldev: surface %u: status %llu, %u of %u cyan in the middle row, %llu us%s", bestid,
+	    (unsigned long long)st, n, (unsigned)r.w, (unsigned long long)us, st == 4 && n > r.w / 3 ? ": DRAWN INTO AN IOSURFACE" : "");
+	sg_log(d, t);
+}
 
 static void
 metal_draw(struct sg_device *d, id dev)
@@ -225,6 +304,7 @@ main(void)
 	if (dev) {
 		metal_fill(&d, dev);
 		metal_draw(&d, dev);
+		metal_surface(&d, dev);
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */
 	void *h = dlopen(BUNDLE "/SweetMetal", 2 /* RTLD_NOW */);

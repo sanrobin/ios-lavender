@@ -56,6 +56,7 @@ extern CFStringRef CFStringCreateWithCString(void *, const char *, uint32_t);
 extern const char *getprogname(void);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int strcmp(const char *, const char *);
+extern uint32_t IOSurfaceGetID(void *);
 
 typedef struct { uint64_t width, height, depth; } MTLSize;
 typedef struct { uint64_t location, length; } NSRange;
@@ -217,6 +218,7 @@ resolve_zero(Class cls, const char *who, SEL asked)
 @public
 	struct sg_buffer b;
 	uint32_t width, height, pitch, format;
+	uint32_t base;          /* where the pixels start in b (an IOSurface's offset) */
 }
 @end
 @implementation SweetMetalTexture
@@ -234,7 +236,7 @@ resolve_zero(Class cls, const char *who, SEL asked)
 {
 	(void)l;
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
-		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + (r.origin.y + y) * pitch + r.origin.x * 4;
+		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * 4;
 		unsigned char *dst = (unsigned char *)out + y * bpr;
 		for (uint64_t i = 0; i < r.size.width * 4 && r.origin.x * 4 + i < (uint64_t)width * 4; i++) {
 			dst[i] = src[i];
@@ -245,7 +247,7 @@ resolve_zero(Class cls, const char *who, SEL asked)
 {
 	(void)l;
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
-		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + (r.origin.y + y) * pitch + r.origin.x * 4;
+		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * 4;
 		const unsigned char *src = (const unsigned char *)in + y * bpr;
 		for (uint64_t i = 0; i < r.size.width * 4 && r.origin.x * 4 + i < (uint64_t)width * 4; i++) {
 			dst[i] = src[i];
@@ -422,7 +424,7 @@ make(Class c)
 static struct sg_target
 target_of(SweetMetalTexture *t)
 {
-	struct sg_target g = { &t->b, 0, t->width, t->height, t->pitch, t->format == 80 || t->format == 81 };
+	struct sg_target g = { &t->b, t->base, t->width, t->height, t->pitch, t->format == 80 || t->format == 81 };
 	return g;
 }
 
@@ -606,6 +608,34 @@ target_of(SweetMetalTexture *t)
 		return (id)0;
 	}
 	return t;
+}
+
+/*
+ * An IOSurface as a texture (kernel 0280): its own memory, so that a render
+ * pass draws into what CoreAnimation shows. Contiguous surfaces only (the
+ * GPU sees physical addresses); BGRA/RGBA 32-bit; rows a multiple of 64
+ * bytes (RB_MRT_PITCH counts 64-byte units).
+ */
+- (id)newTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
+{
+	char t[120];
+	struct sg_surface info;
+	SweetMetalTexture *x = make([SweetMetalTexture class]);
+	uint32_t sid = surface ? IOSurfaceGetID(surface) : 0;
+	int r = plane == 0 && sid ? sg_surface_buffer(&dev, sid, &x->b, &info) : -1;
+	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
+	if (r || (info.rowBytes & 63) || (f != 70 && f != 71 && f != 80 && f != 81)) {
+		snprintf(t, sizeof(t), "SweetMetal: IOSurface %u as a texture: %#x (format %llu, rows %u bytes): refused", sid, r,
+		    (unsigned long long)f, r ? 0 : info.rowBytes);
+		say(t);
+		return (id)0;
+	}
+	x->width = info.width;
+	x->height = info.height;
+	x->pitch = info.rowBytes;
+	x->format = (uint32_t)f;
+	x->base = info.offset;
+	return x;
 }
 
 - (id)newRenderPipelineStateWithDescriptor:(id)d error:(id *)err

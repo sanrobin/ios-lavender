@@ -39,9 +39,10 @@ struct MsmGemSubmit {
 struct MsmWaitFence { uint32_t fence, flags; struct MsmTimespec timeout; uint32_t queueid, pad; };
 struct DrmGemClose { uint32_t handle, pad; };
 struct SweetLog { char text[120]; };
+struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
 enum {
 	kGemClose = 0x09, kGetParam = 0x40, kGemNew = 0x42, kGemInfo = 0x43, kGemCpuPrep = 0x44,
-	kGemSubmit = 0x46, kWaitFence = 0x47, kSweetLog = 0x7f,
+	kGemSubmit = 0x46, kWaitFence = 0x47, kHakiosSurface = 0x7e, kSweetLog = 0x7f,
 };
 #define kIOReturnNotReady 0xe00002d8
 
@@ -143,6 +144,36 @@ sg_buffer_new(struct sg_device *d, struct sg_buffer *b, uint64_t size)
 	if ((b->gpu >> 32) != ((b->gpu + sz - 1) >> 32)) {
 		sg_log(d, "buffer crosses a 4 GiB line: shader address sums would wrap");
 	}
+	return 0;
+}
+
+int
+sg_surface_buffer(struct sg_device *d, uint32_t id, struct sg_buffer *b, struct sg_surface *info)
+{
+	struct HakiosSurface h = { id, b ? 0 : 0xffffffffu, 0, 0, 0, 0, 0, 0, 0 };
+	int r = req(d, kHakiosSurface, &h, sizeof(h));
+	if (info) {
+		info->size = h.size;
+		info->offset = h.offset;
+		info->rowBytes = h.rowBytes;
+		info->width = h.width;
+		info->height = h.height;
+		info->pixelFormat = h.pixelFormat;
+		info->planes = h.planes;
+	}
+	if (r || b == 0) {
+		return r;
+	}
+	struct MsmGemInfo i = { h.handle, 1, 0, 0, 0 };
+	uint64_t addr = 0, sz = 0;
+	if ((r = req(d, kGemInfo, &i, sizeof(i))) ||
+	    (r = IOConnectMapMemory64(d->conn, h.handle, mach_task_self_, &addr, &sz, 1 /* kIOMapAnywhere */))) {
+		return r;
+	}
+	b->handle = h.handle;
+	b->gpu = i.value;
+	b->size = sz;
+	b->cpu = (volatile uint32_t *)(uintptr_t)addr;
 	return 0;
 }
 

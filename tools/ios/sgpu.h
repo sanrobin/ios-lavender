@@ -65,6 +65,9 @@ void sg_log(struct sg_device *d, const char *text);    /* stdout and the kernel 
 uint64_t sg_now_ns(void);
 
 int  sg_buffer_new(struct sg_device *d, struct sg_buffer *b, uint64_t size);
+/* an IOSurface's memory as a buffer (kernel 0280, request 0x7e; contiguous surfaces only). b NULL: describe only */
+struct sg_surface { uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
+int  sg_surface_buffer(struct sg_device *d, uint32_t surfaceID, struct sg_buffer *b, struct sg_surface *info);
 void sg_buffer_free(struct sg_device *d, struct sg_buffer *b);
 
 int  sg_kernel_new(struct sg_device *d, struct sg_kernel *k, const uint32_t *words, uint32_t units, uint32_t fullregs);

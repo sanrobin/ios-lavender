@@ -24,6 +24,6 @@ CC="clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno
 $CC -x objective-c -fobjc-runtime=ios-16.0 -c "$D/SweetMetal.m" -o "$3/SweetMetal.o"
 $CC -c "$D/mtldev.c" -o "$3/mtldev.o"
 ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -bundle -o "$3/SweetMetal" "$3/SweetMetal.o" "$3/sgpu.o" \
-    "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd"
+    "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd" "$D/IOSurface.tbd"
 ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/mtldev" "$3/mtldev.o" "$3/sgpu.o" \
-    "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd"
+    "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd" "$D/IOSurface.tbd"
