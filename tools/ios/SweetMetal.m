@@ -618,10 +618,15 @@ target_of(SweetMetalTexture *t)
  */
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
+	return [self sweetTextureWithDescriptor:d surfaceID:surface ? IOSurfaceGetID(surface) : 0 plane:plane];
+}
+
+/* the same by IOSurface ID, without the IOSurface mapped in this process (mtldev: 6 MB jetsam limit) */
+- (id)sweetTextureWithDescriptor:(id)d surfaceID:(uint32_t)sid plane:(uint64_t)plane
+{
 	char t[120];
 	struct sg_surface info;
 	SweetMetalTexture *x = make([SweetMetalTexture class]);
-	uint32_t sid = surface ? IOSurfaceGetID(surface) : 0;
 	int r = plane == 0 && sid ? sg_surface_buffer(&dev, sid, &x->b, &info) : -1;
 	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
 	if (r || (info.rowBytes & 63) || (f != 70 && f != 71 && f != 80 && f != 81)) {

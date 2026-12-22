@@ -43,6 +43,8 @@ extern void *dlopen(const char *, int);
 extern char *dlerror(void);
 extern id objc_getClass(const char *);
 extern void *IOSurfaceLookup(uint32_t);
+extern int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
+extern int getpid(void);
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -112,14 +114,14 @@ metal_surface(struct sg_device *d, id dev)
 	if (bestid == 0) {
 		return;
 	}
-	void *ref = IOSurfaceLookup(bestid);
+	void *ref = (void *)1;  /* not IOSurfaceLookup: mapping the 11 MB surface broke our 6 MB jetsam limit (boots 264-268) */
 	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
 	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, best.width, best.height, 0);
-	id tex = ref ? ((id (*)(id, SEL, id, void *, uint64_t))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:iosurface:plane:"), td, ref, 0) : 0;
+	id tex = ((id (*)(id, SEL, id, uint32_t, uint64_t))objc_msgSend)(dev, SEL_("sweetTextureWithDescriptor:surfaceID:plane:"), td, bestid, 0);
 	id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
 	id a0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
 	    SEL_("objectAtIndexedSubscript:"), 0);
-	snprintf(t, sizeof(t), "mtldev: surface %u: IOSurfaceLookup %p, texture %p", bestid, ref, (void *)tex);
+	snprintf(t, sizeof(t), "mtldev: surface %u: (%p) texture %p", bestid, ref, (void *)tex);
 	sg_log(d, t);
 	if (!tex) {
 		return;
@@ -283,6 +285,19 @@ main(void)
 	int c2 = copy("/private/var/sweet-SweetMetal.plist", BUNDLE "/Info.plist", 0644);
 	snprintf(t, sizeof(t), "mtldev: HakiosGPU %#x; bundle copied: %d %d; waiting for " GO, r, c1, c2);
 	sg_log(&d, t);
+	/*
+	 * boot 264/266: jetsam killed us (per-process limit) when IOSurfaceLookup
+	 * mapped an 11 MB screen surface, launchd's JetsamMemoryLimit or not.
+	 * As root, raise our own limit: MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES
+	 * (8) to log it, MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT (6) to 512 MB.
+	 */
+	{
+		int32_t lim[4] = { 0, 0, 0, 0 };
+		int g8 = memorystatus_control(8, getpid(), 0, lim, sizeof(lim));
+		int s6 = memorystatus_control(6, getpid(), 512, 0, 0);
+		snprintf(t, sizeof(t), "mtldev: memory limit %d MB (active %d, inactive %d MB, get %d); set to 512 MB: %d", lim[0], lim[0], lim[2], g8, s6);
+		sg_log(&d, t);
+	}
 	int go = 0;
 	for (int i = 0; i < 1800 && !(go = access(GO, 0) == 0); i++) {
 		usleep(1000000);
