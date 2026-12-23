@@ -254,6 +254,79 @@ metal_vcolor(struct sg_device *d, id dev)
 }
 
 /*
+ * Boot 290: the texture quad's (u, v) drawn as the colour (red u, green v)
+ * with the vertex-colour pipeline, to measure the interpolation error the
+ * texture test showed (edges up to 16 pixels off, boot 288). Expected red
+ * about x, green about y; logged as red - x / green - y on a 3x3 grid.
+ */
+static void
+metal_uvmap(struct sg_device *d, id dev)
+{
+	char t[160];
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 256, 256, 0);
+	id tex = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+	id pd = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPipelineDescriptor"), SEL_("new"));
+	if (pd) {
+		((void (*)(id, SEL, void *))objc_msgSend)(pd, SEL_("setLabel:"), CFStringCreateWithCString(0, "sweet.vertexcolor", 0x08000100));
+	}
+	id pso = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, SEL_("newRenderPipelineStateWithDescriptor:error:"), pd, 0);
+	id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+	id a0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
+	    SEL_("objectAtIndexedSubscript:"), 0);
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	if (!tex || !pso || !a0 || !q) {
+		sg_log(d, "mtldev: uvmap: not set up");
+		return;
+	}
+	MTLClearColor black = { 0, 0, 0, 1 };
+	((void (*)(id, SEL, id))objc_msgSend)(a0, SEL_("setTexture:"), tex);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 2);
+	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), black);
+	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
+	static const float vtx[32] = {
+		-1, -1, 0, 1, 0, 1, 0, 1,
+		1, -1, 0, 1, 1, 1, 0, 1,
+		-1, 1, 0, 1, 0, 0, 0, 1,
+		1, 1, 0, 1, 1, 0, 0, 1,
+	};
+	((void (*)(id, SEL, id))objc_msgSend)(enc, SEL_("setRenderPipelineState:"), pso);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
+	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+	uint64_t st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
+	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    pix, 1024, r, 0);
+	static const int at[3] = { 8, 128, 248 };
+	int n = snprintf(t, sizeof(t), "mtldev: uvmap st %llu:", (unsigned long long)st);
+	for (int j = 0; j < 3; j++) {
+		for (int i = 0; i < 3; i++) {
+			uint32_t v = pix[at[j] * 256 + at[i]];
+			n += snprintf(t + n, sizeof(t) - n, " %d/%d", (int)((v >> 16) & 0xff) - at[i], (int)((v >> 8) & 0xff) - at[j]);
+		}
+	}
+	sg_log(d, t);
+	/* the worst error over the whole target and where */
+	int worst = 0, wx = 0, wy = 0;
+	for (int y = 0; y < 256; y++) {
+		for (int x = 0; x < 256; x++) {
+			uint32_t v = pix[y * 256 + x];
+			int ex = (int)((v >> 16) & 0xff) - x, ey = (int)((v >> 8) & 0xff) - y;
+			int e = (ex < 0 ? -ex : ex) + (ey < 0 ? -ey : ey);
+			if (e > worst) {
+				worst = e, wx = x, wy = y;
+			}
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: uvmap worst %d at [%d,%d] %08x", worst, wx, wy, pix[wy * 256 + wx]);
+	sg_log(d, t);
+}
+
+/*
  * Step six (boot 280): texture sampling. A 2x2 BGRA texture (red, green /
  * blue, white) stretched over a 256x256 target by a "sweet.texture"
  * pipeline (float4 position + float4 u,v a vertex, nearest): each quarter
@@ -312,11 +385,46 @@ metal_texture(struct sg_device *d, id dev)
 	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
 	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
 	    pix, 1024, r, 0);
-	uint32_t right = 0;
+	uint32_t right = 0, nblack = 0, rows[4] = { 0 }, cols[4] = { 0 }, first = ~0u;
 	for (int y = 0; y < 256; y++) {
 		for (int x = 0; x < 256; x++) {
-			right += pix[y * 256 + x] == texels[(y >= 128) * 2 + (x >= 128)];
+			uint32_t v = pix[y * 256 + x];
+			if (v == texels[(y >= 128) * 2 + (x >= 128)]) {
+				right++;
+				continue;
+			}
+			nblack += v == 0xff000000u;
+			rows[y < 2 ? 0 : y > 253 ? 3 : y == 127 || y == 128 ? 1 : 2]++;
+			cols[x < 2 ? 0 : x > 253 ? 3 : x == 127 || x == 128 ? 1 : 2]++;
+			if (first == ~0u) {
+				first = (uint32_t)(y << 16 | x);
+			}
 		}
+	}
+	snprintf(t, sizeof(t), "mtldev: tex bad: %u black; rows %u %u %u %u; cols %u %u %u %u; first [%u,%u] %08x",
+	    nblack, rows[0], rows[1], rows[2], rows[3], cols[0], cols[1], cols[2], cols[3], first & 0xffff, first >> 16,
+	    first == ~0u ? 0 : pix[(first >> 16) * 256 + (first & 0xffff)]);
+	sg_log(d, t);
+	{
+		/* where the colour changes: the first row of the bottom half in 5 columns, the first column of the right half in 5 rows */
+		static const int at[5] = { 0, 64, 128, 192, 255 };
+		int ry[5], cx[5];
+		for (int i = 0; i < 5; i++) {
+			ry[i] = cx[i] = -1;
+			for (int y = 1; y < 256 && ry[i] < 0; y++) {
+				if (pix[y * 256 + at[i]] != pix[at[i]]) {
+					ry[i] = y;
+				}
+			}
+			for (int x = 1; x < 256 && cx[i] < 0; x++) {
+				if (pix[at[i] * 256 + x] != pix[at[i] * 256]) {
+					cx[i] = x;
+				}
+			}
+		}
+		snprintf(t, sizeof(t), "mtldev: tex edge: rows %d %d %d %d %d; cols %d %d %d %d %d", ry[0], ry[1], ry[2], ry[3], ry[4],
+		    cx[0], cx[1], cx[2], cx[3], cx[4]);
+		sg_log(d, t);
 	}
 	snprintf(t, sizeof(t), "mtldev: tex: st %llu, %u/65536 right, %08x %08x %08x %08x, %llu us%s", (unsigned long long)st, right,
 	    pix[64 * 256 + 64], pix[64 * 256 + 192], pix[192 * 256 + 64], pix[192 * 256 + 192], (unsigned long long)us,
@@ -505,6 +613,7 @@ main(void)
 		metal_surface(&d, dev);
 		if (want_tex) {
 			sg_log(&d, "mtldev: texture test (go file: tex)");
+			metal_uvmap(&d, dev);
 			metal_texture(&d, dev);
 		}
 	}

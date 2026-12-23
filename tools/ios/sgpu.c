@@ -437,7 +437,7 @@ emit_texture(struct sg_cmdbuf *cb)
 	put(cb, (SS4_DIRECT << 16) | (4u << 18) | (1u << 22));
 	put(cb, 0 /* ST4_SHADER */); put(cb, 0);
 	put(cb, f << 1 | f << 3 | 1u << 5 | 1u << 8 | 1u << 11);        /* TEX_SAMP_0: XY_MAG/MIN, WRAP_S/T/R clamp to edge */
-	put(cb, 0); put(cb, 0); put(cb, 0);                             /* TEX_SAMP_1..3: LOD 0, normalised coordinates */
+	put(cb, 32u << 8); put(cb, 0); put(cb, 0);                      /* TEX_SAMP_1..3: MAX_LOD 0.125 as Mesa (min or mag decided by the HW), normalised coordinates */
 	pkt7(cb, CP_LOAD_STATE4, 3 + 12);
 	put(cb, (SS4_DIRECT << 16) | (4u << 18) | (1u << 22));
 	put(cb, ST4_CONSTANTS); put(cb, 0);
@@ -495,7 +495,7 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		.fs_constlen = nvec4 ? nvec4 : 1, .vb_size = stride * count, .vb_stride = stride, .yup = t->yup,
 	};
 	p.fs_outreg = (prim & SG_TEXTURE) ? 8 : 4;                              /* fs_tex.asm: r2, fs_vcolor.asm: r1 */
-	p.fs_ctrl = (prim & SG_TEXTURE) ? 0x00100000u : 0;                      /* SP_FS_CTRL_REG0_PIXLODENABLE */
+	p.fs_ctrl = 0;                                                  /* boot 294: no PIXLODENABLE (Mesa sets it only for need_pixlod) */
 	cb->n += (prim & (SG_VCOLOR | SG_TEXTURE)) ? a5xx_draw_state_vc(cb->stream.cpu + cb->n, &p) : a5xx_draw_state(cb->stream.cpu + cb->n, &p);
 	if (prim & SG_TEXTURE) {
 		emit_texture(cb);
