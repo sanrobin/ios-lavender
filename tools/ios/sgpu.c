@@ -455,6 +455,30 @@ emit_texture(struct sg_cmdbuf *cb)
 	}
 }
 
+/*
+ * Metal blend factors and operations to a5xx RB_MRT_BLEND_CONTROL
+ * (adreno_common.xml adreno_rb_blend_factor, a3xx_rb_blend_opcode; the
+ * operations map 1:1). 0 for a factor this does not handle.
+ */
+static int
+blend_factor(uint32_t f)
+{
+	/* Zero One SrcColor 1-SrcColor SrcAlpha 1-SrcAlpha DstColor 1-DstColor DstAlpha 1-DstAlpha SrcAlphaSaturated BlendColor 1-BlendColor BlendAlpha 1-BlendAlpha */
+	static const uint8_t t[15] = { 0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 16, 12, 13, 14, 15 };
+	return f < 15 ? t[f] : -1;
+}
+
+uint32_t
+sg_blend_control(uint32_t srgb, uint32_t drgb, uint32_t oprgb, uint32_t sa, uint32_t da, uint32_t opa)
+{
+	int a = blend_factor(srgb), b = blend_factor(drgb), c = blend_factor(sa), e = blend_factor(da);
+	if (a < 0 || b < 0 || c < 0 || e < 0 || oprgb > 4 || opa > 4) {
+		return 0;
+	}
+	uint32_t v = (uint32_t)a | oprgb << 5 | (uint32_t)b << 8 | (uint32_t)c << 16 | opa << 21 | (uint32_t)e << 24;
+	return v ? v : 1u << 31;        /* all zero factors, add: still blending (bit 31 is outside every field) */
+}
+
 void
 sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
@@ -499,6 +523,17 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 	cb->n += (prim & (SG_VCOLOR | SG_TEXTURE)) ? a5xx_draw_state_vc(cb->stream.cpu + cb->n, &p) : a5xx_draw_state(cb->stream.cpu + cb->n, &p);
 	if (prim & SG_TEXTURE) {
 		emit_texture(cb);
+	}
+	if (cb->blend) {
+		/*
+		 * Blending on render target 0, as Mesa fd5_blend.c (MIT): the draw
+		 * state wrote copy / no blend; these come after it.
+		 */
+		pkt4(cb, 0xe150, 2);                                    /* RB_MRT_CONTROL[0], RB_MRT_BLEND_CONTROL[0] */
+		put(cb, 1u | 2u | 12u << 3 | 0xfu << 7);               /* BLEND | BLEND2 | ROP_COPY | RGBA */
+		put(cb, cb->blend & 0x7fffffffu);
+		reg1(cb, 0xe5c9, 1u | 0x100u);                          /* SP_BLEND_CNTL: ENABLE_BLEND mrt 0 | UNK8 */
+		reg1(cb, 0xe1a9, 1u | 0xffffu << 16);                   /* RB_BLEND_CNTL: ENABLE_BLEND mrt 0, sample mask */
 	}
 	prim &= 0xff;
 	pkt7(cb, CP_LOAD_STATE4, 3);                            /* VS program, SB4_VS_SHADER */

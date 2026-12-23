@@ -205,12 +205,20 @@ resolve_zero(Class cls, const char *who, SEL asked)
 - (void)didModifyRange:(NSRange)r { (void)r; }  /* shared memory; the kernel cleans it at submit */
 @end
 
-@interface SweetMetalPipelineVC : SweetObject
+/* a render pipeline: its colour attachment 0 blending (sg_blend_control, 0 none) */
+@interface SweetMetalRPipe : SweetObject {
+@public
+	uint32_t blend;
+}
+@end
+@implementation SweetMetalRPipe
+@end
+@interface SweetMetalPipelineVC : SweetMetalRPipe
 @end
 @implementation SweetMetalPipelineVC
 @end
 /* "sweet.texture": float4 position + float4 (u, v, -, -) a vertex; colour = fragment texture 0, nearest */
-@interface SweetMetalPipelineTex : SweetObject
+@interface SweetMetalPipelineTex : SweetMetalRPipe
 @end
 @implementation SweetMetalPipelineTex
 @end
@@ -312,6 +320,7 @@ make(Class c)
 	uint32_t ncolor;
 	int vcolor;             /* the vertex-colour pipeline */
 	int textured;           /* the texture pipeline */
+	uint32_t blend;         /* the pipeline's blending */
 	id ftex;                /* fragment texture 0 (a SweetMetalTexture) */
 }
 + (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc;
@@ -476,6 +485,7 @@ target_of(SweetMetalTexture *t)
 			k[i] = x.u;
 		}
 		struct sg_target g = target_of(tex);
+		cb->cb.blend = 0;
 		sg_draw(&cb->cb, &g, &kvs, &kfs, k, 1, &fullscreen, 0, 16, 0, 4, SG_TRISTRIP);
 	}
 	return e;
@@ -484,6 +494,8 @@ target_of(SweetMetalTexture *t)
 {
 	vcolor = p && object_getClass(p) == (Class)[SweetMetalPipelineVC class];
 	textured = p && object_getClass(p) == (Class)[SweetMetalPipelineTex class];
+	Class c = p ? object_getClass(p) : 0;
+	blend = c == (Class)[SweetMetalRPipe class] || vcolor || textured ? ((SweetMetalRPipe *)p)->blend : 0;
 }
 - (void)setFragmentTexture:(id)t atIndex:(uint64_t)i
 {
@@ -536,6 +548,7 @@ target_of(SweetMetalTexture *t)
 		return;
 	}
 	struct sg_target g = target_of(target);
+	owner->cb.blend = blend;
 	if (textured) {
 		SweetMetalTexture *x = (SweetMetalTexture *)ftex;
 		if (x == 0 || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
@@ -707,8 +720,23 @@ target_of(SweetMetalTexture *t)
 	if (label) {
 		CFStringGetCString((CFStringRef)label, l, sizeof(l), 0x08000100 /* UTF-8 */);
 	}
-	return make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] :
-	    strcmp(l, "sweet.texture") == 0 ? [SweetMetalPipelineTex class] : [SweetObject class]);
+	SweetMetalRPipe *p = make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] :
+	    strcmp(l, "sweet.texture") == 0 ? [SweetMetalPipelineTex class] : [SweetMetalRPipe class]);
+	/* colour attachment 0 blending: MTLRenderPipelineColorAttachmentDescriptor */
+	id ca = d ? MSG(id, uint64_t)(MSG(id)(d, sel_registerName("colorAttachments")), sel_registerName("objectAtIndexedSubscript:"), (uint64_t)0) : 0;
+	if (p && ca && MSG(BOOL)(ca, sel_registerName("isBlendingEnabled"))) {
+		uint64_t f[6] = {
+			MSG(uint64_t)(ca, sel_registerName("sourceRGBBlendFactor")), MSG(uint64_t)(ca, sel_registerName("destinationRGBBlendFactor")),
+			MSG(uint64_t)(ca, sel_registerName("rgbBlendOperation")), MSG(uint64_t)(ca, sel_registerName("sourceAlphaBlendFactor")),
+			MSG(uint64_t)(ca, sel_registerName("destinationAlphaBlendFactor")), MSG(uint64_t)(ca, sel_registerName("alphaBlendOperation")),
+		};
+		p->blend = sg_blend_control((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3], (uint32_t)f[4], (uint32_t)f[5]);
+		char t[100];
+		snprintf(t, sizeof(t), "SweetMetal: pipeline %s: blend %llu %llu %llu / %llu %llu %llu -> %08x", l, (unsigned long long)f[0],
+		    (unsigned long long)f[1], (unsigned long long)f[2], (unsigned long long)f[3], (unsigned long long)f[4], (unsigned long long)f[5], p->blend);
+		say(t);
+	}
+	return p;
 }
 
 - (id)newCommandQueue

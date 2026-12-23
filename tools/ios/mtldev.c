@@ -327,6 +327,77 @@ metal_uvmap(struct sg_device *d, id dev)
 }
 
 /*
+ * Step seven (boot 298): blending, premultiplied source-over as
+ * CoreAnimation composites (One, OneMinusSourceAlpha): half-transparent red
+ * (0.5, 0, 0, 0.5) over opaque blue gives (0.5, 0, 0.5, 1), about ff800080.
+ */
+static void
+metal_blend(struct sg_device *d, id dev)
+{
+	char t[160];
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 256, 256, 0);
+	id tex = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+	id pd = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPipelineDescriptor"), SEL_("new"));
+	id ca = pd ? ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(pd, SEL_("colorAttachments")),
+	    SEL_("objectAtIndexedSubscript:"), 0) : 0;
+	if (pd && ca) {
+		((void (*)(id, SEL, void *))objc_msgSend)(pd, SEL_("setLabel:"), CFStringCreateWithCString(0, "sweet.vertexcolor", 0x08000100));
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(ca, SEL_("setPixelFormat:"), 80);
+		((void (*)(id, SEL, int))objc_msgSend)(ca, SEL_("setBlendingEnabled:"), 1);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(ca, SEL_("setSourceRGBBlendFactor:"), 1);                /* One */
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(ca, SEL_("setDestinationRGBBlendFactor:"), 5);           /* OneMinusSourceAlpha */
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(ca, SEL_("setSourceAlphaBlendFactor:"), 1);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(ca, SEL_("setDestinationAlphaBlendFactor:"), 5);
+	}
+	id pso = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, SEL_("newRenderPipelineStateWithDescriptor:error:"), pd, 0);
+	id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+	id a0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
+	    SEL_("objectAtIndexedSubscript:"), 0);
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	if (!tex || !ca || !pso || !a0 || !q) {
+		sg_log(d, "mtldev: blend: not set up");
+		return;
+	}
+	MTLClearColor blue = { 0, 0, 1, 1 };
+	((void (*)(id, SEL, id))objc_msgSend)(a0, SEL_("setTexture:"), tex);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 2);
+	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), blue);
+	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
+	static const float vtx[32] = {          /* the left half only: the right half stays blue */
+		-1, -1, 0, 1, 0.5f, 0, 0, 0.5f,
+		0, -1, 0, 1, 0.5f, 0, 0, 0.5f,
+		-1, 1, 0, 1, 0.5f, 0, 0, 0.5f,
+		0, 1, 0, 1, 0.5f, 0, 0, 0.5f,
+	};
+	((void (*)(id, SEL, id))objc_msgSend)(enc, SEL_("setRenderPipelineState:"), pso);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
+	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+	uint64_t st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
+	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    pix, 1024, r, 0);
+	uint32_t mixed = 0, blue_ = 0;
+	for (int y = 0; y < 256; y++) {
+		for (int x = 0; x < 256; x++) {
+			uint32_t v = pix[y * 256 + x], b = v & 0xff, g = (v >> 8) & 0xff, rr = (v >> 16) & 0xff, a = v >> 24;
+			if (x < 128) {
+				mixed += b >= 0x7e && b <= 0x81 && g == 0 && rr >= 0x7e && rr <= 0x81 && a >= 0xfe;
+			} else {
+				blue_ += v == 0xff0000ffu;
+			}
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: blend: st %llu, left %u/32768 mixed (%08x), right %u/32768 blue (%08x)%s", (unsigned long long)st,
+	    mixed, pix[128 * 256 + 64], blue_, pix[128 * 256 + 192], st == 4 && mixed == 32768 && blue_ == 32768 ? ": BLENDING" : "");
+	sg_log(d, t);
+}
+
+/*
  * Step six (boot 280): texture sampling. A 2x2 BGRA texture (red, green /
  * blue, white) stretched over a 256x256 target by a "sweet.texture"
  * pipeline (float4 position + float4 u,v a vertex, nearest): each quarter
@@ -615,6 +686,7 @@ main(void)
 			sg_log(&d, "mtldev: texture test (go file: tex)");
 			metal_uvmap(&d, dev);
 			metal_texture(&d, dev);
+			metal_blend(&d, dev);
 		}
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */

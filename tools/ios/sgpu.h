@@ -63,6 +63,7 @@ struct sg_cmdbuf {
 	int err;                        /* first error while filling; commit refuses */
 	struct sg_tex tex;               /* sg_texture: for SG_TEXTURE draws */
 	const struct sg_buffer *border;  /* zeroed: TPL1 border colours */
+	uint32_t blend;                  /* RB_MRT_BLEND_CONTROL[0] for the next draws, 0: no blending (sg_blend_control) */
 };
 
 enum { SG_READ = 1, SG_WRITE = 2 };
@@ -124,6 +125,8 @@ enum { SG_VCOLOR = 0x100 };
  */
 enum { SG_TEXTURE = 0x200 };
 void sg_texture(struct sg_cmdbuf *cb, const struct sg_tex *t);
+/* Metal MTLBlendFactor / MTLBlendOperation values to cb->blend; 0 if unsupported */
+uint32_t sg_blend_control(uint32_t srgb, uint32_t drgb, uint32_t oprgb, uint32_t sa, uint32_t da, uint32_t opa);
 void sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
     uint32_t first, uint32_t count, uint32_t prim);
