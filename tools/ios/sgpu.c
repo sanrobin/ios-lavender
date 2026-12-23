@@ -423,7 +423,7 @@ sg_texture(struct sg_cmdbuf *cb, const struct sg_tex *t)
 
 /*
  * Texture 0 and sampler 0 for the FS, as Mesa fd5_emit.c emit_textures
- * (MIT): CP_LOAD_STATE4 to SB4_FS_TEX (6), the sampler as ST4_SHADER (4
+ * (MIT): CP_LOAD_STATE4 to SB4_FS_TEX (4; boot 280 used 6, SB4_UBO, and hung), the sampler as ST4_SHADER (4
  * dwords), the texture as ST4_CONSTANTS (12); TPL1_FS_TEX_COUNT 1 and the
  * border colour base.
  */
@@ -434,12 +434,12 @@ emit_texture(struct sg_cmdbuf *cb)
 	uint64_t a = t->buf->gpu + t->offset;
 	uint32_t f = t->linear ? 1 : 0;
 	pkt7(cb, CP_LOAD_STATE4, 3 + 4);
-	put(cb, (SS4_DIRECT << 16) | (6u << 18) | (1u << 22));
+	put(cb, (SS4_DIRECT << 16) | (4u << 18) | (1u << 22));
 	put(cb, 0 /* ST4_SHADER */); put(cb, 0);
 	put(cb, f << 1 | f << 3 | 1u << 5 | 1u << 8 | 1u << 11);        /* TEX_SAMP_0: XY_MAG/MIN, WRAP_S/T/R clamp to edge */
 	put(cb, 0); put(cb, 0); put(cb, 0);                             /* TEX_SAMP_1..3: LOD 0, normalised coordinates */
 	pkt7(cb, CP_LOAD_STATE4, 3 + 12);
-	put(cb, (SS4_DIRECT << 16) | (6u << 18) | (1u << 22));
+	put(cb, (SS4_DIRECT << 16) | (4u << 18) | (1u << 22));
 	put(cb, ST4_CONSTANTS); put(cb, 0);
 	put(cb, 0u << 4 | 1u << 7 | 2u << 10 | 3u << 13 | 48u << 22 | (t->bgra ? 1u : 0u) << 30);     /* TEX_CONST_0: XYZW, TFMT5_8_8_8_8_UNORM, swap WXYZ for BGRA */
 	put(cb, t->width | t->height << 15);                            /* TEX_CONST_1 */
