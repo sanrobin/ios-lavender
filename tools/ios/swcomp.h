@@ -77,6 +77,7 @@ struct swc_vattr {                      /* a vertex attribute as the Metal verte
 struct swc_draw {
 	int32_t base_vertex;
 	uint32_t base_instance, indexed;
+	uint32_t warm;                  /* 1: a later draw of the same pass that does not read the target: nothing new to see in memory */
 };
 struct swc_buf {                        /* a Metal buffer binding: [[buffer(n)]] */
 	uint64_t gpu;                   /* 0: nothing bound */

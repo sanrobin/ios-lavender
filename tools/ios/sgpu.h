@@ -74,12 +74,19 @@ struct sg_cmdbuf {
 	const uint32_t *ext;             /* compiled shaders' draw state (swcomp swc_emit_draw) for the next sg_draw: */
 	uint32_t next;                   /* replaces the built-in programs and constants; cleared by sg_draw */
 	const struct sg_raster *ras;     /* for the next sg_draw (0: the whole target, all channels); cleared by it */
+	int warm;                        /* with ext: the draw before was one of the same pass, with ext: only what differs is written */
 	uint32_t instances;              /* with ext: 0 is 1 */
 	uint64_t idx;                    /* with ext: the first index's address (0: no indices), */
 	uint32_t idxmax, idx32;          /* how many the buffer holds from there, and 32-bit instead of 16-bit ones */
 };
 
-enum { SG_READ = 1, SG_WRITE = 2 };
+/*
+ * SG_UNCHANGED: the CPU has not written it since the last commit, so the
+ * kernel (0290) need not clean the cache, and sg_wait does not fetch what the
+ * GPU wrote: sg_buffer_read does, before the CPU looks. SG_FIRST: only the
+ * first bytes were written (sg_use_first).
+ */
+enum { SG_READ = 1, SG_WRITE = 2, SG_UNCHANGED = 0x10000000, SG_FIRST = 0x20000000 };
 
 int  sg_open(struct sg_device *d);
 void sg_close(struct sg_device *d);
@@ -103,6 +110,8 @@ int  sg_cmdbuf_new(struct sg_device *d, struct sg_cmdbuf *cb, uint32_t bytes);
 void sg_cmdbuf_free(struct sg_cmdbuf *cb);
 void sg_cmdbuf_reset(struct sg_cmdbuf *cb);
 void sg_use(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint32_t how);
+void sg_use_first(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint64_t n);
+int  sg_buffer_read(struct sg_device *d, struct sg_buffer *b);
 /* consts: nvec4 vec4s loaded at c0; grid in workgroups, local size in invocations */
 void sg_dispatch(struct sg_cmdbuf *cb, const struct sg_kernel *k, const uint32_t *consts, uint32_t nvec4,
     const uint32_t groups[3], const uint32_t local[3]);
@@ -123,6 +132,7 @@ struct sg_target {
 	uint32_t width, height, pitch;  /* pitch in bytes, a multiple of 64 */
 	uint32_t bgra;                  /* 1: B,G,R,A in memory (iOS surfaces), 0: R,G,B,A */
 	uint32_t yup;                   /* 1: y up (Metal: +1 is the top row), else y down */
+	uint32_t how;                   /* SG_UNCHANGED or 0 */
 	uint32_t fmt, cpp, srgb;        /* sg_target_format's; fmt 0: 32-bit RGBA8/BGRA8 (bgra) */
 };
 enum { SG_LINES = 2, SG_LINESTRIP = 3, SG_TRIANGLES = 4, SG_TRISTRIP = 6 };     /* DI_PT_TRILIST, DI_PT_TRISTRIP */

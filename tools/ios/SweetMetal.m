@@ -145,8 +145,11 @@ say(const char *t)
 }
 
 /* what the window server's first full-screen frames, and a few later ones, are made of: a line a draw, pixels read back when done */
-static int tracing(uint32_t frame) { return frame == 2 || frame % 80 == 0; }
+static int tracing(uint32_t frame) { return frame == 2 || frame % 1000 == 0; }
 static uint32_t frames;
+/* where the window server's time goes, over 100 command buffers: encoding, the commit call, commit to done; ns */
+static uint64_t t_enc, t_commit, t_done;
+static uint32_t t_n, t_draws, t_dwords, t_bos;
 static int lenient;     /* the window server: a refused draw is left out, the rest of the frame is drawn */
 #define BB_FLAG "/private/var/sweet-shaders/backboardd-once"
 extern int rename(const char *, const char *);
@@ -524,6 +527,7 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 @interface SweetMetalPipelineC : SweetMetalRPipe {
 @public
 	struct swc_shader *vs, *fs;
+	uint32_t clean;         /* SG_UNCHANGED once a commit has used the code */
 	struct sg_buffer vcode, fcode;
 	struct sweet_vattr attr[16];            /* by [[attribute(n)]]; format 0: none */
 	uint32_t stride[31], step[31], rate[31];        /* a layout's stride, MTLVertexStepFunction, instances per step */
@@ -564,6 +568,7 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	uint32_t width, height, pitch, format;
 	uint32_t base;          /* where the pixels start in b (an IOSurface's offset) */
 	uint32_t cpp;           /* bytes a pixel */
+	uint32_t dirty;         /* the CPU wrote it since a commit used it (a view: see its parent) */
 	uint32_t type;          /* MTLTextureType: 0 1D, 2 2D, 7 3D */
 	uint32_t depth, layer;  /* 3D: slices, bytes a slice; else 0 */
 	int shared;             /* an IOSurface's memory: the handle is shared by every texture of the surface */
@@ -659,6 +664,7 @@ surf_unref(uint32_t h)
 	if (!b.cpu && sg_buffer_map(&dev, &b)) {
 		return;
 	}
+	sg_buffer_read(&dev, &b);
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
 		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * cpp;
 		unsigned char *dst = (unsigned char *)out + y * bpr;
@@ -689,6 +695,7 @@ surf_unref(uint32_t h)
 	if (l || (!b.cpu && sg_buffer_map(&dev, &b))) {         /* one level only */
 		return;
 	}
+	(parent ? parent : self)->dirty = 1;
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
 		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * cpp;
 		const unsigned char *src = (const unsigned char *)in + y * bpr;
@@ -710,6 +717,7 @@ surf_unref(uint32_t h)
 	unsigned nkept, capkept;
 	SweetMetalTexture *shown;       /* tracing: the full-screen target to read back */
 	uint32_t frame;
+	uint64_t t0, t1;        /* made, committed */
 	void *done;             /* dispatch group: left when the handlers have run */
 	void *handlers[16];     /* completed handlers (blocks) */
 	unsigned nhandlers;
@@ -770,8 +778,21 @@ finish(void *p)
 		}
 		cb->status = r == 0 ? 4 : 5;
 	}
+	if (lenient && cb->t1) {
+		t_done += sg_now_ns() - cb->t1;
+		if (++t_n == 100) {
+			char t[200];
+			snprintf(t, sizeof(t), "SweetMetal: mean of 100: encode %llu us, commit %llu us, done after %llu us; %u draws, %u dwords, %u buffers",
+			    (unsigned long long)t_enc / 100000, (unsigned long long)t_commit / 100000, (unsigned long long)t_done / 100000,
+			    t_draws / 100, t_dwords / 100, t_bos / 100);
+			say(t);
+			t_enc = t_commit = t_done = 0;
+			t_n = t_draws = t_dwords = t_bos = 0;
+		}
+	}
 	if (cb->shown && (cb->shown->b.cpu || sg_buffer_map(&dev, &cb->shown->b) == 0)) {
 		SweetMetalTexture *x = cb->shown;
+		sg_buffer_read(&dev, &x->b);
 		char t[200];
 		int n = snprintf(t, sizeof(t), "SweetMetal: frame %u done, status %d:", cb->frame, (int)cb->status);
 		for (int i = 0; i < 8; i++) {
@@ -816,6 +837,7 @@ make(Class c)
 	uint32_t ncolor;
 	int vcolor;             /* the vertex-colour pipeline */
 	int textured;           /* the texture pipeline */
+	int warm;               /* a compiled draw came before in this pass */
 	uint32_t blend;         /* the pipeline's blending */
 	id vtexs[SWC_TEXS], ftexs[SWC_TEXS];    /* [[texture(n)]] (SweetMetalTexture) */
 	id vsamps[SWC_SAMPS], fsamps[SWC_SAMPS];        /* [[sampler(n)]] (SweetMetalSampler) */
@@ -852,6 +874,7 @@ make(Class c)
 	b->cb.border = &border;
 	b->ok = 1;
 	sg_use(&b->cb, &b->upload, SG_READ);
+	b->t0 = sg_now_ns();
 	return [b autorelease];
 }
 - (id)commandBufferWithUnretainedReferences
@@ -884,7 +907,17 @@ make(Class c)
 	if (status) {
 		return;
 	}
+	uint64_t now = sg_now_ns();
+	sg_use_first(&cb, &upload, used);
 	int r = ok ? sg_commit(&cb) : -1;
+	if (lenient) {
+		t1 = sg_now_ns();
+		t_enc += now - t0;
+		t_commit += t1 - now;
+		t_draws += cb.draws;
+		t_dwords += cb.n;
+		t_bos += cb.nbos;
+	}
 	status = r == 0 ? 2 : 5;
 	if (r) {
 		char t[120];
@@ -1020,10 +1053,20 @@ make(Class c)
 }
 @end
 
+/* its pixels need the cache cleaned at commit only if the CPU has written them (an IOSurface: the kernel knows) */
+static uint32_t
+how_of(SweetMetalTexture *t)
+{
+	SweetMetalTexture *o = t->parent ? t->parent : t;
+	uint32_t how = o->dirty ? 0 : SG_UNCHANGED;
+	o->dirty = 0;
+	return how;
+}
+
 static struct sg_target
 target_of(SweetMetalTexture *t)
 {
-	struct sg_target g = { &t->b, t->base, t->width, t->height, t->pitch, 0, 1 /* y up */ };
+	struct sg_target g = { &t->b, t->base, t->width, t->height, t->pitch, 0, 1 /* y up */, how_of(t) };
 	sg_target_format(t->format, &g);
 	return g;
 }
@@ -1183,7 +1226,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		}
 		struct swc_texture k = { x->b.gpu + x->base, x->width, x->height, x->pitch, x->format, x->depth, x->layer };
 		b->tex[i] = k;
-		sg_use(&owner->cb, &x->b, SG_READ);
+		sg_use(&owner->cb, &x->b, SG_READ | how_of(x));
 	}
 	for (unsigned i = 0; i < SWC_SAMPS; i++) {
 		if ((samps >> i & 1) && s[i] && object_getClass(s[i]) == (Class)[SweetMetalSampler class]) {
@@ -1346,7 +1389,9 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		v->rate = p->rate[d->buffer];
 		nva++;
 	}
-	uint32_t n = swc_emit_draw(p->vs, p->fs, p->vcode.gpu, p->fcode.gpu, va, nva, dr, &vs_, &fs_, border.gpu, state, 4096, err, sizeof(err));
+	struct swc_draw k = *dr;
+	k.warm = (uint32_t)(warm && fetch < 0);
+	uint32_t n = swc_emit_draw(p->vs, p->fs, p->vcode.gpu, p->fcode.gpu, va, nva, &k, &vs_, &fs_, border.gpu, state, 4096, err, sizeof(err));
 	if (n == 0) {
 		char t[200];
 		snprintf(t, sizeof(t), "SweetMetal: compiled draw refused: %s", err);
@@ -1371,9 +1416,12 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		}
 		say(t);
 	}
-	sg_use(cb, &p->vcode, SG_READ);
-	sg_use(cb, &p->fcode, SG_READ);
+	sg_use(cb, &p->vcode, SG_READ | p->clean);
+	sg_use(cb, &p->fcode, SG_READ | p->clean);
+	p->clean = SG_UNCHANGED;
 	cb->ext = state;
+	cb->warm = (int)k.warm;
+	warm = 1;
 	cb->next = n;
 	sg_draw(cb, g, &kvs2, &kfsvc, 0, 0, &fullscreen, 0, 32, 0, count, prim | SG_VCOLOR);
 }

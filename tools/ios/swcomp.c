@@ -1503,8 +1503,8 @@ swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t
 	s[VS].code = vs_code;
 	s[FS].v = fs->v;
 	s[FS].code = fs_code;
-	if (vs->texs | fs->texs) {
-		/* what an earlier draw rendered may be sampled now: no stale lines in the UCHE (Mesa fd5_cache_flush) */
+	if (!dr->warm) {
+		/* what an earlier pass rendered may be sampled in this one: no stale lines in the UCHE (Mesa fd5_cache_flush) */
 		OUT_PKT4(&r, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
 		OUT_RING(&r, 0);
 		OUT_RING(&r, 0);

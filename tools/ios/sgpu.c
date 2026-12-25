@@ -316,7 +316,9 @@ sg_use(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint32_t how)
 {
 	for (uint32_t i = 0; i < cb->nbos; i++) {
 		if (cb->bos[i].handle == b->handle) {
-			cb->bos[i].flags |= how;
+			/* unchanged only if every use says so */
+			uint32_t f = cb->bos[i].flags;
+			cb->bos[i].flags = ((f | how) & 3) | (f & how & SG_UNCHANGED);
 			return;
 		}
 	}
@@ -328,6 +330,26 @@ sg_use(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint32_t how)
 	cb->bos[cb->nbos].handle = b->handle;
 	cb->bos[cb->nbos].presumed = 0;
 	cb->nbos++;
+}
+
+/* at commit: of a buffer in use, only the first n bytes were written */
+void
+sg_use_first(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint64_t n)
+{
+	for (uint32_t i = 0; i < cb->nbos; i++) {
+		if (cb->bos[i].handle == b->handle) {
+			cb->bos[i].flags |= SG_FIRST;
+			cb->bos[i].presumed = n;
+		}
+	}
+}
+
+/* what the GPU wrote, for the CPU to read */
+int
+sg_buffer_read(struct sg_device *d, struct sg_buffer *b)
+{
+	struct MsmGemCpuPrep p = { b->handle, 1, deadline(2000000000ull) };
+	return req(d, kGemCpuPrep, &p, sizeof(p));
 }
 
 void
@@ -526,10 +548,22 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		cb->err = 1;
 		return;
 	}
-	sg_use(cb, t->buf, SG_WRITE);
+	sg_use(cb, t->buf, SG_WRITE | t->how);
 	sg_use(cb, &vs->code, SG_READ);
 	sg_use(cb, &fs->code, SG_READ);
 	sg_use(cb, vb, SG_READ);
+	/*
+	 * A later draw of the same pass: the target, the base state and the caches
+	 * are as the draw before left them, and the GPU keeps the order of the
+	 * pixels by itself. No flush, no idle (Mesa has none between draws either).
+	 */
+	const int compiled = cb->ext != 0;
+	const int warm = cb->warm && compiled && cb->draws;
+	cb->warm = 0;
+	if (warm) {
+		cb->draws++;
+		goto raster;
+	}
 	/*
 	 * The colour cache: invalidated before the first draw only. Boot 260:
 	 * with the invalidate before every draw, the second draw threw away
@@ -564,6 +598,7 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		reg1(cb, 0xe152, t->fmt | (t->bgra ? 1u : 0u) << 13 | t->srgb << 15);    /* RB_MRT_BUF_INFO[0] */
 		reg1(cb, 0xe5d3, t->fmt | t->srgb << 10);                                /* SP_FS_MRT_REG[0] */
 	}
+raster:;
 	uint32_t mask = ras ? ras->mask & 15 : 15;
 	if (ras) {
 		pkt4(cb, 0xe010, 6);                                    /* GRAS_CL_VPORT_X/Y/Z OFFSET/SCALE */
@@ -578,7 +613,11 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 			put(cb, (uint32_t)(v * 255 + 0.5f) | half_of(ras->blend[i]) << 16); put(cb, fbits(ras->blend[i]));
 		}
 	}
-	if (mask != 15) {
+	if (warm && !cb->blend) {
+		pkt4(cb, 0xe150, 2); put(cb, 12u << 3 | mask << 7); put(cb, 0);   /* no blending, as the base state */
+		reg1(cb, 0xe5c9, 0);
+		reg1(cb, 0xe1a9, 0xffffu << 16);
+	} else if (mask != 15) {
 		reg1(cb, 0xe150, 12u << 3 | mask << 7);                 /* RB_MRT_CONTROL[0]: ROP_COPY, the channels written */
 	}
 	if (cb->blend) {
@@ -631,7 +670,9 @@ draw:
 	}
 	cb->instances = 0;
 	cb->idx = 0;
-	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
+	if (!compiled) {
+		pkt7(cb, CP_WAIT_FOR_IDLE, 0);
+	}
 }
 
 int
@@ -672,7 +713,7 @@ sg_wait(struct sg_cmdbuf *cb, uint64_t timeout_ns)
 		return r;
 	}
 	for (uint32_t i = 0; i < cb->nbos; i++) {
-		if (cb->bos[i].flags & SG_WRITE) {
+		if ((cb->bos[i].flags & SG_WRITE) && !(cb->bos[i].flags & SG_UNCHANGED)) {
 			struct MsmGemCpuPrep p = { cb->bos[i].handle, 1, deadline(timeout_ns) };
 			if ((r = req(cb->dev, kGemCpuPrep, &p, sizeof(p)))) {
 				return r;
