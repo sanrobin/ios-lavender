@@ -1,0 +1,147 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0290: the cache is cleaned for the GPU only where the CPU wrote
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -84,6 +84,10 @@
+ static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
+ static_assert(sizeof(MsmWaitFence) == 32 && sizeof(MsmGemCpuPrep) == 24, "msm_drm.h layout");
+ 
++/* 0290: MsmSubmitBo flags: 2 as Linux; ours: the CPU has not written it since the last submission; only the first `presumed` bytes */
++#define HG_BO_WRITE     0x2
++#define HG_BO_UNCHANGED 0x10000000
++#define HG_BO_FIRST     0x20000000
+ #define HG_MAX_BOS      1024
+ #define HG_MAX_BO_SIZE  (128ull << 20)
+ #define HG_SUBMIT_BOS   256
+@@ -370,7 +374,28 @@
+ 		/* the CPU's writes, out to memory for the GPU */
+ 		for (uint32_t i = 0; i < a->nr_bos; i++) {
+ 			Bo *b = bo(bos[i].handle);
+-			clean_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
++			/*
++			 * 0290: not everything every time (an 11 MB screen took 5 ms a
++			 * submission): a surface when it was written since, a buffer
++			 * its owner says is unchanged not at all, or only its first bytes.
++			 */
++			if (b->surface != 0) {
++				SweetSurface *s = sweet_surface_copy(b->surface);
++				if (s != NULL && s->memory == b->md) {
++					if (bos[i].flags & HG_BO_WRITE) {
++						s->gpuDrawn = true;
++					}
++					sweet_surface_clean(s, b->pa, b->size);
++				} else {
++					clean_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
++				}
++				if (s != NULL) {
++					s->release();
++				}
++			} else if (!(bos[i].flags & HG_BO_UNCHANGED)) {
++				uint64_t len = (bos[i].flags & HG_BO_FIRST) && bos[i].presumed < b->size ? bos[i].presumed : b->size;
++				clean_dcache64((addr64_t)b->pa, (unsigned)len, TRUE);
++			}
+ 		}
+ 		uint32_t f = 0;
+ 		ret = hg_err(sweet_gpu_submit(ib, dw, a->nr_cmds, &f));
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -328,6 +328,20 @@
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
++
++void
++sweet_surface_clean(SweetSurface *s, uint64_t pa, uint64_t len)
++{
++	uint32_t seed = *(volatile uint32_t *)sweet_surface_seed(s);    /* read first: a write during the clean counts as new */
++	if (s->cleaned && s->cleanSeed == seed) {
++		return;
++	}
++	clean_dcache64((addr64_t)pa, (unsigned)len, TRUE);
++	s->cleanSeed = seed;
++	s->cleaned = true;
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -44,9 +44,12 @@
+ 	OSDictionary             *values;       /* IOSurfaceSetValue & co. */
+ 	uint32_t                  purgeable;    /* IOSurfaceSetPurgeable state */
+ 	uint32_t                  wrapDelta;    /* wrapped client memory: where it starts in its first page */
++	uint32_t                  cleanSeed;    /* 0290: the seed at the last cache clean for the GPU */
++	bool                      cleaned;      /* 0290: cleaned once */
++	bool                      gpuDrawn;     /* 0290: a render target: only the GPU writes it, or a CPU that locks it */
+ 	bool                      wrapped;      /* memory is a prepared range of a task (IOSurfaceWrapClient*) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; cleanSeed = 0; cleaned = false; gpuDrawn = false; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+@@ -74,6 +77,9 @@
+ /* 0289: a zeroed, physically contiguous piece of the pool (boot-arg sweetsurf_pool), or NULL. */
+ IOMemoryDescriptor *sweet_pool_alloc(uint64_t size, void **cpu);
+ 
++/* 0290: the CPU's writes to memory for the GPU, if the surface was unlocked after writing since the last time */
++void sweet_surface_clean(SweetSurface *s, uint64_t pa, uint64_t len);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -50,6 +50,7 @@
+     uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h);        /* bsd/dev/sweet_gpu.c (0255) */
+ extern "C" int sweet_gpu_present_fit(uint64_t src_pa, uint32_t spitch, uint32_t sw, uint32_t sh,
+     uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h);        /* bsd/dev/sweet_gpu.c (0281) */
++extern "C" int sweet_gpu_src_clean;
+ /*
+  * 0281: the presented 1125x2436 frame is scaled into the 1080x2340 panel
+  * (x 0.96, y 0.9606) rather than cropped to its middle, which hid the
+@@ -1158,8 +1159,14 @@
+ 			oy = (uint32_t)fOffY;
+ 		}
+ 		if (sweet_fb_fit && s->width == fLogicalW && s->height == fLogicalH) {
++			/* 0290: drawn by the GPU: nothing to clean unless a CPU locked it and wrote */
++			if (s->gpuDrawn) {
++				sweet_surface_clean(s, s->scanoutPhys, (uint64_t)s->offset + (uint64_t)s->bytesPerRow * s->height);
++			}
++			sweet_gpu_src_clean = s->gpuDrawn;
+ 			ok = sweet_gpu_present_fit(s->scanoutPhys + s->offset, s->bytesPerRow, s->width, s->height,
+ 			    fPhys, fRowBytes, fWidth, fHeight) == 0;
++			sweet_gpu_src_clean = 0;
+ 		} else {
+ 			ok = sweet_gpu_present(s->scanoutPhys + s->offset, s->bytesPerRow, ox, oy,
+ 			    fPhys, fRowBytes, fWidth, fHeight) == 0;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2129,6 +2129,8 @@
+  * multiple of 64, so even and odd panel rows are two blits at twice the
+  * pitch; panel row 2k+P shows frame row (2k+P)*SH/H.
+  */
++int sweet_gpu_src_clean;                /* 0290: the next copy's source is in memory already */
++
+ int
+ sweet_gpu_present_fit(uint64_t src_pa, uint32_t spitch, uint32_t sw, uint32_t sh,
+     uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h)
+@@ -2151,7 +2153,9 @@
+ 		printf("SWEET GPU: first fitted screen copy: src %#llx pitch %u %ux%u -> %#llx pitch %u %ux%u\n",
+ 		    src_pa, spitch, sw, sh, dst_pa, dpitch, w, h);
+ 	}
+-	clean_dcache64((addr64_t)src_pa, spitch * sh, TRUE);
++	if (!sweet_gpu_src_clean) {             /* 0290: the caller has done it (SweetFramebuffer) */
++		clean_dcache64((addr64_t)src_pa, spitch * sh, TRUE);
++	}
+ 	uint64_t t0 = mach_absolute_time();
+ 	fence++;
+ 	blit_prologue();
