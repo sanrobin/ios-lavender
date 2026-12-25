@@ -1,0 +1,258 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0282: touch reaches the whole presented frame; screen grab and swipes over USB; USB command ports answer the USB link only; fsave truncates
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -339,6 +339,11 @@ gpu_fsave(const char *a, char *out, size_t n)
+ 	int resid = 0;
+ 	int e = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, (int)(mode & 0777), 0, &vp, ctx);
+ 	if (e == 0) {
++		/* 0282: vnode_open leaves O_TRUNC to its caller */
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_data_size, 0);
++		(void)vnode_setattr(vp, &va, ctx);
+ 		e = vn_rdwr(UIO_WRITE, vp, (caddr_t)file_buf, (int)len, 0, UIO_SYSSPACE, IO_NOAUTH | IO_SYNC,
+ 		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+ 		int f = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+@@ -387,6 +392,76 @@ gpu_fread(const char *a, char *out, size_t n)
+ 	out[k] = 0;
+ }
+ 
++/*
++ * 0282: the screen and the touch screen from the PC (tools/sweet-screen.py).
++ * "gpu snap": every 4th pixel of every 4th panel row, RGB565, 270x585, kept;
++ * "gpu snapread OFF" answers up to 600 bytes of it in hex.
++ * "gpu swipe X0 Y0 X1 Y1 MS HOLD": one finger, frame pixels (1125x2436),
++ * through the same path as the touch IC's, a point every 10 ms, HOLD ms
++ * still before it lifts.
++ */
++#define SNAP_W  270
++#define SNAP_H  585
++static uint16_t snap[SNAP_W * SNAP_H];
++extern void sweet_hid_touch_frame(int finger, int down, int x, int y);
++
++static void
++screen_snap(char *out, size_t n)
++{
++	static volatile uint32_t *fb;
++	if (!fb) {
++		fb = (volatile uint32_t *)ml_io_map(0x9d400000, 1080 * 4 * 2340);
++	}
++	if (!fb) {
++		snprintf(out, n, "snap: no mapping");
++		return;
++	}
++	for (uint32_t y = 0; y < SNAP_H; y++) {
++		for (uint32_t x = 0; x < SNAP_W; x++) {
++			uint32_t p = fb[y * 4 * 1080 + x * 4];
++			snap[y * SNAP_W + x] = (uint16_t)(((p >> 8) & 0xf800) | ((p >> 5) & 0x7e0) | ((p >> 3) & 0x1f));
++		}
++	}
++	snprintf(out, n, "snap: %u x %u, %u bytes", SNAP_W, SNAP_H, (uint32_t)sizeof(snap));
++}
++
++static void
++screen_snapread(const char *a, char *out, size_t n)
++{
++	uint32_t off;
++	(void)parse_u(a, &off, 10);
++	int k = snprintf(out, n, "snapread: %u ", off);
++	for (uint32_t i = off; i < sizeof(snap) && i - off < 600 && k + 3 < (int)n; i++) {
++		static const char hx[] = "0123456789abcdef";
++		out[k++] = hx[((const uint8_t *)snap)[i] >> 4];
++		out[k++] = hx[((const uint8_t *)snap)[i] & 15];
++	}
++	out[k] = 0;
++}
++
++static void
++screen_swipe(const char *a, char *out, size_t n)
++{
++	uint32_t v[6];
++	for (int i = 0; i < 6; i++) {
++		a = parse_u(a, &v[i], 10);
++	}
++	if (v[0] > 1124 || v[2] > 1124 || v[1] > 2435 || v[3] > 2435 || v[4] > 5000 || v[5] > 5000) {
++		snprintf(out, n, "swipe: X0 Y0 X1 Y1 MS HOLD in 1125x2436");
++		return;
++	}
++	int steps = (int)v[4] / 10;
++	sweet_hid_touch_frame(9, 1, (int)v[0], (int)v[1]);
++	for (int i = 1; i <= steps; i++) {
++		IOSleep(10);
++		sweet_hid_touch_frame(9, 1, (int)v[0] + ((int)v[2] - (int)v[0]) * i / steps,
++		    (int)v[1] + ((int)v[3] - (int)v[1]) * i / steps);
++	}
++	IOSleep(v[5] ? v[5] : 10);
++	sweet_hid_touch_frame(9, 0, (int)v[2], (int)v[3]);
++	snprintf(out, n, "swipe: %u,%u -> %u,%u done", v[0], v[1], v[2], v[3]);
++}
++
+ int
+ sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
+ {
+@@ -2083,6 +2158,18 @@ sweet_gpu_present_fit(uint64_t src_pa, uint32_t spitch, uint32_t sw, uint32_t sh
+ void
+ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ {
++	if (strcmp(c, "gpu snap") == 0) {
++		screen_snap(out, n);
++		return;
++	}
++	if (strncmp(c, "gpu snapread ", 13) == 0) {
++		screen_snapread(c + 13, out, n);
++		return;
++	}
++	if (strncmp(c, "gpu swipe ", 10) == 0) {
++		screen_swipe(c + 10, out, n);
++		return;
++	}
+ 	lck_mtx_lock(&sweet_gpu_mtx);
+ 	gpu_cmd_locked(c, out, n);
+ 	lck_mtx_unlock(&sweet_gpu_mtx);
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1792,19 +1792,21 @@ lavender_keys_start(void)
+ /* ---- 0161: lavender touch ---- */
+ 
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_hid_touch_frame(int finger, int down, int x, int y);      /* 0282 */
+ extern int sweet_fb_fit;        /* SweetFramebuffer.cpp (0281): the frame is scaled into the panel */
+ 
+ /*
+  * Panel pixel -> what sweet_hid_touch takes (it adds SweetHID's 20,18 and
+  * divides by 1125x2436). Cropped (the panel shows the frame's middle):
+  * +30 rows. Fitted (0281: the whole 1125x2436 frame scaled into
+- * 1080x2340): the panel pixel scaled back up.
++ * 1080x2340): the frame pixel shown there (0282: all of the frame's
++ * edges can be reached).
+  */
+ static void
+ lav_touch(int finger, int down, int x, int y)
+ {
+ 	if (sweet_fb_fit) {
+-		sweet_hid_touch(finger, down, x * 1125 / 1080 - 20, y * 2436 / 2340 - 18);
++		sweet_hid_touch_frame(finger, down, x * 1124 / 1079, y * 2435 / 2339);
+ 	} else {
+ 		sweet_hid_touch(finger, down, x, y + 30);
+ 	}
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -3130,6 +3130,9 @@ ud_fw_thread(void *arg __unused, wait_result_t wr __unused)
+ 			ud_sleep_ms(10);
+ 			continue;
+ 		}
++		if ((ntohl(from.sin_addr.s_addr) >> 8) != 0xc0a807) {   /* 0282: the USB link (192.168.7.0/24) only, not Wi-Fi */
++			continue;
++		}
+ 		size_t rlen;
+ 		if (memcmp(buf, "SFW1", 4) == 0 && got >= 16) {
+ 			uint32_t h[3];
+@@ -3143,7 +3146,7 @@ ud_fw_thread(void *arg __unused, wait_result_t wr __unused)
+ 			buf[got] = 0;
+ 			memcpy(reply, "SCMA", 4);
+ 			adsp_cmd((const char *)buf + 4, reply + 4, sizeof(reply) - 4);
+-			if (strncmp((const char *)buf + 4, "gpu fread ", 10) != 0) {
++			if (strncmp((const char *)buf + 4, "gpu fread ", 10) != 0 && strncmp((const char *)buf + 4, "gpu snapread ", 13) != 0) {
+ 				printf("SWEET ADSP: %s -> %s\n", (const char *)buf + 4, reply + 4);
+ 			}
+ 			rlen = 4 + strlen(reply + 4);
+@@ -3186,11 +3189,16 @@ ud_cmd_poll(socket_t *cso)
+ 	char buf[64];
+ 	for (;;) {
+ 		struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) - 1 };
+-		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++		struct sockaddr_in from;
++		bzero(&from, sizeof(from));
++		struct msghdr msg = { .msg_name = &from, .msg_namelen = sizeof(from), .msg_iov = &iov, .msg_iovlen = 1 };
+ 		size_t got = 0;
+ 		if (sock_receive(*cso, &msg, MSG_DONTWAIT, &got) != 0 || got == 0) {
+ 			return;
+ 		}
++		if ((ntohl(from.sin_addr.s_addr) >> 8) != 0xc0a807) {   /* 0282: as port 5142 */
++			continue;
++		}
+ 		buf[got] = 0;
+ 		while (got && (buf[got - 1] == '\n' || buf[got - 1] == '\r')) {
+ 			buf[--got] = 0;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -361,6 +361,7 @@ class SweetHIDTouch : public IOHIDEventService {
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void touch(int finger, bool down, int x, int y);
++	void touchFrame(int finger, bool down, int x, int y);   /* 0282 */
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+@@ -448,8 +449,23 @@ SweetHIDTouch::start(IOService *provider)
+ 	return true;
+ }
+ 
++/* a 1080x2400 panel's pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp), its middle */
+ void
+ SweetHIDTouch::touch(int finger, bool down, int x, int y)
++{
++	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
++	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	touchFrame(finger, down, x + fOffX, y + fOffY);
++}
++
++/*
++ * 0282: X,Y in pixels of the presented display itself, all of it. 0281's
++ * scaled screen went through touch(), whose clamp left the frame's outer 20
++ * columns and 18 rows out of reach: a swipe from the bottom edge stood
++ * still at one point for its first 18 rows.
++ */
++void
++SweetHIDTouch::touchFrame(int finger, bool down, int x, int y)
+ {
+ 	uint64_t now = mach_absolute_time();
+ 	IOHIDEvent *collection;
+@@ -458,22 +474,20 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
+-
++	x = x < 0 ? 0 : (x > fLogicalW - 1 ? fLogicalW - 1 : x);
++	y = y < 0 ? 0 : (y > fLogicalH - 1 ? fLogicalH - 1 : y);
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+-	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	IOFixed nx = (IOFixed)(((int64_t)x << 16) / fLogicalW);
++	IOFixed ny = (IOFixed)(((int64_t)y << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
++		    y < SWEET_TOUCH_EDGE_PX || y > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+@@ -559,3 +573,12 @@ sweet_hid_touch(int finger, int down, int x, int y)
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+ }
++
++/* 0282: the same in the presented display's own pixels (1125x2436) */
++extern "C" void
++sweet_hid_touch_frame(int finger, int down, int x, int y)
++{
++	if (gSweetTouch) {
++		gSweetTouch->touchFrame(finger, down != 0, x, y);
++	}
++}
