@@ -78,7 +78,7 @@ main(int argc, char **argv)
 	printf("vs %s\n", t);
 	swc_shader_info(fs, t, sizeof(t));
 	printf("fs %s\n", t);
-	struct swc_vattr a[2];
+	struct swc_vattr a[3];
 	memset(a, 0, sizeof(a));
 	a[0].attr = 0;
 	swc_vertex_format(31, &a[0]);
@@ -89,9 +89,23 @@ main(int argc, char **argv)
 	a[1].attr = 3;
 	a[1].gpu += 16;
 	a[1].size -= 16;
-	struct swc_buf vb[4] = { { 0x100000000ull, 128 }, { 0, 0 }, { 0x200000000ull, 64 }, { 0, 0 } };
+	a[2] = a[0];                            /* texcoord0: float2, over the colour's place */
+	a[2].attr = 1;
+	swc_vertex_format(29, &a[2]);
+	a[2].gpu += 16;
+	a[2].size -= 16;
+	static struct swc_bindings vb, fb;
+	const struct swc_sampler_desc sd = { .min_filter = 1, .mag_filter = 1, .anisotropy = 1 };
+	vb.buf[0] = (struct swc_buf) { 0x100000000ull, 128 };
+	vb.buf[2] = (struct swc_buf) { 0x200000000ull, 64 };
+	vb.buf[3] = (struct swc_buf) { 0x200000040ull, 32 };
+	fb = vb;
+	for (int i = 0; i < SWC_TEXS; i++) {
+		fb.tex[i] = (struct swc_texture) { 0x400000000ull + 0x100000u * (unsigned)i, 256, 128, 1024, 80 };
+		swc_sampler_state(&sd, &fb.samp[i]);
+	}
 	static uint32_t out[8192];
-	uint32_t n = swc_emit_draw(vs, fs, 0x300000000ull, 0x300001000ull, a, 2, vb, vb, 4, out, 8192, err, sizeof(err));
+	uint32_t n = swc_emit_draw(vs, fs, 0x300000000ull, 0x300001000ull, a, 3, &vb, &fb, 0x500000000ull, out, 8192, err, sizeof(err));
 	if (!n) {
 		printf("emit: %s\n", err);
 		return 1;
@@ -109,10 +123,10 @@ main(int argc, char **argv)
 			printf("?? %08x\n", h);
 			return 1;
 		}
-		for (uint32_t k = 1; k <= cnt && k <= 10; k++) {
+		for (uint32_t k = 1; k <= cnt && k <= 64; k++) {
 			printf(" %08x", out[i + k]);
 		}
-		printf("%s\n", cnt > 10 ? " ..." : "");
+		printf("%s\n", cnt > 64 ? " ..." : "");
 		i += 1 + cnt;
 	}
 	return 0;

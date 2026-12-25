@@ -64,6 +64,7 @@ extern uint32_t IOSurfaceGetID(void *);
 extern void *malloc(size_t);
 extern void free(void *);
 extern void *memcpy(void *, const void *, size_t);
+extern void *memset(void *, int, size_t);
 extern int open(const char *, int, ...);
 extern long read(int, void *, size_t);
 extern int close(int);
@@ -236,6 +237,15 @@ resolve_zero(Class cls, const char *who, SEL asked)
 @interface SweetMetalPipelineTex : SweetMetalRPipe
 @end
 @implementation SweetMetalPipelineTex
+@end
+
+/* a sampler: its hardware words (swc_sampler_state), made once */
+@interface SweetMetalSampler : SweetObject {
+@public
+	struct swc_sampler s;
+}
+@end
+@implementation SweetMetalSampler
 @end
 
 /*
@@ -487,6 +497,7 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	struct sg_buffer b;
 	uint32_t width, height, pitch, format;
 	uint32_t base;          /* where the pixels start in b (an IOSurface's offset) */
+	uint32_t cpp;           /* bytes a pixel */
 }
 @end
 @implementation SweetMetalTexture
@@ -507,9 +518,9 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 		return;
 	}
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
-		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * 4;
+		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * cpp;
 		unsigned char *dst = (unsigned char *)out + y * bpr;
-		for (uint64_t i = 0; i < r.size.width * 4 && r.origin.x * 4 + i < (uint64_t)width * 4; i++) {
+		for (uint64_t i = 0; i < r.size.width * cpp && r.origin.x * cpp + i < (uint64_t)width * cpp; i++) {
 			dst[i] = src[i];
 		}
 	}
@@ -521,9 +532,9 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 		return;
 	}
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
-		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * 4;
+		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * cpp;
 		const unsigned char *src = (const unsigned char *)in + y * bpr;
-		for (uint64_t i = 0; i < r.size.width * 4 && r.origin.x * 4 + i < (uint64_t)width * 4; i++) {
+		for (uint64_t i = 0; i < r.size.width * cpp && r.origin.x * cpp + i < (uint64_t)width * cpp; i++) {
 			dst[i] = src[i];
 		}
 	}
@@ -566,7 +577,8 @@ make(Class c)
 	int vcolor;             /* the vertex-colour pipeline */
 	int textured;           /* the texture pipeline */
 	uint32_t blend;         /* the pipeline's blending */
-	id ftex;                /* fragment texture 0 (a SweetMetalTexture) */
+	id vtexs[SWC_TEXS], ftexs[SWC_TEXS];    /* [[texture(n)]] (SweetMetalTexture) */
+	id vsamps[SWC_SAMPS], fsamps[SWC_SAMPS];        /* [[sampler(n)]] (SweetMetalSampler) */
 	SweetMetalPipelineC *comp;      /* a pipeline of compiled shaders */
 	const struct sg_buffer *vbuf[31], *fbuf[31];    /* [[buffer(n)]] bindings */
 	uint64_t voff[31], foff[31];
@@ -721,6 +733,11 @@ target_of(SweetMetalTexture *t)
 		cb->ok = 0;
 		return (id)0;
 	}
+	if (tex->format != 70 && tex->format != 71 && tex->format != 80 && tex->format != 81) {
+		say("SweetMetal: render pass into a format other than RGBA8/BGRA8: refused");
+		cb->ok = 0;
+		return (id)0;
+	}
 	SweetMetalRenderEncoder *e = class_createInstance([SweetMetalRenderEncoder class], 0);
 	e->owner = cb;
 	e->target = tex;
@@ -746,10 +763,60 @@ target_of(SweetMetalTexture *t)
 	comp = c == (Class)[SweetMetalPipelineC class] ? (SweetMetalPipelineC *)p : 0;
 	blend = c == (Class)[SweetMetalRPipe class] || vcolor || textured || comp ? ((SweetMetalRPipe *)p)->blend : 0;
 }
-- (void)setFragmentTexture:(id)t atIndex:(uint64_t)i
+/* textures and samplers: remembered; a draw asks for what its shaders read, and refuses one that is not ours */
+static void
+bind_slot(id *slots, unsigned max, id o, uint64_t i)
 {
-	if (i == 0) {
-		ftex = t;
+	if (i < max) {
+		slots[i] = o;
+	}
+}
+- (void)setFragmentTexture:(id)t atIndex:(uint64_t)i { bind_slot(ftexs, SWC_TEXS, t, i); }
+- (void)setVertexTexture:(id)t atIndex:(uint64_t)i { bind_slot(vtexs, SWC_TEXS, t, i); }
+- (void)setFragmentSamplerState:(id)s atIndex:(uint64_t)i { bind_slot(fsamps, SWC_SAMPS, s, i); }
+- (void)setVertexSamplerState:(id)s atIndex:(uint64_t)i { bind_slot(vsamps, SWC_SAMPS, s, i); }
+- (void)setFragmentTextures:(const id *)t withRange:(NSRange)r
+{
+	for (uint64_t i = 0; i < r.length; i++) {
+		bind_slot(ftexs, SWC_TEXS, t[i], r.location + i);
+	}
+}
+- (void)setVertexTextures:(const id *)t withRange:(NSRange)r
+{
+	for (uint64_t i = 0; i < r.length; i++) {
+		bind_slot(vtexs, SWC_TEXS, t[i], r.location + i);
+	}
+}
+- (void)setFragmentSamplerStates:(const id *)s withRange:(NSRange)r
+{
+	for (uint64_t i = 0; i < r.length; i++) {
+		bind_slot(fsamps, SWC_SAMPS, s[i], r.location + i);
+	}
+}
+- (void)setVertexSamplerStates:(const id *)s withRange:(NSRange)r
+{
+	for (uint64_t i = 0; i < r.length; i++) {
+		bind_slot(vsamps, SWC_SAMPS, s[i], r.location + i);
+	}
+}
+/* one stage's textures and samplers, those its shader reads, for swc_emit_draw */
+- (void)textures:(const id *)t samplers:(const id *)s for:(const struct swc_shader *)sh into:(struct swc_bindings *)b
+{
+	uint32_t texs, samps;
+	swc_shader_slots(sh, &texs, &samps);
+	for (unsigned i = 0; i < SWC_TEXS; i++) {
+		SweetMetalTexture *x = (SweetMetalTexture *)t[i];
+		if (!(texs >> i & 1) || !x || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
+			continue;               /* swc_emit_draw says which slot has none */
+		}
+		struct swc_texture k = { x->b.gpu + x->base, x->width, x->height, x->pitch, x->format };
+		b->tex[i] = k;
+		sg_use(&owner->cb, &x->b, SG_READ);
+	}
+	for (unsigned i = 0; i < SWC_SAMPS; i++) {
+		if ((samps >> i & 1) && s[i] && object_getClass(s[i]) == (Class)[SweetMetalSampler class]) {
+			b->samp[i] = ((SweetMetalSampler *)s[i])->s;
+		}
 	}
 }
 - (void)setVertexBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
@@ -839,10 +906,16 @@ target_of(SweetMetalTexture *t)
 	static uint32_t state[4096];
 	struct swc_vattr va[16];
 	unsigned nva = 0;
-	struct swc_buf vb_[31], fb_[31];
+	static struct swc_bindings vs_, fs_;
+	struct swc_buf *vb_ = vs_.buf, *fb_ = fs_.buf;
 	SweetMetalPipelineC *p = comp;
 	struct sg_cmdbuf *cb = &owner->cb;
 	char err[160];
+	memset(&vs_, 0, sizeof(vs_));
+	memset(&fs_, 0, sizeof(fs_));
+	[self textures:vtexs samplers:vsamps for:p->vs into:&vs_];
+	[self textures:ftexs samplers:fsamps for:p->fs into:&fs_];
+	sg_use(cb, &border, SG_READ);
 	for (int i = 0; i < 31; i++) {
 		vb_[i].gpu = vbuf[i] ? vbuf[i]->gpu + voff[i] : 0;
 		vb_[i].size = vbuf[i] && vbuf[i]->size > voff[i] ? (uint32_t)(vbuf[i]->size - voff[i]) : 0;
@@ -875,7 +948,7 @@ target_of(SweetMetalTexture *t)
 		v->instanced = p->step[d->buffer] == 2;
 		nva++;
 	}
-	uint32_t n = swc_emit_draw(p->vs, p->fs, p->vcode.gpu, p->fcode.gpu, va, nva, vb_, fb_, 31, state, 4096, err, sizeof(err));
+	uint32_t n = swc_emit_draw(p->vs, p->fs, p->vcode.gpu, p->fcode.gpu, va, nva, &vs_, &fs_, border.gpu, state, 4096, err, sizeof(err));
 	if (n == 0) {
 		char t[200];
 		snprintf(t, sizeof(t), "SweetMetal: compiled draw refused: %s", err);
@@ -904,7 +977,7 @@ target_of(SweetMetalTexture *t)
 		return;
 	}
 	if (textured) {
-		SweetMetalTexture *x = (SweetMetalTexture *)ftex;
+		SweetMetalTexture *x = (SweetMetalTexture *)ftexs[0];
 		if (x == 0 || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
 			owner->ok = 0;
 			say("SweetMetal: textured draw without a texture of ours: refused");
@@ -1007,17 +1080,20 @@ target_of(SweetMetalTexture *t)
 {
 	uint64_t w = MSG(uint64_t)(d, sel_registerName("width")), h = MSG(uint64_t)(d, sel_registerName("height"));
 	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
-	if (w == 0 || h == 0 || w > 8192 || h > 8192 || (f != 70 && f != 71 && f != 80 && f != 81)) {
+	uint64_t ty = MSG(uint64_t)(d, sel_registerName("textureType"));
+	uint32_t cpp = f < 256 ? swc_texture_format((uint32_t)f) : 0;
+	if (w == 0 || h == 0 || w > 8192 || h > 8192 || cpp == 0 || ty != 2) {
 		char t[120];
-		snprintf(t, sizeof(t), "SweetMetal: texture %llux%llu format %llu: refused (RGBA8/BGRA8 only)",
-		    (unsigned long long)w, (unsigned long long)h, (unsigned long long)f);
+		snprintf(t, sizeof(t), "SweetMetal: texture %llux%llu type %llu format %llu: refused",
+		    (unsigned long long)w, (unsigned long long)h, (unsigned long long)ty, (unsigned long long)f);
 		say(t);
 		return (id)0;
 	}
 	SweetMetalTexture *t = make([SweetMetalTexture class]);
 	t->width = (uint32_t)w;
 	t->height = (uint32_t)h;
-	t->pitch = ((uint32_t)w * 4 + 63) & ~63u;
+	t->cpp = cpp;
+	t->pitch = ((uint32_t)w * cpp + 63) & ~63u;
 	t->format = (uint32_t)f;
 	if (sg_buffer_new(&dev, &t->b, (uint64_t)t->pitch * h) != 0) {
 		return (id)0;
@@ -1055,6 +1131,7 @@ target_of(SweetMetalTexture *t)
 	x->pitch = info.rowBytes;
 	x->format = (uint32_t)f;
 	x->base = info.offset;
+	x->cpp = 4;
 	return x;
 }
 
@@ -1189,6 +1266,33 @@ compiled_pipeline(id d, id *cerr)
 	return p;
 }
 
+- (id)newSamplerStateWithDescriptor:(id)d
+{
+	if (!d) {
+		return (id)0;
+	}
+	struct swc_sampler_desc k = {
+		.min_filter = (uint32_t)MSG(uint64_t)(d, sel_registerName("minFilter")),
+		.mag_filter = (uint32_t)MSG(uint64_t)(d, sel_registerName("magFilter")),
+		.mip_filter = (uint32_t)MSG(uint64_t)(d, sel_registerName("mipFilter")),
+		.address = { (uint32_t)MSG(uint64_t)(d, sel_registerName("sAddressMode")),
+		    (uint32_t)MSG(uint64_t)(d, sel_registerName("tAddressMode")), (uint32_t)MSG(uint64_t)(d, sel_registerName("rAddressMode")) },
+		.anisotropy = (uint32_t)MSG(uint64_t)(d, sel_registerName("maxAnisotropy")),
+		.pixel_coord = !MSG(BOOL)(d, sel_registerName("normalizedCoordinates")),
+		.compare = (uint32_t)MSG(uint64_t)(d, sel_registerName("compareFunction")),
+		.border = (uint32_t)MSG(uint64_t)(d, sel_registerName("borderColor")),
+	};
+	SweetMetalSampler *s = make([SweetMetalSampler class]);
+	if (!swc_sampler_state(&k, &s->s)) {
+		char t[120];
+		snprintf(t, sizeof(t), "SweetMetal: sampler filters %u %u %u, address %u %u %u, border %u: refused", k.min_filter,
+		    k.mag_filter, k.mip_filter, k.address[0], k.address[1], k.address[2], k.border);
+		say(t);
+		return (id)0;
+	}
+	return s;
+}
+
 - (id)newCommandQueue
 {
 	return make([SweetMetalCommandQueue class]);
@@ -1298,11 +1402,11 @@ sweetmetal_load(void)
 		{ "MTLDevice", 0 }, { "MTLDeviceSPI", 0 }, { "MTLBuffer", 1 }, { "MTLResource", 1 },
 		{ "MTLCommandQueue", 2 }, { "MTLCommandBuffer", 3 }, { "MTLComputeCommandEncoder", 4 },
 		{ "MTLCommandEncoder", 4 }, { "MTLComputePipelineState", 5 }, { "MTLTexture", 6 },
-		{ "MTLRenderCommandEncoder", 7 },
+		{ "MTLRenderCommandEncoder", 7 }, { "MTLSamplerState", 8 },
 	};
-	Class cls[8] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
+	Class cls[9] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
 		[SweetMetalCommandBuffer class], [SweetMetalComputeEncoder class], [SweetMetalPipeline class],
-		[SweetMetalTexture class], [SweetMetalRenderEncoder class] };
+		[SweetMetalTexture class], [SweetMetalRenderEncoder class], [SweetMetalSampler class] };
 	char t[120];
 	(void)sg_open(&dev);
 	for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {

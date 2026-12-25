@@ -4,6 +4,7 @@
  */
 #include "swcomp.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -248,6 +249,11 @@ struct swc_shader {
 	uint32_t *code;
 	uint32_t ndwords;
 	int stage;
+	uint32_t texs, samps;                   /* the slots the optimised shader reads */
+	uint32_t inlines;                       /* samplers the shader declares itself (constexpr): their state */
+	struct swc_sampler inline_samp[SWC_SAMPS];
+	int null_tex;                           /* the slot of air.get_null_texture_*; -1: none */
+	uint8_t dim[SWC_TEXS];                  /* enum glsl_sampler_dim */
 };
 
 /* a function's module: the library's own bytes, for a bare module */
@@ -318,20 +324,70 @@ swc_function_constants(const void *lib, size_t size, const char *entry, struct s
 }
 
 /*
- * What swc_emit_draw does not bind yet: anything but constant buffers. Asked of the optimised shader, not of the
- * module's argument list: QuartzCore's uber shaders declare every texture and buffer, and the function constants
- * decide which are used.
+ * QuartzCore's uber shader samples with bias(lod_bias), and lod_bias is NaN when the pipeline has none
+ * (fc_has_lod_bias 0): a constant NaN bias means no bias. What the a5xx does with a NaN there is not known.
+ */
+static void
+drop_nan_bias(nir_shader *nir)
+{
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type != nir_instr_type_tex) {
+					continue;
+				}
+				nir_tex_instr *t = nir_instr_as_tex(instr);
+				int i = nir_tex_instr_src_index(t, nir_tex_src_bias);
+				if (t->op == nir_texop_txb && i >= 0 && nir_src_is_const(t->src[i].src) &&
+				    isnan(nir_src_as_float(t->src[i].src))) {
+					nir_tex_instr_remove_src(t, i);
+					t->op = nir_texop_tex;
+				}
+			}
+		}
+	}
+}
+
+/*
+ * What swc_emit_draw does not bind yet (anything but constant buffers, 2D textures and samplers), and the texture
+ * and sampler slots used. Asked of the optimised shader, not of the module's argument list: QuartzCore's uber
+ * shaders declare every texture and buffer, and the function constants decide which are used.
  */
 static int
-unserved(nir_shader *nir, char *err, size_t errlen)
+unserved(nir_shader *nir, struct swc_shader *s, char *err, size_t errlen)
 {
 	nir_foreach_function_impl(impl, nir) {
 		nir_foreach_block(block, impl) {
 			nir_foreach_instr(instr, block) {
 				if (instr->type == nir_instr_type_tex) {
 					nir_tex_instr *t = nir_instr_as_tex(instr);
-					snprintf(err, errlen, "samples texture %u: not served", t->texture_index);
-					return 1;
+					unsigned ti = t->texture_index, si = t->sampler_index;
+					int null = (int)ti == s->null_tex;
+					if (ti >= SWC_TEXS || nir_tex_instr_src_index(t, nir_tex_src_texture_offset) >= 0 ||
+					    nir_tex_instr_src_index(t, nir_tex_src_sampler_offset) >= 0 ||
+					    nir_tex_instr_src_index(t, nir_tex_src_texture_handle) >= 0) {
+						snprintf(err, errlen, "texture %u, or one chosen at run time: not served", ti);
+						return 1;
+					}
+					if (t->is_array || (t->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+					    !(null && t->sampler_dim == GLSL_SAMPLER_DIM_3D))) {
+						snprintf(err, errlen, "texture %u is not a plain 2D one: not served", ti);
+						return 1;
+					}
+					if ((s->texs >> ti & 1) && s->dim[ti] != t->sampler_dim) {
+						snprintf(err, errlen, "texture %u read as two types: not served", ti);
+						return 1;
+					}
+					s->texs |= 1u << ti;
+					s->dim[ti] = (uint8_t)t->sampler_dim;
+					if (nir_tex_instr_need_sampler(t)) {
+						if (si >= SWC_SAMPS) {
+							snprintf(err, errlen, "sampler %u: not served", si);
+							return 1;
+						}
+						s->samps |= 1u << si;
+					}
+					continue;
 				}
 				if (instr->type != nir_instr_type_intrinsic) {
 					continue;
@@ -395,9 +451,38 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	const struct ir3_shader_nir_options nopts = { 0 };
 	ir3_nir_lower_io_to_temporaries(nir);
 	ir3_finalize_nir(compiler, &nopts, nir);
-	if (unserved(nir, err, errlen)) {
+	drop_nan_bias(nir);
+	struct swc_shader slots;
+	memset(&slots, 0, sizeof(slots));
+	slots.null_tex = -1;
+	for (unsigned i = 0; i < info.num_resources; i++) {
+		const struct air_resource *r = &info.resources[i];
+		if (r->kind == AIR_RESOURCE_TEXTURE && r->null_texture) {
+			slots.null_tex = (int)r->index;
+		}
+	}
+	if (unserved(nir, &slots, err, errlen)) {
 		ralloc_free(mem);
 		return NULL;
+	}
+	for (unsigned i = 0; i < info.num_resources; i++) {
+		const struct air_resource *r = &info.resources[i];
+		if (r->kind != AIR_RESOURCE_SAMPLER || !r->inline_sampler || r->index >= SWC_SAMPS || !(slots.samps >> r->index & 1)) {
+			continue;
+		}
+		/* AIR's address modes in Metal's API numbers: zero, edge, repeat, mirrored repeat, border */
+		static const uint8_t mode[8] = { 4, 0, 2, 3, 5, 0xff, 0xff, 0xff };
+		const struct swc_sampler_desc sd = {
+			.min_filter = r->sampler.min_filter, .mag_filter = r->sampler.mag_filter, .mip_filter = r->sampler.mip_filter,
+			.address = { mode[r->sampler.address[0] & 7], mode[r->sampler.address[1] & 7], mode[r->sampler.address[2] & 7] },
+			.anisotropy = r->sampler.max_anisotropy, .pixel_coord = r->sampler.pixel_coord, .border = r->sampler.border_color,
+		};
+		if (!swc_sampler_state(&sd, &slots.inline_samp[r->index])) {
+			snprintf(err, errlen, "its own sampler %u (%#llx): not served", r->index, (unsigned long long)r->sampler_state);
+			ralloc_free(mem);
+			return NULL;
+		}
+		slots.inlines |= 1u << r->index;
 	}
 	struct ir3_shader *shader = rzalloc_size(mem, sizeof(*shader));
 	shader->compiler = compiler;
@@ -430,6 +515,7 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	if (getenv("SWC_DISASM")) {
 		ir3_shader_disasm(v, bin, stdout);
 	}
+	*s = slots;
 	s->mem = mem;
 	s->shader = shader;
 	s->v = v;
@@ -464,9 +550,16 @@ uint32_t
 swc_shader_info(const struct swc_shader *s, char *t, size_t n)
 {
 	const struct ir3_shader_variant *v = s->v;
-	return (uint32_t)snprintf(t, n, "stage %d, %u instrs, instrlen %u, regs %d/%d, constlen %u, in %u out %u",
+	return (uint32_t)snprintf(t, n, "stage %d, %u instrs, instrlen %u, regs %d/%d, constlen %u, in %u out %u, tex %x samp %x",
 	    s->stage, v->info.instrs_count, v->instrlen, v->info.max_reg + 1, v->info.max_half_reg + 1, v->constlen,
-	    v->inputs_count, v->outputs_count);
+	    v->inputs_count, v->outputs_count, s->texs, s->samps);
+}
+
+void
+swc_shader_slots(const struct swc_shader *s, uint32_t *texs, uint32_t *samps)
+{
+	*texs = s->texs;
+	*samps = s->samps;
 }
 
 int
@@ -487,6 +580,71 @@ swc_vertex_format(uint32_t mtl, struct swc_vattr *a)
 	case 31: a->vfmt = VFMT5_32_32_32_32_FLOAT; return 1;
 	}
 	return 0;
+}
+
+/* MTLPixelFormat to a5xx's format, component order and bytes a pixel (Mesa fd5_format.c: the order is all swizzle) */
+static const struct texfmt { uint8_t mtl, tfmt, swiz[4], cpp, srgb; } texfmts[] = {
+#define SW(a, b, c, d) { A5XX_TEX_##a, A5XX_TEX_##b, A5XX_TEX_##c, A5XX_TEX_##d }
+	{ 1, TFMT5_8_UNORM, SW(ZERO, ZERO, ZERO, X), 1, 0 },            /* A8Unorm */
+	{ 10, TFMT5_8_UNORM, SW(X, ZERO, ZERO, ONE), 1, 0 },            /* R8Unorm */
+	{ 25, TFMT5_16_FLOAT, SW(X, ZERO, ZERO, ONE), 2, 0 },           /* R16Float */
+	{ 30, TFMT5_8_8_UNORM, SW(X, Y, ZERO, ONE), 2, 0 },             /* RG8Unorm */
+	{ 55, TFMT5_32_FLOAT, SW(X, ZERO, ZERO, ONE), 4, 0 },           /* R32Float */
+	{ 65, TFMT5_16_16_FLOAT, SW(X, Y, ZERO, ONE), 4, 0 },           /* RG16Float */
+	{ 70, TFMT5_8_8_8_8_UNORM, SW(X, Y, Z, W), 4, 0 },              /* RGBA8Unorm */
+	{ 71, TFMT5_8_8_8_8_UNORM, SW(X, Y, Z, W), 4, 1 },              /* RGBA8Unorm_sRGB */
+	{ 80, TFMT5_8_8_8_8_UNORM, SW(Z, Y, X, W), 4, 0 },              /* BGRA8Unorm */
+	{ 81, TFMT5_8_8_8_8_UNORM, SW(Z, Y, X, W), 4, 1 },              /* BGRA8Unorm_sRGB */
+	{ 90, TFMT5_10_10_10_2_UNORM, SW(X, Y, Z, W), 4, 0 },           /* RGB10A2Unorm */
+	{ 94, TFMT5_10_10_10_2_UNORM, SW(Z, Y, X, W), 4, 0 },           /* BGR10A2Unorm */
+	{ 115, TFMT5_16_16_16_16_FLOAT, SW(X, Y, Z, W), 8, 0 },         /* RGBA16Float */
+#undef SW
+};
+
+static const struct texfmt *
+texfmt_of(uint32_t mtl)
+{
+	for (unsigned i = 0; i < sizeof(texfmts) / sizeof(texfmts[0]); i++) {
+		if (texfmts[i].mtl == mtl) {
+			return &texfmts[i];
+		}
+	}
+	return NULL;
+}
+
+uint32_t
+swc_texture_format(uint32_t mtl)
+{
+	const struct texfmt *f = texfmt_of(mtl);
+	return f ? f->cpp : 0;
+}
+
+/* Mesa fd5_texture.c fd5_sampler_state_create (MIT) */
+int
+swc_sampler_state(const struct swc_sampler_desc *d, struct swc_sampler *s)
+{
+	/* ClampToEdge, MirrorClampToEdge, Repeat, MirrorRepeat, ClampToZero, ClampToBorderColor */
+	static const uint8_t clamp[6] = { A5XX_TEX_CLAMP_TO_EDGE, A5XX_TEX_MIRROR_CLAMP, A5XX_TEX_REPEAT, A5XX_TEX_MIRROR_REPEAT,
+		A5XX_TEX_CLAMP_TO_BORDER, A5XX_TEX_CLAMP_TO_BORDER };
+	if (d->min_filter > 1 || d->mag_filter > 1 || d->mip_filter > 2 || d->compare > 7) {
+		return 0;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (d->address[i] > 5 || (d->address[i] == 5 && d->border != 0)) {
+			return 0;
+		}
+	}
+	unsigned aniso = util_last_bit(MIN2(d->anisotropy >> 1, 8));
+	unsigned mag = d->mag_filter ? (aniso ? A5XX_TEX_ANISO : A5XX_TEX_LINEAR) : A5XX_TEX_NEAREST;
+	unsigned min = d->min_filter ? (aniso ? A5XX_TEX_ANISO : A5XX_TEX_LINEAR) : A5XX_TEX_NEAREST;
+	s->samp0 = COND(d->mip_filter == 2, A5XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) | A5XX_TEX_SAMP_0_XY_MAG(mag) |
+	    A5XX_TEX_SAMP_0_XY_MIN(min) | A5XX_TEX_SAMP_0_ANISO(aniso) | A5XX_TEX_SAMP_0_WRAP_S(clamp[d->address[0]]) |
+	    A5XX_TEX_SAMP_0_WRAP_T(clamp[d->address[1]]) | A5XX_TEX_SAMP_0_WRAP_R(clamp[d->address[2]]);
+	/* one level only: a LOD clamp just above 0, so that the hardware still tells min from mag */
+	s->samp1 = COND(d->pixel_coord, A5XX_TEX_SAMP_1_UNNORM_COORDS) | A5XX_TEX_SAMP_1_MAX_LOD(0.125f) |
+	    A5XX_TEX_SAMP_1_COMPARE_FUNC(d->compare);
+	s->bound = 1;
+	return 1;
 }
 
 /* a tiny ring: PKT4/PKT7 with their parity bits, as freedreno_pm4.h */
@@ -909,9 +1067,10 @@ const_indirect(struct ring *ring, const struct ir3_shader_variant *v, uint32_t r
 /* One stage's constants: zeros over constlen first (driver params and anything not supplied read 0), then the UBO
  * ranges ir3 pushed (from the bound buffers, or the shader's own constant data), the UBO pointers, the immediates. */
 static int
-stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t code, const struct swc_buf *bufs, unsigned nbufs,
+stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t code, const struct swc_buf *bufs,
     char *err, size_t errlen)
 {
+	const unsigned nbufs = SWC_BUFS;
 	const struct ir3_const_state *cs = ir3_const_state(v);
 	const struct ir3_ubo_analysis_state *state = &cs->ubo_state;
 	if (v->constlen == 0) {
@@ -969,9 +1128,77 @@ stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t cod
 	return 0;
 }
 
+/*
+ * One stage's samplers and textures (Mesa fd5_emit.c emit_textures, fd5_texture.c, MIT). Slots below the highest
+ * used one that the shader does not read are zeros, as Mesa's dummies.
+ */
+static int
+stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_bindings *b, uint64_t zeros, char *err, size_t errlen)
+{
+	uint32_t sb = s->stage == 0 ? SB4_VS_TEX : SB4_FS_TEX;
+	unsigned nt = util_last_bit(s->texs), ns = util_last_bit(s->samps);
+	if (ns) {
+		OUT_PKT7(ring, CP_LOAD_STATE4, 3 + 4 * ns);
+		OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) | CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+		    CP_LOAD_STATE4_0_STATE_BLOCK(sb) | CP_LOAD_STATE4_0_NUM_UNIT(ns));
+		OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER) | CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+		OUT_RING(ring, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+		for (unsigned i = 0; i < ns; i++) {
+			static const struct swc_sampler none;
+			const struct swc_sampler *p = !(s->samps >> i & 1) ? &none : s->inlines >> i & 1 ? &s->inline_samp[i] : &b->samp[i];
+			if (p != &none && !p->bound) {
+				snprintf(err, errlen, "stage %d uses sampler %u, none bound", s->stage, i);
+				return -1;
+			}
+			OUT_RING(ring, p->samp0);
+			OUT_RING(ring, p->samp1);
+			OUT_RING(ring, 0);              /* every border colour is entry 0: transparent black */
+			OUT_RING(ring, 0);
+		}
+	}
+	if (nt) {
+		OUT_PKT7(ring, CP_LOAD_STATE4, 3 + 12 * nt);
+		OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) | CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+		    CP_LOAD_STATE4_0_STATE_BLOCK(sb) | CP_LOAD_STATE4_0_NUM_UNIT(nt));
+		OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) | CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+		OUT_RING(ring, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+		for (unsigned i = 0; i < nt; i++) {
+			const struct swc_texture null = { zeros, 1, 1, 64, 70 };
+			const struct swc_texture *t = (int)i == s->null_tex ? &null : &b->tex[i];
+			const struct texfmt *f = texfmt_of(t->format);
+			if (!(s->texs >> i & 1)) {
+				for (int k = 0; k < 12; k++) {
+					OUT_RING(ring, 0);
+				}
+				continue;
+			}
+			if (!t->gpu || !f || (t->pitch & 63) || (t->gpu & 31)) {
+				snprintf(err, errlen, "stage %d reads texture %u: %s", s->stage, i,
+				    t->gpu ? "its format or layout is not served" : "none bound");
+				return -1;
+			}
+			OUT_RING(ring, A5XX_TEX_CONST_0_FMT(f->tfmt) | COND(f->srgb, A5XX_TEX_CONST_0_SRGB) |
+			    A5XX_TEX_CONST_0_TILE_MODE(TILE5_LINEAR) | A5XX_TEX_CONST_0_SWIZ_X(f->swiz[0]) |
+			    A5XX_TEX_CONST_0_SWIZ_Y(f->swiz[1]) | A5XX_TEX_CONST_0_SWIZ_Z(f->swiz[2]) | A5XX_TEX_CONST_0_SWIZ_W(f->swiz[3]));
+			OUT_RING(ring, A5XX_TEX_CONST_1_WIDTH(t->width) | A5XX_TEX_CONST_1_HEIGHT(t->height));
+			OUT_RING(ring, A5XX_TEX_CONST_2_PITCH(t->pitch) |
+			    A5XX_TEX_CONST_2_TYPE(s->dim[i] == GLSL_SAMPLER_DIM_3D ? A5XX_TEX_3D : A5XX_TEX_2D));
+			OUT_RING(ring, 0);              /* no array, no layers */
+			OUT_RING(ring, (uint32_t)t->gpu);
+			OUT_RING(ring, (uint32_t)(t->gpu >> 32) | A5XX_TEX_CONST_5_DEPTH(1));
+			for (int k = 6; k < 12; k++) {
+				OUT_RING(ring, 0);
+			}
+		}
+	}
+	OUT_PKT4(ring, s->stage == 0 ? REG_A5XX_TPL1_VS_TEX_COUNT : REG_A5XX_TPL1_FS_TEX_COUNT, 1);
+	OUT_RING(ring, nt);
+	return 0;
+}
+
 uint32_t
 swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t vs_code, uint64_t fs_code,
-    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_buf *vbufs, const struct swc_buf *fbufs, unsigned nbufs,
+    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_bindings *vb, const struct swc_bindings *fb, uint64_t zeros,
     uint32_t *out, uint32_t cap, char *err, size_t errlen)
 {
 	if (!vs || !fs || vs->stage != 0 || fs->stage != 1) {
@@ -985,10 +1212,26 @@ swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t
 	s[VS].code = vs_code;
 	s[FS].v = fs->v;
 	s[FS].code = fs_code;
+	if (vs->texs | fs->texs) {
+		/* what an earlier draw rendered may be sampled now: no stale lines in the UCHE (Mesa fd5_cache_flush) */
+		OUT_PKT4(&r, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
+		OUT_RING(&r, 0);
+		OUT_RING(&r, 0);
+		OUT_RING(&r, 0);
+		OUT_RING(&r, 0);
+		OUT_RING(&r, 0x12);
+		OUT_PKT7(&r, CP_WAIT_FOR_IDLE, 0);
+	}
+	if (vs->samps | fs->samps) {
+		OUT_PKT4(&r, REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR_LO, 2);
+		out_addr(&r, zeros, 0);
+	}
 	program_emit(&r, s);
 	if (vertex_bufs(&r, vs->v, attrs, nattrs, err, errlen) ||
-	    stage_consts(&r, vs->v, vs_code, vbufs, nbufs, err, errlen) ||
-	    stage_consts(&r, fs->v, fs_code, fbufs, nbufs, err, errlen)) {
+	    stage_consts(&r, vs->v, vs_code, vb->buf, err, errlen) ||
+	    stage_consts(&r, fs->v, fs_code, fb->buf, err, errlen) ||
+	    stage_textures(&r, vs, vb, zeros, err, errlen) ||
+	    stage_textures(&r, fs, fb, zeros, err, errlen)) {
 		return 0;
 	}
 	if (r.over) {

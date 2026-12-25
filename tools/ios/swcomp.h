@@ -76,16 +76,47 @@ struct swc_buf {                        /* a Metal buffer binding: [[buffer(n)]]
 	uint64_t gpu;                   /* 0: nothing bound */
 	uint32_t size;
 };
+struct swc_texture {                    /* a Metal texture binding: [[texture(n)]]; linear, one level */
+	uint64_t gpu;                   /* 0: nothing bound */
+	uint32_t width, height, pitch;  /* pitch: bytes a row, a multiple of 64 */
+	uint32_t format;                /* MTLPixelFormat */
+};
+struct swc_sampler {                    /* a Metal sampler binding: [[sampler(n)]], swc_sampler_state's words */
+	uint32_t samp0, samp1;
+	uint32_t bound;
+};
+struct swc_sampler_desc {               /* MTLSamplerDescriptor's values */
+	uint32_t min_filter, mag_filter, mip_filter;    /* 0 nearest, 1 linear; mip 0 none, 1 nearest, 2 linear */
+	uint32_t address[3];            /* MTLSamplerAddressMode: s, t, r */
+	uint32_t anisotropy;            /* 1..16 */
+	uint32_t pixel_coord;           /* !normalizedCoordinates */
+	uint32_t compare;               /* MTLCompareFunction */
+	uint32_t border;                /* MTLSamplerBorderColor: only 0, transparent black, is served */
+};
+enum { SWC_BUFS = 31, SWC_TEXS = 16, SWC_SAMPS = 16 };
+struct swc_bindings {                   /* what one stage has bound */
+	struct swc_buf buf[SWC_BUFS];
+	struct swc_texture tex[SWC_TEXS];
+	struct swc_sampler samp[SWC_SAMPS];
+};
+/* bytes a pixel of a MTLPixelFormat the shaders can sample; 0 if not served */
+uint32_t swc_texture_format(uint32_t mtl);
+/* 0 if the descriptor asks for something not served */
+int swc_sampler_state(const struct swc_sampler_desc *d, struct swc_sampler *s);
+/* the texture and sampler slots the optimised shader reads, a bit each */
+void swc_shader_slots(const struct swc_shader *s, uint32_t *texs, uint32_t *samps);
 /* MTLVertexFormat to vfmt/swap/isint; 0 if not served */
 int swc_vertex_format(uint32_t mtl, struct swc_vattr *a);
 /*
  * The draw's shader state as PM4 (Mesa fd5_program_emit, fd5_emit_vertex_bufs,
- * ir3_emit_user_consts / ubos / immediates, MIT): the program, the vertex
- * fetch, both stages' constants. vs_code/fs_code: where swc_shader_code is in
- * GPU memory. Returns the dwords written to out, 0 on error (err says why).
+ * ir3_emit_user_consts / ubos / immediates, emit_textures, MIT): the program,
+ * the vertex fetch, both stages' constants, textures and samplers.
+ * vs_code/fs_code: where swc_shader_code is in GPU memory. zeros: 4 KB of
+ * zeroed GPU memory (the border colours, and Metal's null texture). Returns
+ * the dwords written to out, 0 on error (err says why).
  */
 uint32_t swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t vs_code, uint64_t fs_code,
-    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_buf *vbufs, const struct swc_buf *fbufs, unsigned nbufs,
+    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_bindings *vb, const struct swc_bindings *fb, uint64_t zeros,
     uint32_t *out, uint32_t cap, char *err, size_t errlen);
 #ifdef __cplusplus
 }

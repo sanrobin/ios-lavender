@@ -422,6 +422,17 @@ library(id dev, const char *path)
 	    (id)CFStringCreateWithCString(0, path, 0x08000100), 0);
 }
 
+/* what compiled_draw binds besides the vertices and the matrix (metal_textures); all zero: nothing */
+static struct {
+	const float *vtx;               /* 4 vertices of 8 floats (position, texture coordinate), in place of the green left half */
+	id tex, samp;
+	uint64_t texi, sampi;           /* their fragment indices */
+	id tex2;
+	uint64_t tex2i;
+	const float *texmat;            /* vertex buffer 3: scale xy, offset xy */
+	id render;                      /* first, in the same command buffer: this texture cleared to red */
+} with;
+
 /* green quad over x -1..0, y -1..1 before the matrix, over blue, with two of our functions; pixels in pix; the status, 0: refused */
 static uint64_t
 compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
@@ -437,9 +448,9 @@ compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
 		return 0;
 	}
 	id as = ((id (*)(id, SEL))objc_msgSend)(vd, SEL_("attributes"));
-	for (int k = 0; k < 2; k++) {
-		id a = ((id (*)(id, SEL, uint64_t))objc_msgSend)(as, SEL_("objectAtIndexedSubscript:"), k ? 3 : 0);
-		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setFormat:"), 31);         /* Float4 */
+	for (int k = 0; k < (with.vtx ? 3 : 2); k++) {
+		id a = ((id (*)(id, SEL, uint64_t))objc_msgSend)(as, SEL_("objectAtIndexedSubscript:"), k == 2 ? 1 : k ? 3 : 0);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setFormat:"), k == 2 ? 29 : 31);    /* Float2, Float4 */
 		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setOffset:"), k ? 16 : 0);
 		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setBufferIndex:"), 0);
 	}
@@ -467,6 +478,17 @@ compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
 	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 2);
 	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), blue);
 	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	if (with.render) {
+		MTLClearColor red = { 1, 0, 0, 1 };
+		id rs = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+		id s0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rs, SEL_("colorAttachments")),
+		    SEL_("objectAtIndexedSubscript:"), 0);
+		((void (*)(id, SEL, id))objc_msgSend)(s0, SEL_("setTexture:"), with.render);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(s0, SEL_("setLoadAction:"), 2);
+		((void (*)(id, SEL, MTLClearColor))objc_msgSend)(s0, SEL_("setClearColor:"), red);
+		((void (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rs),
+		    SEL_("endEncoding"));
+	}
 	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
 	static const float vtx[32] = {          /* the left half, green */
 		-1, -1, 0, 1, 0, 1, 0, 1,
@@ -475,8 +497,22 @@ compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
 		0, 1, 0, 1, 0, 1, 0, 1,
 	};
 	((void (*)(id, SEL, id))objc_msgSend)(enc, SEL_("setRenderPipelineState:"), pso);
-	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"),
+	    with.vtx ? with.vtx : vtx, sizeof(vtx), 0);
 	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), matrix, 64, 2);
+	if (with.texmat) {
+		((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), with.texmat, 16, 3);
+	}
+	void (*set)(id, SEL, id, uint64_t) = (void (*)(id, SEL, id, uint64_t))objc_msgSend;
+	if (with.tex) {
+		set(enc, SEL_("setFragmentTexture:atIndex:"), with.tex, with.texi);
+	}
+	if (with.tex2) {
+		set(enc, SEL_("setFragmentTexture:atIndex:"), with.tex2, with.tex2i);
+	}
+	if (with.samp) {
+		set(enc, SEL_("setFragmentSamplerState:atIndex:"), with.samp, with.sampi);
+	}
 	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
 	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
 	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
@@ -538,6 +574,234 @@ static void
 set_const(id v, const void *p, uint64_t type, uint64_t index)
 {
 	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(v, SEL_("setConstantValue:type:atIndex:"), p, type, index);
+}
+
+/* a W x H texture of a pixel format, filled from tightly packed bytes */
+static id
+texture_of(id dev, uint64_t format, uint64_t w, uint64_t h, const void *bytes, uint64_t row)
+{
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), format, w, h, 0);
+	id t = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+	MTLRegion r = { 0, 0, 0, w, h, 1 };
+	((void (*)(id, SEL, MTLRegion, uint64_t, const void *, uint64_t))objc_msgSend)(t, SEL_("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+	    r, 0, bytes, row);
+	return t;
+}
+
+/* MTLSamplerMinMagFilter; MTLSamplerAddressMode for s and t */
+static id
+sampler_of(id dev, uint64_t filter, uint64_t address, int normalized)
+{
+	void (*set)(id, SEL, uint64_t) = (void (*)(id, SEL, uint64_t))objc_msgSend;
+	id s = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLSamplerDescriptor"), SEL_("new"));
+	set(s, SEL_("setMinFilter:"), filter);
+	set(s, SEL_("setMagFilter:"), filter);
+	set(s, SEL_("setSAddressMode:"), address);
+	set(s, SEL_("setTAddressMode:"), address);
+	set(s, SEL_("setNormalizedCoordinates:"), (uint64_t)normalized);
+	return ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newSamplerStateWithDescriptor:"), s);
+}
+
+static uint32_t expect[256 * 256];      /* what check_pixels wants, as BGRA8 words */
+
+/* a full-target draw against expect, each channel within tol */
+static void
+check_pixels(struct sg_device *d, id dev, const char *what, id vf, id ff, int tol)
+{
+	static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	char t[160];
+	uint64_t st = compiled_draw(d, dev, vf, ff, ident);
+	uint32_t ok = 0, bad = 0;
+	int first = -1;
+	for (int i = 0; i < 65536; i++) {
+		int good = 1;
+		for (int k = 0; k < 32; k += 8) {
+			int a = (int)((pix[i] >> k) & 0xff) - (int)((expect[i] >> k) & 0xff);
+			good &= a >= -tol && a <= tol;
+		}
+		ok += (uint32_t)good;
+		bad += !good;
+		if (!good && first < 0) {
+			first = i;
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: %s: st %llu, %u/65536: %s", what, (unsigned long long)st, ok, st == 4 && bad == 0 ? "PASS" : "FAIL");
+	sg_log(d, t);
+	if (first >= 0) {
+		snprintf(t, sizeof(t), "mtldev:   first at %d,%d: %08x, wanted %08x", first & 255, first >> 8, pix[first], expect[first]);
+		sg_log(d, t);
+	}
+}
+
+static void
+quad(float *v, float u0, float v0, float u1, float v1)
+{
+	/* the whole target; the texture's row 0 (v0) at the top, y +1 */
+	const float q[32] = { -1, -1, 0, 1, u0, v1, 0, 1, 1, -1, 0, 1, u1, v1, 0, 1, -1, 1, 0, 1, u0, v0, 0, 1, 1, 1, 0, 1, u1, v0, 0, 1 };
+	for (int i = 0; i < 32; i++) {
+		v[i] = q[i];
+	}
+}
+
+/*
+ * Step ten: textures and samplers of compiled shaders. fs_tex.ll samples
+ * texture 0 through sampler 1 (mode 0), texture 3 through its own repeating
+ * sampler (1), or adds both (2); then QuartzCore's uber pair with an image
+ * (texture function 1: the image as it is).
+ */
+static void
+metal_textures(struct sg_device *d, id dev)
+{
+	const uint64_t UCHAR = 49, BOOL_ = 53;
+	id (*new_)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+	static uint32_t texels[256];
+	static float v[32];
+	char t[160];
+	id e = 0, fs[3], qc = library(dev, "/System/Library/Frameworks/QuartzCore.framework/default.metallib");
+	id vs = function(qc, "std_vert0_lpf"), tl = library(dev, "/private/var/sweet-fs_tex.bc");
+	for (uint8_t m = 0; m < 3; m++) {
+		id c = new_(objc_getClass("MTLFunctionConstantValues"), SEL_("new"));
+		set_const(c, &m, UCHAR, 1);
+		fs[m] = special(tl, "fs_tex", c, &e);
+	}
+	for (uint32_t i = 0; i < 256; i++) {            /* every texel its own colour */
+		uint32_t x = i & 15, y = i >> 4;
+		texels[i] = 0xff000000u | (x * 17) << 16 | (y * 17) << 8 | ((x * 7 + y * 3) & 0xff);
+	}
+	with.vtx = v;
+
+	id nearest = sampler_of(dev, 0, 0, 1), bgra = texture_of(dev, 80, 16, 16, texels, 64);
+	quad(v, 0, 0, 1, 1);
+	with.tex = bgra;
+	with.samp = nearest;
+	with.sampi = 1;
+	for (int i = 0; i < 65536; i++) {
+		expect[i] = texels[(i >> 12) * 16 + ((i & 255) >> 4)];
+	}
+	check_pixels(d, dev, "texture, nearest", vs, fs[0], 0);
+
+	with.samp = sampler_of(dev, 0, 0, 0);
+	quad(v, 0, 0, 16, 16);
+	check_pixels(d, dev, "texture, pixel coordinates", vs, fs[0], 0);
+
+	with.samp = sampler_of(dev, 0, 4, 1);           /* clamp to zero */
+	quad(v, -0.5f, -0.5f, 1.5f, 1.5f);
+	for (int i = 0; i < 65536; i++) {
+		int x = i & 255, y = i >> 8;
+		expect[i] = x < 64 || x >= 192 || y < 64 || y >= 192 ? 0 : texels[((y - 64) >> 3) * 16 + ((x - 64) >> 3)];
+	}
+	check_pixels(d, dev, "texture, clamp to zero", vs, fs[0], 0);
+
+	with.samp = sampler_of(dev, 1, 0, 1);           /* linear: black to white across, edges clamped */
+	static const uint32_t two[2] = { 0xff000000u, 0xffffffffu };
+	with.tex = texture_of(dev, 80, 2, 1, two, 8);
+	quad(v, 0, 0, 1, 1);
+	for (int i = 0; i < 65536; i++) {
+		int x = i & 255, g = x < 64 ? 0 : x >= 192 ? 255 : ((2 * (x - 64) + 1) * 255 + 128) / 256;
+		expect[i] = 0xff000000u | (uint32_t)g * 0x010101u;
+	}
+	check_pixels(d, dev, "texture, linear", vs, fs[0], 2);
+
+	/* one texel of other formats, through the nearest sampler */
+	static const struct { const char *n; uint32_t mtl; uint8_t b[8]; int len; uint32_t want; } f[] = {
+		{ "A8", 1, { 0x80 }, 1, 0x80000000u }, { "R8", 10, { 0x80 }, 1, 0xff800000u },
+		{ "RG8", 30, { 0x40, 0x80 }, 2, 0xff408000u }, { "RGBA8", 70, { 0x10, 0x20, 0x30, 0x40 }, 4, 0x40102030u },
+		{ "RGBA8 sRGB", 71, { 0x80, 0xff, 0, 0x80 }, 4, 0x8037ff00u }, { "RGB10A2", 90, { 0xff, 0x03, 0x08, 0xc0 }, 4, 0xffff8000u },
+		{ "RGBA16F", 115, { 0, 0x34, 0, 0x38, 0, 0x3a, 0, 0x3c }, 8, 0xff4080bfu },
+	};
+	with.samp = nearest;
+	for (unsigned k = 0; k < sizeof(f) / sizeof(f[0]); k++) {
+		with.tex = texture_of(dev, f[k].mtl, 1, 1, f[k].b, 8);
+		for (int i = 0; i < 65536; i++) {
+			expect[i] = f[k].want;
+		}
+		snprintf(t, sizeof(t), "texture, %s", f[k].n);
+		check_pixels(d, dev, t, vs, fs[0], 1);
+	}
+
+	/* texture 3 with the shader's own sampler, twice across: it repeats */
+	with.tex = with.samp = 0;
+	with.tex2 = bgra;
+	with.tex2i = 3;
+	quad(v, 0, 0, 2, 2);
+	for (int i = 0; i < 65536; i++) {
+		expect[i] = texels[((i >> 11) & 15) * 16 + (((i & 255) >> 3) & 15)];
+	}
+	check_pixels(d, dev, "texture 3, constexpr sampler", vs, fs[1], 0);
+
+	/* both */
+	static const uint32_t half = 0x40002040u;
+	with.tex = texture_of(dev, 80, 1, 1, &half, 4);
+	with.samp = nearest;
+	for (int i = 0; i < 65536; i++) {
+		uint32_t a = expect[i], g = ((a >> 8) & 0xff) + 0x20, b = (a & 0xff) + 0x40;
+		expect[i] = 0xff000000u | (a & 0xff0000u) | (g > 255 ? 255 : g) << 8 | (b > 255 ? 255 : b);
+	}
+	check_pixels(d, dev, "two textures", vs, fs[2], 1);
+
+	/* drawn into by the pass before, in the same command buffer: green from the CPU, then cleared to red */
+	static uint32_t green[4096];
+	for (int i = 0; i < 4096; i++) {
+		green[i] = 0xff00ff00u;
+	}
+	with.tex2 = 0;
+	with.tex = texture_of(dev, 80, 64, 64, green, 256);
+	for (int i = 0; i < 65536; i++) {
+		expect[i] = 0xff00ff00u;
+	}
+	check_pixels(d, dev, "texture, before it is rendered to", vs, fs[0], 0);
+	with.render = with.tex;
+	for (int i = 0; i < 65536; i++) {
+		expect[i] = 0xffff0000u;
+	}
+	check_pixels(d, dev, "texture, rendered to just before", vs, fs[0], 0);
+	with.render = 0;
+
+	/* the uber pair: image 0A at texture 3, sampler 0; the middle half of it by the texture matrix */
+	static const uint8_t off[64], one = 1;
+	static const float middle[4] = { 0.5f, 0.5f, 0.25f, 0.25f };
+	struct { uint64_t location, length; } r = { 8, 21 };
+	id u = new_(objc_getClass("MTLFunctionConstantValues"), SEL_("new"));
+	set_const(u, off, BOOL_, 0);
+	set_const(u, off, UCHAR, 3);
+	set_const(u, off, BOOL_, 4);
+	set_const(u, off, BOOL_, 5);
+	set_const(u, off, UCHAR, 6);
+	((void (*)(id, SEL, const void *, uint64_t, __typeof__(r)))objc_msgSend)(u, SEL_("setConstantValues:type:withRange:"), off, BOOL_, r);
+	set_const(u, &one, BOOL_, 16);          /* fc_has_image_0A */
+	set_const(u, &one, UCHAR, 29);          /* fc_texture_function */
+	set_const(u, &one, UCHAR, 30);          /* fc_blend_function */
+	set_const(u, &one, UCHAR, 33);          /* fc_image_count */
+	set_const(u, off, UCHAR, 46);           /* fc_image_function0 */
+	set_const(u, off, UCHAR, 48);           /* fc_coord_function0 */
+	set_const(u, &one, UCHAR, 50);          /* fc_plane_count0 */
+	set_const(u, &one, UCHAR, 52);          /* fc_texcoord_count0 */
+	set_const(u, off, UCHAR, 53);
+	set_const(u, off, UCHAR, 62);           /* fc_filter0 */
+	with.tex = bgra;
+	with.texi = 3;
+	with.sampi = 0;
+	with.texmat = middle;
+	quad(v, 0, 0, 1, 1);
+	for (int i = 0; i < 65536; i++) {
+		expect[i] = texels[(4 + (i >> 13)) * 16 + 4 + ((i & 255) >> 5)];
+	}
+	check_pixels(d, dev, "uber pair, image", special(qc, "fixed_vert_lpf_spc", u, &e), special(qc, "fixed_frag_lph_cpf", u, &e), 1);
+
+	/* nothing bound where the shader reads: refused, not drawn */
+	with.texmat = 0;
+	with.texi = 0;
+	with.sampi = 1;
+	with.tex = 0;
+	uint64_t a = compiled_draw(d, dev, vs, fs[0], v);
+	with.tex = bgra;
+	with.samp = 0;
+	uint64_t b = compiled_draw(d, dev, vs, fs[0], v);
+	snprintf(t, sizeof(t), "mtldev: no texture st %llu, no sampler st %llu: %s", (unsigned long long)a, (unsigned long long)b,
+	    a != 4 && b != 4 ? "PASS" : "FAIL");
+	sg_log(d, t);
+	__builtin_memset(&with, 0, sizeof(with));
 }
 
 /*
@@ -918,6 +1182,7 @@ main(void)
 		if (want_air) {
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");
 			metal_compiled(&d, dev);
+			metal_textures(&d, dev);
 		}
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */
