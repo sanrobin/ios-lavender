@@ -162,7 +162,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		typhoon_prepare_for_wfi();
  #endif
 +#if defined(SWEET)
-+		uint32_t how = sweet_idle_now(cpu_data_ptr->cpu_id);
++		uint32_t how = sweet_idle_now(cpu_data_ptr->cpu_number);
 +		if (how) {
 +			uint64_t t0 = mach_absolute_time();
 +			__builtin_arm_dsb(DSB_SY);
@@ -171,8 +171,8 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +			} else {
 +				__builtin_arm_wfi();
 +			}
-+			sweet_idle_n[cpu_data_ptr->cpu_id]++;
-+			sweet_idle_ticks[cpu_data_ptr->cpu_id] += mach_absolute_time() - t0;
++			sweet_idle_n[cpu_data_ptr->cpu_number]++;
++			sweet_idle_ticks[cpu_data_ptr->cpu_number] += mach_absolute_time() - t0;
 +		}
 +#else
  		__builtin_arm_dsb(DSB_SY);
