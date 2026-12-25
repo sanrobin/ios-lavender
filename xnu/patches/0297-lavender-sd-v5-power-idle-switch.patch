@@ -1,0 +1,187 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0297: SD host v5 power registers; idle sleep switched at run time
+
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -158,10 +158,11 @@
+ #define R_ADMA_ERR      0x54
+ 
+ /* msm v5 power-IRQ handshake (Linux sdhci-msm: sdhci_msm_v5_offset) */
+-#define R_PWR_STATUS    0xdc
+-#define R_PWR_MASK      0xe0
+-#define R_PWR_CLEAR     0xe4
+-#define R_PWR_CTL       0xe8
++/* 0297: "qcom,sdhci-msm-v5" (no MCI block): Linux sdhci_msm_v5_offset. 0xdc.. was the old layout */
++#define R_PWR_STATUS    0x240
++#define R_PWR_MASK      0x244
++#define R_PWR_CLEAR     0x248
++#define R_PWR_CTL       0x24c
+ 
+ #define PS_CMD_INHIBIT  (1u << 0)
+ #define PS_DAT_INHIBIT  (1u << 1)
+@@ -212,7 +213,7 @@
+  * drive 0. Pull 2 bits (0 none, 3 up), drive 3 bits (mA / 2 - 1).
+  */
+ #define TLMM_SDC_PA     0x0399a000u
+-#define R_VENDOR_SPEC   0x10c
++#define R_VENDOR_SPEC   0x20c
+ 
+ /* SPMI arbiter v3 (probe 2-4): apid table at core+0x800, observer channels */
+ #define SPMI_CORE_PA    0x0800f000u
+@@ -229,6 +230,7 @@
+ 	uint64_t dma_pa;
+ };
+ 
++static volatile uint32_t *sd_gcc;       /* 0297: GCC SDCC2 page, for the failure report */
+ static struct sdhc_host emmc_host = { .name = "eMMC" };
+ static struct sdhc_host sd_host = { .name = "SD", .is_sd = true };
+ static struct sdhc_host *sh = &emmc_host;       /* host of the command in flight */
+@@ -284,6 +286,10 @@
+ 		uint32_t st = rd(R_PWR_STATUS);
+ 		if (st) {
+ 			wr(R_PWR_CLEAR, st);
++			for (int i = 0; i < 10 && (rd(R_PWR_STATUS) & st); i++) {       /* Linux: a clear can get lost */
++				spin_us(10);
++				wr(R_PWR_CLEAR, st);
++			}
+ 			uint32_t ack = ((st & 0x3) ? 0x1 : 0) | ((st & 0xc) ? 0x4 : 0);
+ 			wr(R_PWR_CTL, ack);
+ 			seen |= st;
+@@ -299,6 +305,11 @@
+ 	    "ctrl2 0x%08x adma_err 0x%08x host 0x%08x clk 0x%08x\n", sh->name,
+ 	    rd(R_BLKSZ), rd(R_XFER), rd(R_PRESENT), rd(R_INTSTAT),
+ 	    rd(R_CTRL2), rd(R_ADMA_ERR), rd(R_HOSTCTL), rd(R_CLKCTL));
++	if (sh->is_sd && sd_gcc) {      /* 0297 */
++		printf("SWEET SDHC: SD pwr irq 0x%x ctl 0x%x vendor 0x%08x; gcc bcr 0x%x apps 0x%08x ahb 0x%08x rcg 0x%08x 0x%08x m %x n %x d %x\n",
++		    rd(R_PWR_STATUS), rd(R_PWR_CTL), rd(R_VENDOR_SPEC), sd_gcc[0], sd_gcc[G_APPS_CBCR / 4], sd_gcc[G_AHB_CBCR / 4],
++		    sd_gcc[G_RCG_CMD / 4], sd_gcc[G_RCG_CFG / 4], sd_gcc[G_RCG_M / 4], sd_gcc[G_RCG_N / 4], sd_gcc[G_RCG_D / 4]);
++	}
+ 	/* software reset of the CMD and DAT lines only: card state is kept */
+ 	wr(R_CLKCTL, rd(R_CLKCTL) | (0x6u << 24));
+ 	uint64_t end = deadline_ms(CMD_TIMEOUT_MS);
+@@ -754,6 +765,7 @@
+ 		return ENOMEM;
+ 	}
+ 	volatile uint32_t *g = (volatile uint32_t *)gcc;
++	sd_gcc = g;
+ 
+ 	if (!sd_rails_on()) {
+ 		printf("SWEET SDHC: SD rails are not both on: not touching the SD host\n");
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -54,6 +54,9 @@
+ int sweet_gpu_present_fit(uint64_t src_pa, uint32_t spitch, uint32_t sw, uint32_t sh, uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h);   /* 0281 */
+ extern void IOSleep(unsigned int milliseconds);
+ extern void IODelay(unsigned int microseconds);
++extern uint32_t sweet_idle_mode;        /* 0297: osfmk/arm64/cpu.c */
++extern volatile uint32_t sweet_idle_cpus;
++extern volatile uint64_t sweet_idle_until, sweet_idle_n[8], sweet_idle_ticks[8];
+ extern kern_return_t thread_terminate(thread_t thread);
+ 
+ #define GCC_PA          0x00100000u
+@@ -2570,6 +2573,39 @@
+ 		gpu_blit(out, n, 0);
+ 	} else if (strcmp(c, "gpu blitfb") == 0 && g.started) {
+ 		gpu_blit(out, n, 1);
++	} else if (strncmp(c, "gpu idle", 8) == 0) {   /* 0297: "gpu idle [MODE SECONDS [CPUMASK]]", all decimal */
++		uint32_t v[3] = { 0, 0, 0xff }, k = 0;
++		const char *q = c + 8;
++		while (k < 3) {
++			while (*q == ' ') {
++				q++;
++			}
++			if (*q < '0' || *q > '9') {
++				break;
++			}
++			for (v[k] = 0; *q >= '0' && *q <= '9'; q++) {
++				v[k] = v[k] * 10 + (uint32_t)(*q - '0');
++			}
++			k++;
++		}
++		if (k >= 2 && v[0] <= 2) {
++			uint64_t len = 0;
++			if (v[1]) {
++				nanoseconds_to_absolutetime((uint64_t)v[1] * NSEC_PER_SEC, &len);
++			}
++			sweet_idle_mode = 0;
++			sweet_idle_cpus = v[2];
++			sweet_idle_until = v[1] ? mach_absolute_time() + len : 0;
++			sweet_idle_mode = v[0];
++		}
++		uint64_t ms[4];
++		for (int i = 0; i < 4; i++) {
++			absolutetime_to_nanoseconds(sweet_idle_ticks[i], &ms[i]);
++			ms[i] /= 1000000;
++		}
++		snprintf(out, n, "idle mode %u cpus 0x%x%s cntkctl 0x%llx: slept n/ms %llu/%llu %llu/%llu %llu/%llu %llu/%llu", sweet_idle_mode,
++		    sweet_idle_cpus, sweet_idle_until ? (mach_absolute_time() > sweet_idle_until ? " (over)" : " (timed)") : "",
++		    __builtin_arm_rsr64("CNTKCTL_EL1"), sweet_idle_n[0], ms[0], sweet_idle_n[1], ms[1], sweet_idle_n[2], ms[2], sweet_idle_n[3], ms[3]);
+ 	} else if (strncmp(c, "gpu clock ", 10) == 0) {
+ 		uint32_t mhz = 0;
+ 		for (const char *q = c + 10; *q >= '0' && *q <= '9'; q++) {
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -120,6 +120,32 @@
+ //  1 : normal
+ //  2 : overhead simulation (delay & flags)
+ TUNABLE(unsigned int, wfi, "wfi", 1);
++#if defined(SWEET)
++/*
++ * 0297: what an idle core does: 0 returns at once and looks again (as wfi=0),
++ * 1 WFI, 2 WFE (only with the timer's event stream on: a masked interrupt does
++ * not end a WFE). Boot-arg sweetidle, or "gpu idle MODE SECONDS CPUMASK" at
++ * run time; after sweet_idle_until the core falls back to 0.
++ */
++TUNABLE_WRITEABLE(uint32_t, sweet_idle_mode, "sweetidle", 0);
++volatile uint32_t sweet_idle_cpus = 0xffu;
++volatile uint64_t sweet_idle_until;     /* 0: no limit */
++volatile uint64_t sweet_idle_n[8], sweet_idle_ticks[8];
++
++static uint32_t
++sweet_idle_now(int cpu)
++{
++	uint32_t mode = *(volatile uint32_t *)&sweet_idle_mode;
++	uint64_t until = sweet_idle_until;
++	if (cpu > 7 || !(sweet_idle_cpus & (1u << cpu)) || (until && mach_absolute_time() > until)) {
++		return 0;
++	}
++	if (mode == 2 && !(__builtin_arm_rsr64("CNTKCTL_EL1") & (1u << 2))) {
++		return 0;
++	}
++	return mode;
++}
++#endif
+ #if DEVELOPMENT || DEBUG
+ 
+ // wfi_flags
+@@ -620,12 +646,27 @@
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_prepare_for_wfi();
+ #endif
++#if defined(SWEET)
++		uint32_t how = sweet_idle_now(cpu_data_ptr->cpu_id);
++		if (how) {
++			uint64_t t0 = mach_absolute_time();
++			__builtin_arm_dsb(DSB_SY);
++			if (how == 2) {
++				__builtin_arm_wfe();
++			} else {
++				__builtin_arm_wfi();
++			}
++			sweet_idle_n[cpu_data_ptr->cpu_id]++;
++			sweet_idle_ticks[cpu_data_ptr->cpu_id] += mach_absolute_time() - t0;
++		}
++#else
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
+ 		__builtin_arm_wfi();
+ #endif
++#endif /* SWEET */
+ 
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
