@@ -1,0 +1,119 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0296: the microSD card gets more than one chance (start, reads, writes)
+
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -425,19 +425,50 @@
+ 	return 0;
+ }
+ 
++/*
++ * 0296: a transfer that failed is tried again (whole blocks at a fixed place:
++ * the same result). First the card's state: one still sending or receiving
++ * data is stopped, and CMD13 clears its error bits.
++ */
++#define SDHC_TRIES      4u
++static uint32_t sdhc_again;             /* retries since boot */
++
++static void
++sdhc_settle(const char *what, uint64_t lba, int e, uint32_t bits, uint32_t try)
++{
++	uint32_t st = 0, err = 0, resp;
++	int se = sdhc_cmd(13, sh->rca << 16, R1, NULL, 0, &st, &err);
++	uint32_t state = (st >> 9) & 0xf;
++	if (se || state == 5 || state == 6) {   /* data, rcv */
++		(void)sdhc_cmd(12, 0, R1B, NULL, 0, &resp, &err);
++		(void)sdhc_cmd(13, sh->rca << 16, R1, NULL, 0, &resp, &err);
++	}
++	uint64_t end = deadline_ms(500);
++	while (sdhc_cmd(13, sh->rca << 16, R1, NULL, 0, &resp, &err) == 0 && ((resp >> 9) & 0xf) == 7 &&        /* prg */
++	    mach_absolute_time() < end) {
++	}
++	printf("SWEET SDHC: %s %s lba 0x%llx failed %d (bits 0x%08x), card state %u: try %u, %u retries since boot\n",
++	    sh->name, what, lba, e, bits, state, try + 1, ++sdhc_again);
++}
++
+ static int
+ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+ {
+-	uint32_t resp, err;
++	uint32_t resp, err, try = 0;
+ 	/* SDSC cards address bytes, SDHC/SDXC and eMMC > 2 GB address sectors */
+ 	while (blocks) {
+ 		uint32_t n = MIN(blocks, MAX_BLOCKS);
+ 		int e = sdhc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, R1, buf, n, &resp, &err);
++		if (e && e != EINVAL && ++try < SDHC_TRIES) {
++			sdhc_settle("read", lba, e, err, try);
++			continue;
++		}
+ 		if (e) {
+ 			printf("SWEET SDHC: %s read lba 0x%llx n %u failed %d (bits 0x%08x)\n",
+ 			    sh->name, lba, n, e, err);
+ 			return e;
+ 		}
++		try = 0;
+ 		lba += n;
+ 		blocks -= n;
+ 		buf += n * BLK;
+@@ -449,7 +480,7 @@
+ static int
+ sdhc_write(uint64_t lba, uint32_t blocks, const uint8_t *buf)
+ {
+-	uint32_t resp, err;
++	uint32_t resp, err, try = 0;
+ 	if (!sh->is_sd) {
+ 		panic("SWEET SDHC: write to %s refused", sh->name);
+ 	}
+@@ -478,11 +509,16 @@
+ 				err = st;
+ 			}
+ 		}
++		if (e && e != EINVAL && ++try < SDHC_TRIES) {
++			sdhc_settle("write", lba, e, err, try);
++			continue;
++		}
+ 		if (e) {
+ 			printf("SWEET SDHC: %s write lba 0x%llx n %u failed %d (bits 0x%08x)\n",
+ 			    sh->name, lba, n, e, err);
+ 			return e;
+ 		}
++		try = 0;
+ 		lba += n;
+ 		blocks -= n;
+ 		buf += n * BLK;
+@@ -710,7 +746,7 @@
+ }
+ 
+ static int
+-sd_init(void)
++sd_init_once(void)
+ {
+ 	uint32_t resp, err;
+ 	vm_offset_t gcc = ml_io_map(GCC_SDCC2_PA, 0x1000);
+@@ -863,6 +899,25 @@
+ 	if (!(ocr & 0x40000000u)) {
+ 		printf("SWEET SDHC: SDSC (byte-addressed) cards are not supported\n");
+ 		return ENOTSUP;
++	}
++	return e;
++}
++
++/* 0296: boot 384 ended in a panic (no root) because one ACMD41 got no answer in 100 ms */
++static int
++sd_init(void)
++{
++	int e = 0;
++	for (uint32_t i = 1; i <= 6; i++) {
++		e = sd_init_once();
++		if (e == 0 || e == ENOMEM || e == ENOTSUP) {
++			if (i > 1) {
++				printf("SWEET SDHC: SD card start: %d at try %u\n", e, i);
++			}
++			break;
++		}
++		printf("SWEET SDHC: SD card start failed %d, try %u of 6\n", e, i);
++		spin_ms(100 * i);
+ 	}
+ 	return e;
+ }
