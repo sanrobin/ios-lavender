@@ -675,6 +675,100 @@ draw:
 	}
 }
 
+/*
+ * Copies (Mesa fd5_blitter.c, MIT; the register values the kernel's "gpu
+ * blit" proved on boot 200). The unit takes addresses and pitches in 64s and
+ * 16384 pixels at most: an odd start is an x offset into the 64 bytes it lies
+ * in, wide rows go in columns, and rows whose pitch is no multiple of 64 one
+ * by one. Pixels are plain bytes, or 32-bit words when everything allows.
+ */
+static void
+blit_rect(struct sg_cmdbuf *cb, uint32_t unit, uint64_t src, uint32_t sp, uint64_t dst, uint32_t dp, uint32_t w, uint32_t h)
+{
+	const uint32_t fmt = unit == 4 ? 48 : 3;                /* RB5_R8G8B8A8_UNORM, RB5_R8_UNORM (TFMT5 has the same numbers) */
+	const uint32_t sx = (uint32_t)(src & 63) / unit, dx = (uint32_t)(dst & 63) / unit;
+	src &= ~63ull;
+	dst &= ~63ull;
+	pkt7(cb, 0x6c, 1); put(cb, 5);                          /* CP_SET_RENDER_MODE BLIT2D */
+	pkt4(cb, 0x2107, 9); put(cb, fmt); put64(cb, src); put(cb, sp >> 6 | 2u << 16);         /* RB_2D_SRC_INFO.. */
+	for (int i = 0; i < 5; i++) {
+		put(cb, 0);
+	}
+	reg1(cb, 0x2181, fmt);                                  /* GRAS_2D_SRC_INFO */
+	pkt4(cb, 0x2110, 9); put(cb, fmt); put64(cb, dst); put(cb, dp >> 6 | 2u << 16);         /* RB_2D_DST_INFO.. */
+	for (int i = 0; i < 5; i++) {
+		put(cb, 0);
+	}
+	reg1(cb, 0x2182, fmt);                                  /* GRAS_2D_DST_INFO */
+	pkt4(cb, 0x2000, 5); put(cb, fmt); put(cb, (sx + w) | h << 15); put64(cb, src); put(cb, (sp >> 6) << 9);  /* TPL1_A2D_SRC_* */
+	reg1(cb, 0x2040, fmt << 3);                             /* SP_A2D_OUTPUT_INFO */
+	pkt7(cb, 0x2c, 5); put(cb, 3);                          /* CP_BLIT SCALE (1:1) */
+	put(cb, sx); put(cb, (sx + w - 1) | (h - 1) << 16);
+	put(cb, dx); put(cb, (dx + w - 1) | (h - 1) << 16);
+	pkt7(cb, 0x6c, 1); put(cb, 8);                          /* CP_SET_RENDER_MODE END2D */
+}
+
+void
+sg_copy(struct sg_cmdbuf *cb, const struct sg_buffer *s, uint64_t so, uint64_t sp, uint32_t show,
+    const struct sg_buffer *d, uint64_t dof, uint64_t dp, uint32_t dhow, uint64_t w, uint64_t h)
+{
+	if (w == 0 || h == 0) {
+		return;
+	}
+	if (h == 1) {
+		sp = dp = (w + 63) & ~63ull;
+	}
+	/* sizes first, so that nothing below can wrap */
+	if (w > s->size || w > d->size || h > s->size || h > d->size || sp < w || dp < w || sp > s->size + 63 || dp > d->size + 63 ||
+	    so > s->size || dof > d->size || so + (h - 1) * sp + w > s->size || dof + (h - 1) * dp + w > d->size) {
+		cb->err = 1;
+		return;
+	}
+	const uint32_t unit = ((so | dof | w | (h > 1 ? sp | dp : 0)) & 3) ? 1 : 4;
+	const uint64_t cols = 0x3fc0ull * unit;
+	const int whole = h == 1 || (!(sp & 63) && !(dp & 63) && sp < 0x400000 && dp < 0x400000);
+	const uint64_t rows = h == 1 ? 1 : whole ? 0x3fc0 : 1;
+	const uint64_t n = ((w + cols - 1) / cols) * ((h + rows - 1) / rows);
+	if (n > cb->cap || !room(cb, (uint32_t)n * 52 + 64)) {
+		cb->err = 1;
+		return;
+	}
+	sg_use(cb, s, SG_READ | show);
+	sg_use(cb, d, SG_WRITE | dhow);
+	if (cb->draws++ == 0) {
+		pkt7(cb, CP_EVENT_WRITE, 1); put(cb, 0x19);     /* PC_CCU_INVALIDATE_COLOR */
+	} else {
+		ccu_flush(cb);
+	}
+	reg1(cb, 0xe3b0, 1);                                    /* PC_POWER_CNTL */
+	reg1(cb, 0xe4f0, 1);                                    /* VFD_POWER_CNTL */
+	sg_barrier(cb);                                         /* the source may be what the GPU has just written */
+	reg1(cb, 0x0cc7, 64u << 21);                            /* RB_CCU_CNTL: bypass */
+	reg1(cb, 0xe140, 1u << 17);                             /* RB_CNTL: BYPASS */
+	reg1(cb, 0xe141, 8);                                    /* RB_RENDER_CNTL */
+	reg1(cb, 0x2100, 0x86000000u);                          /* RB_2D_BLIT_CNTL */
+	reg1(cb, 0x2180, 0x86000000u);                          /* GRAS_2D_BLIT_CNTL */
+	reg1(cb, 0x2184, 9);
+	reg1(cb, 0x0cc6, 1u << 1);                              /* RB_MODE_CNTL */
+	reg1(cb, 0x0ec2, 0xc);                                  /* SP_MODE_CNTL */
+	reg1(cb, 0x0f02, 0x2c4);                                /* TPL1_MODE_CNTL */
+	reg1(cb, 0x0e06, 2);                                    /* HLSQ_MODE_CNTL */
+	reg1(cb, 0xe000, 0x181);                                /* GRAS_CL_CNTL */
+	for (uint64_t y = 0; y < h; y += rows) {
+		const uint64_t nh = h - y < rows ? h - y : rows;
+		for (uint64_t x = 0; x < w; x += cols) {
+			const uint64_t nw = w - x < cols ? w - x : cols;
+			const uint64_t a = s->gpu + so + y * sp + x, b = d->gpu + dof + y * dp + x;
+			/* one row: only the pitch's being enough matters */
+			const uint64_t pa = whole && h > 1 ? sp : (((a & 63) + nw + 63) & ~63ull);
+			const uint64_t pb = whole && h > 1 ? dp : (((b & 63) + nw + 63) & ~63ull);
+			blit_rect(cb, unit, a, (uint32_t)pa, b, (uint32_t)pb, (uint32_t)(nw / unit), (uint32_t)nh);
+		}
+	}
+	ccu_flush(cb);
+	pkt7(cb, CP_EVENT_WRITE, 1); put(cb, CACHE_INVALIDATE);
+}
+
 int
 sg_commit(struct sg_cmdbuf *cb)
 {

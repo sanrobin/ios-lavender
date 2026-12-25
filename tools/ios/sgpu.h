@@ -156,6 +156,12 @@ uint32_t sg_blend_control(uint32_t srgb, uint32_t drgb, uint32_t oprgb, uint32_t
 void sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
     uint32_t first, uint32_t count, uint32_t prim);
+/*
+ * h rows of w bytes from one buffer to another with the 2D unit; any offsets and row lengths. how: SG_UNCHANGED or 0.
+ * Complete when it returns to the stream: what follows sees the copy.
+ */
+void sg_copy(struct sg_cmdbuf *cb, const struct sg_buffer *s, uint64_t so, uint64_t sp, uint32_t show,
+    const struct sg_buffer *d, uint64_t dof, uint64_t dp, uint32_t dhow, uint64_t w, uint64_t h);
 int  sg_commit(struct sg_cmdbuf *cb);
 /* waits for the fence, then has the kernel hand each written buffer to the CPU */
 int  sg_wait(struct sg_cmdbuf *cb, uint64_t timeout_ns);

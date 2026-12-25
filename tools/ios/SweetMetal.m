@@ -969,6 +969,12 @@ make(Class c)
 + (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc;
 @end
 
+@interface SweetMetalBlitEncoder : SweetObject {
+@public
+	SweetMetalCommandBuffer *owner;
+}
+@end
+
 @implementation SweetMetalCommandQueue
 - (id)commandBuffer
 {
@@ -1021,6 +1027,17 @@ make(Class c)
 }
 - (void)enqueue
 {
+}
+- (id)blitCommandEncoder
+{
+	SweetMetalBlitEncoder *e = make([SweetMetalBlitEncoder class]);
+	e->owner = [self retain];
+	return [e autorelease];
+}
+- (id)blitCommandEncoderWithDescriptor:(id)d
+{
+	(void)d;                /* only counter samples */
+	return [self blitCommandEncoder];
 }
 - (void)commit
 {
@@ -1191,6 +1208,184 @@ target_of(SweetMetalTexture *t)
 	sg_target_format(t->format, &g);
 	return g;
 }
+
+/*
+ * MTLBlitCommandEncoder over sg_copy. Textures have one level and no array
+ * slices here, a 3D one's planes come through the origin's z.
+ */
+@implementation SweetMetalBlitEncoder
+- (void)dealloc
+{
+	[owner release];
+	[super dealloc];
+}
+- (void)refuse:(const char *)why
+{
+	char t[120];
+	snprintf(t, sizeof(t), "SweetMetal: copy refused: %s", why);
+	say(t);
+	owner->ok = lenient;
+}
+/* the copy itself; an impossible one spoils only itself in the window server */
+- (void)from:(const struct sg_buffer *)s at:(uint64_t)so row:(uint64_t)sp how:(uint32_t)show
+    to:(const struct sg_buffer *)d at:(uint64_t)dof row:(uint64_t)dp how:(uint32_t)dhow width:(uint64_t)w height:(uint64_t)h
+{
+	int before = owner->cb.err;
+	sg_copy(&owner->cb, s, so, sp, show, d, dof, dp, dhow, w, h);
+	if (owner->cb.err && !before) {
+		if (lenient) {
+			owner->cb.err = 0;
+		}
+		[self refuse:"out of bounds, or too many rows for a command buffer"];
+	}
+}
+static int
+in_texture(SweetMetalTexture *t, MTLOrigin o, MTLSize n, uint64_t slice, uint64_t level)
+{
+	uint64_t z = t->depth ? t->depth : 1;
+	return !slice && !level && o.x <= t->width && n.width <= t->width - o.x && o.y <= t->height && n.height <= t->height - o.y &&
+	       o.z <= z && n.depth <= z - o.z;
+}
+static uint64_t
+texture_at(SweetMetalTexture *t, MTLOrigin o, uint64_t z)
+{
+	return t->base + (o.z + z) * t->layer + o.y * t->pitch + o.x * t->cpp;
+}
+static int
+ours(id t)
+{
+	return t && object_getClass(t) == (Class)[SweetMetalTexture class];
+}
+- (void)copyFromTexture:(id)s sourceSlice:(uint64_t)ss sourceLevel:(uint64_t)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)n
+    toTexture:(id)d destinationSlice:(uint64_t)ds destinationLevel:(uint64_t)dl destinationOrigin:(MTLOrigin)dof
+{
+	SweetMetalTexture *a = s, *b = d;
+	if (!ours(s) || !ours(d) || a->cpp != b->cpp || !in_texture(a, so, n, ss, sl) || !in_texture(b, dof, n, ds, dl)) {
+		[self refuse:"texture to texture"];
+		return;
+	}
+	keep(owner, s);
+	keep(owner, d);
+	uint32_t ha = how_of(a), hb = how_of(b);
+	for (uint64_t z = 0; z < n.depth; z++) {
+		[self from:&a->b at:texture_at(a, so, z) row:a->pitch how:ha to:&b->b at:texture_at(b, dof, z) row:b->pitch how:hb
+		    width:n.width * a->cpp height:n.height];
+	}
+}
+- (void)copyFromTexture:(id)s sourceSlice:(uint64_t)ss sourceLevel:(uint64_t)sl toTexture:(id)d destinationSlice:(uint64_t)ds
+    destinationLevel:(uint64_t)dl sliceCount:(uint64_t)nslices levelCount:(uint64_t)nlevels
+{
+	if (nslices != 1 || nlevels != 1 || !ours(s)) {
+		[self refuse:"slices or levels"];
+		return;
+	}
+	SweetMetalTexture *a = s;
+	const MTLOrigin o = { 0, 0, 0 };
+	const MTLSize n = { a->width, a->height, a->depth ? a->depth : 1 };
+	[self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:n toTexture:d destinationSlice:ds
+	    destinationLevel:dl destinationOrigin:o];
+}
+- (void)copyFromTexture:(id)s toTexture:(id)d
+{
+	[self copyFromTexture:s sourceSlice:0 sourceLevel:0 toTexture:d destinationSlice:0 destinationLevel:0 sliceCount:1 levelCount:1];
+}
+- (void)copyFromBuffer:(id)s sourceOffset:(uint64_t)so sourceBytesPerRow:(uint64_t)bpr sourceBytesPerImage:(uint64_t)bpi
+    sourceSize:(MTLSize)n toTexture:(id)d destinationSlice:(uint64_t)ds destinationLevel:(uint64_t)dl destinationOrigin:(MTLOrigin)o
+{
+	SweetMetalBuffer *a = s;
+	SweetMetalTexture *b = d;
+	if (!s || !ours(d) || !in_texture(b, o, n, ds, dl)) {
+		[self refuse:"buffer to texture"];
+		return;
+	}
+	keep(owner, s);
+	keep(owner, d);
+	uint32_t hb = how_of(b);
+	for (uint64_t z = 0; z < n.depth; z++) {
+		[self from:&a->b at:so + z * bpi row:bpr how:0 to:&b->b at:texture_at(b, o, z) row:b->pitch how:hb
+		    width:n.width * b->cpp height:n.height];
+	}
+}
+- (void)copyFromBuffer:(id)s sourceOffset:(uint64_t)so sourceBytesPerRow:(uint64_t)bpr sourceBytesPerImage:(uint64_t)bpi
+    sourceSize:(MTLSize)n toTexture:(id)d destinationSlice:(uint64_t)ds destinationLevel:(uint64_t)dl destinationOrigin:(MTLOrigin)o
+    options:(uint64_t)opt
+{
+	(void)opt;              /* depth or stencil alone, PVRTC rows: no such formats here */
+	[self copyFromBuffer:s sourceOffset:so sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:n toTexture:d destinationSlice:ds
+	    destinationLevel:dl destinationOrigin:o];
+}
+- (void)copyFromTexture:(id)s sourceSlice:(uint64_t)ss sourceLevel:(uint64_t)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)n
+    toBuffer:(id)d destinationOffset:(uint64_t)dof destinationBytesPerRow:(uint64_t)bpr destinationBytesPerImage:(uint64_t)bpi
+{
+	SweetMetalTexture *a = s;
+	SweetMetalBuffer *b = d;
+	if (!d || !ours(s) || !in_texture(a, o, n, ss, sl)) {
+		[self refuse:"texture to buffer"];
+		return;
+	}
+	keep(owner, s);
+	keep(owner, d);
+	uint32_t ha = how_of(a);
+	for (uint64_t z = 0; z < n.depth; z++) {
+		[self from:&a->b at:texture_at(a, o, z) row:a->pitch how:ha to:&b->b at:dof + z * bpi row:bpr how:0
+		    width:n.width * a->cpp height:n.height];
+	}
+}
+- (void)copyFromTexture:(id)s sourceSlice:(uint64_t)ss sourceLevel:(uint64_t)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)n
+    toBuffer:(id)d destinationOffset:(uint64_t)dof destinationBytesPerRow:(uint64_t)bpr destinationBytesPerImage:(uint64_t)bpi
+    options:(uint64_t)opt
+{
+	(void)opt;
+	[self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:n toBuffer:d destinationOffset:dof
+	    destinationBytesPerRow:bpr destinationBytesPerImage:bpi];
+}
+- (void)copyFromBuffer:(id)s sourceOffset:(uint64_t)so toBuffer:(id)d destinationOffset:(uint64_t)dof size:(uint64_t)n
+{
+	SweetMetalBuffer *a = s, *b = d;
+	if (!s || !d) {
+		[self refuse:"buffer to buffer"];
+		return;
+	}
+	keep(owner, s);
+	keep(owner, d);
+	[self from:&a->b at:so row:n how:0 to:&b->b at:dof row:n how:0 width:n height:1];
+}
+/* the first bytes from the command buffer's upload memory, then what is there again and again, twice as much each time */
+- (void)fillBuffer:(id)d range:(NSRange)r value:(uint8_t)v
+{
+	SweetMetalBuffer *b = d;
+	uint64_t at = (owner->used + 63) & ~63ull, n = r.length < 4096 ? r.length : 4096;
+	if (!d || r.location > b->length || r.length > b->length - r.location || at + n > owner->upload.size) {
+		[self refuse:"fill"];
+		return;
+	}
+	if (r.length == 0) {
+		return;
+	}
+	keep(owner, d);
+	for (uint64_t i = 0; i < n; i++) {
+		((volatile uint8_t *)owner->upload.cpu)[at + i] = v;
+	}
+	owner->used = at + n;
+	[self from:&owner->upload at:at row:n how:0 to:&b->b at:r.location row:n how:0 width:n height:1];
+	while (n < r.length) {
+		uint64_t m = r.length - n < n ? r.length - n : n;
+		[self from:&b->b at:r.location row:m how:0 to:&b->b at:r.location + n row:m how:0 width:m height:1];
+		n += m;
+	}
+}
+- (void)generateMipmapsForTexture:(id)t { (void)t; }    /* one level */
+- (void)synchronizeResource:(id)r { (void)r; }          /* shared memory */
+- (void)synchronizeTexture:(id)t slice:(uint64_t)s level:(uint64_t)l { (void)t; (void)s; (void)l; }
+- (void)optimizeContentsForGPUAccess:(id)t { (void)t; }
+- (void)optimizeContentsForCPUAccess:(id)t { (void)t; }
+- (void)updateFence:(id)f { (void)f; }                  /* a copy is complete before the next command starts */
+- (void)waitForFence:(id)f { (void)f; }
+- (void)insertDebugSignpost:(id)s { (void)s; }
+- (void)pushDebugGroup:(id)s { (void)s; }
+- (void)popDebugGroup { }
+- (void)endEncoding { }
+@end
 
 @implementation SweetMetalRenderEncoder
 + (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc
@@ -2128,11 +2323,12 @@ sweetmetal_load(void)
 		{ "MTLRenderPipelineState", 11 }, { "MTLCommandQueueSPI", 2 }, { "MTLCommandBufferSPI", 3 },
 		{ "MTLRenderCommandEncoderSPI", 7 }, { "MTLTextureSPI", 6 }, { "MTLBufferSPI", 1 }, { "MTLResourceSPI", 6 },
 		{ "MTLLibrarySPI", 9 }, { "MTLFunctionSPI", 10 }, { "MTLRenderPipelineStateSPI", 11 }, { "MTLDepthStencilState", 12 },
+		{ "MTLBlitCommandEncoder", 13 }, { "MTLBlitCommandEncoderSPI", 13 },
 	};
-	Class cls[13] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
+	Class cls[14] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
 		[SweetMetalCommandBuffer class], [SweetMetalComputeEncoder class], [SweetMetalPipeline class],
 		[SweetMetalTexture class], [SweetMetalRenderEncoder class], [SweetMetalSampler class], [SweetMetalLibrary class],
-		[SweetMetalFunction class], [SweetMetalRPipe class], [SweetObject class] };
+		[SweetMetalFunction class], [SweetMetalRPipe class], [SweetObject class], [SweetMetalBlitEncoder class] };
 	char t[120];
 	(void)sg_open(&dev);
 	for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
@@ -2146,5 +2342,5 @@ sweetmetal_load(void)
 			say(t);
 		}
 	}
-	say("SweetMetal: loaded (device, buffers, queue, command buffers, compute encoder)");
+	say("SweetMetal: loaded (device, buffers, queue, command buffers, compute, render and blit encoders)");
 }

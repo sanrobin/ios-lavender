@@ -1275,6 +1275,134 @@ metal_fill(struct sg_device *d, id dev)
 	sg_log(d, t);
 }
 
+/*
+ * Copies: a buffer of random bytes to buffers and textures and back, at
+ * offsets and row lengths the 2D unit does not take by itself. The same copy
+ * is made on the CPU in a second picture of the destination, and every byte
+ * of the two must agree, the ones around the copy too.
+ */
+typedef struct { uint64_t x, y, z; } BlitOrigin;
+static volatile uint8_t *blit_s, *blit_d;       /* contents of the two buffers */
+static uint8_t blit_want[1 << 20];
+#define BLIT_N (1u << 20)
+
+static id
+blit_begin(id q, id *cb)
+{
+	for (uint32_t i = 0; i < BLIT_N; i++) {
+		blit_d[i] = blit_want[i] = (uint8_t)(i * 7 + 3);
+	}
+	*cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	return ((id (*)(id, SEL))objc_msgSend)(*cb, SEL_("blitCommandEncoder"));
+}
+
+static void
+blit_end(struct sg_device *d, const char *what, id cb, id enc)
+{
+	char t[160];
+	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
+	uint64_t t0 = sg_now_ns();
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+	uint64_t us = (sg_now_ns() - t0) / 1000, st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+	uint32_t bad = 0, first = 0;
+	for (uint32_t i = 0; i < BLIT_N; i++) {
+		if (blit_d[i] != blit_want[i] && bad++ == 0) {
+			first = i;
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: copy %s: st %llu, %u bytes wrong (first at %u: %02x, want %02x), %llu us: %s", what, (unsigned long long)st,
+	    bad, first, blit_d[first], blit_want[first], (unsigned long long)us, st == 4 && !bad ? "PASS" : "FAIL");
+	sg_log(d, t);
+}
+
+static void
+metal_blit(struct sg_device *d, id dev)
+{
+	id (*newbuf)(id, SEL, uint64_t, uint64_t) = (id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend;
+	id s = newbuf(dev, SEL_("newBufferWithLength:options:"), BLIT_N, 0), o = newbuf(dev, SEL_("newBufferWithLength:options:"), BLIT_N, 0);
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue")), cb, e;
+	if (!s || !o || !q) {
+		sg_log(d, "mtldev: copy: no buffers: FAIL");
+		return;
+	}
+	blit_s = ((volatile uint8_t *(*)(id, SEL))objc_msgSend)(s, SEL_("contents"));
+	blit_d = ((volatile uint8_t *(*)(id, SEL))objc_msgSend)(o, SEL_("contents"));
+	uint32_t r = 0x12345678;
+	for (uint32_t i = 0; i < BLIT_N; i++) {
+		r = r * 1664525u + 1013904223u;
+		blit_s[i] = (uint8_t)(r >> 24);
+	}
+	/* buffer to buffer: aligned, odd offsets, longer than the unit's 16384 pixels */
+	static const struct { uint32_t from, to, n; const char *what; } bb[] = {
+		{ 0, 0, 4096, "aligned" }, { 1, 0, 100, "odd source" }, { 64, 67, 1, "one byte" }, { 61, 130, 777, "both odd" },
+		{ 4, 200, 60000, "words, 60000" }, { 63, 1, 700001, "bytes, 700001" },
+	};
+	for (unsigned i = 0; i < sizeof(bb) / sizeof(bb[0]); i++) {
+		e = blit_begin(q, &cb);
+		((void (*)(id, SEL, id, uint64_t, id, uint64_t, uint64_t))objc_msgSend)(e,
+		    SEL_("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), s, bb[i].from, o, bb[i].to, bb[i].n);
+		for (uint32_t k = 0; k < bb[i].n; k++) {
+			blit_want[bb[i].to + k] = blit_s[bb[i].from + k];
+		}
+		blit_end(d, bb[i].what, cb, e);
+	}
+	/* fills */
+	static const struct { uint64_t at, n; const char *what; } ff[] = { { 5, 50, "fill 50" }, { 129, 300003, "fill 300003" } };
+	for (unsigned i = 0; i < 2; i++) {
+		struct { uint64_t location, length; } rg = { ff[i].at, ff[i].n };
+		e = blit_begin(q, &cb);
+		((void (*)(id, SEL, id, __typeof__(rg), uint8_t))objc_msgSend)(e, SEL_("fillBuffer:range:value:"), o, rg, 0xa5);
+		for (uint64_t k = 0; k < rg.length; k++) {
+			blit_want[rg.location + k] = 0xa5;
+		}
+		blit_end(d, ff[i].what, cb, e);
+	}
+	/*
+	 * buffer -> texture A (rows of BPR) -> texture B, moved -> buffer, all in
+	 * one encoder, so that each step reads what the one before wrote. BGRA8
+	 * (80), R8 (10) and RGBA16Float (115); rows a multiple of 64 or not.
+	 */
+	static const struct { uint32_t fmt, cpp, bpr; const char *what; } tt[] = {
+		{ 80, 4, 512, "textures BGRA8" }, { 80, 4, 412, "textures BGRA8, rows 412" }, { 10, 1, 101, "textures R8, rows 101" },
+		{ 115, 8, 1024, "textures RGBA16F" },
+	};
+	for (unsigned i = 0; i < sizeof(tt) / sizeof(tt[0]); i++) {
+		const uint32_t cpp = tt[i].cpp, bpr = tt[i].bpr;
+		id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, signed char))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+		    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), tt[i].fmt, 100, 70, 0);
+		id a = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+		id b = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+		if (!a || !b) {
+			sg_log(d, "mtldev: copy: no texture: FAIL");
+			continue;
+		}
+		e = blit_begin(q, &cb);
+		MTLSize all = { 100, 70, 1 }, part = { 37, 41, 1 };
+		BlitOrigin zero = { 0, 0, 0 }, from = { 13, 9, 0 }, to = { 50, 22, 0 };
+		((void (*)(id, SEL, id, uint64_t, uint64_t, uint64_t, MTLSize, id, uint64_t, uint64_t, BlitOrigin))objc_msgSend)(e,
+		    SEL_("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+		    s, 16 * cpp, bpr, bpr * 70, all, a, 0, 0, zero);
+		((void (*)(id, SEL, id, id))objc_msgSend)(e, SEL_("copyFromTexture:toTexture:"), a, b);
+		((void (*)(id, SEL, id, uint64_t, uint64_t, BlitOrigin, MTLSize, id, uint64_t, uint64_t, BlitOrigin))objc_msgSend)(e,
+		    SEL_("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+		    a, 0, 0, from, part, b, 0, 0, to);
+		((void (*)(id, SEL, id, uint64_t, uint64_t, BlitOrigin, MTLSize, id, uint64_t, uint64_t, uint64_t))objc_msgSend)(e,
+		    SEL_("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+		    b, 0, 0, zero, all, o, 8 * cpp, bpr, bpr * 70);
+		for (uint32_t y = 0; y < 70; y++) {
+			for (uint32_t x = 0; x < 100; x++) {
+				int in = x >= 50 && x < 87 && y >= 22 && y < 63;
+				uint32_t sx = in ? x - 50 + 13 : x, sy = in ? y - 22 + 9 : y;
+				for (uint32_t k = 0; k < cpp; k++) {
+					blit_want[8 * cpp + y * bpr + x * cpp + k] = blit_s[16 * cpp + sy * bpr + sx * cpp + k];
+				}
+			}
+		}
+		blit_end(d, tt[i].what, cb, e);
+	}
+}
+
 /* a class's methods and instance variables, and its superclasses' up to NSObject (go file "dump") */
 static void
 dump_class(struct sg_device *d, id c)
@@ -1492,6 +1620,7 @@ main(int argc, char **argv)
 		}
 		if (want_air) {
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");
+			metal_blit(&d, dev);
 			metal_compiled(&d, dev);
 			metal_textures(&d, dev);
 			metal_draws(&d, dev);
