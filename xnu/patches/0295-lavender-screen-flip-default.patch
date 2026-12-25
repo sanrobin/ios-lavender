@@ -1,0 +1,28 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0295: the screen flip is on from the start
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1989,6 +1989,8 @@
+ 	return g.fw_len[i] ? 0 : ENOENT;
+ }
+ 
++static void flip_cmd(const char *a, char *out, size_t n);
++
+ static void
+ gpu_autostart(void)
+ {
+@@ -2024,6 +2026,12 @@
+ 		PE_parse_boot_argn("sweetgpufb", &fb, sizeof(fb));
+ 		gpu_present_on = fb != 0;
+ 		printf("SWEET GPU: screen copies on the GPU: %s\n", gpu_present_on ? "yes" : "no (boot-arg sweetgpufb=1)");
++		int flip = 1;                   /* 0295: three frame buffers, unless sweetflip=0 */
++		(void)PE_parse_boot_argn("sweetflip", &flip, sizeof(flip));
++		if (flip && gpu_present_on) {
++			flip_cmd("on", out, sizeof(out));
++			printf("SWEET GPU: %s\n", out);
++		}
+ 		gpu_users_ok = 1;
+ 		printf("SWEET GPU: open to programs (HakiosGPU)\n");
+ 	}
