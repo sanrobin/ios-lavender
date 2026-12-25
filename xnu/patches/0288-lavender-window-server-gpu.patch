@@ -1,0 +1,78 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0288: the window server may use the GPU (sweetgpuwin=1); contiguous IOSurfaces (sweetsurf_contig=1)
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -148,11 +148,33 @@
+ 	return (int64_t)ns;
+ }
+ 
++/*
++ * 0288: a GPU address is a physical address, so whoever submits work can
++ * reach all memory: root only. With boot-arg sweetgpuwin=1 also the window
++ * server, which runs as mobile: the program named backboardd, and only if it
++ * is a platform binary, so an application cannot get in by taking the name.
++ */
++extern "C" int csproc_get_platform_binary(struct proc *p);
++extern "C" struct proc *current_proc(void);
++static bool
++hg_window_server(const char *name)
++{
++	int win = 0;
++	(void)PE_parse_boot_argn("sweetgpuwin", &win, sizeof(win));
++	if (win != 1 || strncmp(name, "backboardd", 32) != 0) {
++		return false;
++	}
++	int platform = csproc_get_platform_binary(current_proc());
++	IOLog("SWEET HGPU: window server %s: platform binary %d\n", name, platform);
++	return platform != 0;
++}
++
+ bool
+ HakiosGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+ 	proc_selfname(fName, sizeof(fName));
+-	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
++	    !hg_window_server(fName)) {
+ 		IOLog("SWEET HGPU: %s is not root: refused (GPU addresses are physical)\n", fName);
+ 		return false;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -879,8 +879,31 @@
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			/*
++			 * 0288: boot-arg sweetsurf_contig=1: contiguous if there is such a
++			 * range, so that the GPU (no MMU) can read what applications draw.
++			 */
++			static int contig = -1;
++			if (contig < 0) {
++				int v = 0;
++				(void)PE_parse_boot_argn("sweetsurf_contig", &v, sizeof(v));
++				contig = v;
++			}
++			if (contig == 1) {
++				static uint32_t got, missed;
++				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++				    s->allocSize, 0x0000000ffffff000ull);
++				if (mem != NULL) {
++					got++;
++				} else if ((missed++ & 63) == 0) {
++					IOLog("SWEET SURF: no contiguous %u bytes (%u got, %u missed)\n", s->allocSize, got, missed);
++				}
++			}
++			if (mem == NULL) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			}
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
