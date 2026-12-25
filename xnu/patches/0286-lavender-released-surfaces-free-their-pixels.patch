@@ -1,0 +1,22 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0286: released surfaces free their pixels (each released view kept its whole surface wired)
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1455,6 +1455,15 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 		OSSafeReleaseNULL(ref->data);
+ 		sweet_surface_put(ref->surface);
+ 		ref->released = true;
++		/*
++		 * 0286: the state page's mapping holds that page by itself. The view
++		 * kept the whole surface until now: up to 256 dead surfaces a client,
++		 * 11 MB each for a full screen, all wired. A few minutes of opening
++		 * and closing apps used up the memory; SpringBoard then ran from the
++		 * card and the home swipe took a minute.
++		 */
++		ref->surface->release();
++		ref->surface = NULL;
+ 		ref->detached = false;
+ 		if (fZombies != NULL && fZombies->setObject(ref)) {
+ 			if (fZombies->getCount() > 256) {
