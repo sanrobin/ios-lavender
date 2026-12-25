@@ -1,0 +1,113 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0285: sample a process and list CPU use on demand, over USB
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2192,6 +2192,11 @@ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ 		screen_snapread(c + 13, out, n);
+ 		return;
+ 	}
++	if (strncmp(c, "gpu sample ", 11) == 0 || strcmp(c, "gpu ps") == 0) {
++		extern void sweet_sample_now(const char *c, char *out, size_t n);       /* 0285: sweet_sample.c */
++		sweet_sample_now(c[4] == 'p' ? "ps" : c + 11, out, n);
++		return;
++	}
+ 	if (strncmp(c, "gpu path ", 9) == 0) {
+ 		screen_path(c + 9, out, n);
+ 		return;
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -19,6 +19,8 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <sys/bsdtask_info.h>
++#include <kern/clock.h>
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
+@@ -86,3 +88,82 @@ sweet_sample_start(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++
++/*
++ * 0285: on demand, UDP 5142 (tools/sweet-gpu.py --cmd): "gpu sample NAME"
++ * prints that process' threads now ("SMP" lines as above); "gpu ps" prints
++ * every process that used more than 20 ms of CPU since the last "gpu ps"
++ * (or has a running thread), and the free memory.
++ */
++extern void sweet_sample_now(const char *c, char *out, size_t n);
++extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_inactive_count, vm_page_wire_count, vm_page_speculative_count;
++
++struct sweet_now { const char *name; int found; };
++
++static int
++sweet_sample_one(proc_t p, void *arg)
++{
++	struct sweet_now *w = arg;
++	char name[32];
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (strcmp(name, w->name) == 0 && proc_task(p) != TASK_NULL) {
++		sweet_sample_task(name, proc_pid(p), proc_task(p));
++		w->found++;
++	}
++	return PROC_RETURNED;
++}
++
++static int
++sweet_ps_one(proc_t p, void *arg)
++{
++	static struct { int pid; uint64_t ns; } last[512];
++	struct sweet_now *w = arg;
++	task_t task = proc_task(p);
++	int pid = proc_pid(p), i = 0, slot = -1;
++	if (task == TASK_NULL) {
++		return PROC_RETURNED;
++	}
++	struct proc_taskinfo_internal ti;
++	bzero(&ti, sizeof(ti));
++	fill_taskprocinfo(task, &ti);
++	uint64_t ns;
++	absolutetime_to_nanoseconds(ti.pti_total_user + ti.pti_total_system, &ns);
++	for (i = 0; i < 512; i++) {
++		if (last[i].ns != 0 && last[i].pid == pid) {
++			slot = i;
++			break;
++		}
++		if (last[i].ns == 0 && slot < 0) {
++			slot = i;
++		}
++	}
++	uint64_t was = i < 512 ? last[i].ns : 0;
++	if (slot >= 0) {
++		last[slot].pid = pid;
++		last[slot].ns = ns ? ns : 1;
++	}
++	if (ns > was + 20000000ull || (ti.pti_numrunning && pid != 0)) {
++		char name[32];
++		proc_name(pid, name, sizeof(name));
++		printf("SPS %s[%d] +%llu ms, total %llu ms, threads %d running %d, %llu KB, pageins %d\n", name, pid,
++		    (ns > was ? ns - was : 0) / 1000000, ns / 1000000, ti.pti_threadnum, ti.pti_numrunning,
++		    ti.pti_resident_size >> 10, ti.pti_pageins);
++	}
++	w->found++;
++	return PROC_RETURNED;
++}
++
++void
++sweet_sample_now(const char *c, char *out, size_t n)
++{
++	struct sweet_now w = { c, 0 };
++	if (strcmp(c, "ps") == 0) {
++		printf("SPS --- pages free %u active %u inactive %u wired %u speculative %u\n", vm_page_free_count,
++		    vm_page_active_count, vm_page_inactive_count, vm_page_wire_count, vm_page_speculative_count);
++		proc_iterate(PROC_ALLPROCLIST, sweet_ps_one, &w, NULL, NULL);
++		snprintf(out, n, "ps: %d processes, %u pages free", w.found, vm_page_free_count);
++		return;
++	}
++	proc_iterate(PROC_ALLPROCLIST, sweet_sample_one, &w, NULL, NULL);
++	snprintf(out, n, "sample: %d of %s", w.found, c);
++}
