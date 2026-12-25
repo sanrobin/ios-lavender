@@ -643,10 +643,12 @@ cache_store(const char *path, const struct swc_shader *s)
 	}
 	if (fd >= 0) {
 		int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, b.data, b.size) == (ssize_t)b.size;
-		close(fd);
 		if (!ok || rename(tmp, path) != 0) {
 			unlink(tmp);
+		} else {
+			fsync(fd);      /* onto the card now: after an abrupt restart the window server had to compile all again (boot 381) */
 		}
+		close(fd);
 	}
 	blob_finish(&b);
 }
