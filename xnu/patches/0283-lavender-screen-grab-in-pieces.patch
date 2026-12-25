@@ -1,0 +1,48 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0283: the screen grab maps the framebuffer in pieces (0282 panicked in ml_io_map)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -404,23 +404,29 @@ gpu_fread(const char *a, char *out, size_t n)
+ #define SNAP_H  585
+ static uint16_t snap[SNAP_W * SNAP_H];
+ extern void sweet_hid_touch_frame(int finger, int down, int x, int y);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ 
+ static void
+ screen_snap(char *out, size_t n)
+ {
+-	static volatile uint32_t *fb;
+-	if (!fb) {
+-		fb = (volatile uint32_t *)ml_io_map(0x9d400000, 1080 * 4 * 2340);
+-	}
+-	if (!fb) {
+-		snprintf(out, n, "snap: no mapping");
+-		return;
+-	}
+-	for (uint32_t y = 0; y < SNAP_H; y++) {
+-		for (uint32_t x = 0; x < SNAP_W; x++) {
+-			uint32_t p = fb[y * 4 * 1080 + x * 4];
+-			snap[y * SNAP_W + x] = (uint16_t)(((p >> 8) & 0xf800) | ((p >> 5) & 0x7e0) | ((p >> 3) & 0x1f));
++	/*
++	 * a piece at a time, given back: boot 306, ml_io_map of all 10 MB
++	 * panicked (its submap is small and it never frees)
++	 */
++	for (uint32_t y = 0; y < SNAP_H;) {
++		uint64_t pa = 0x9d400000ull + (uint64_t)y * 4 * 4320, base = pa & ~(uint64_t)PAGE_MASK;
++		uint32_t rows = SNAP_H - y < 60 ? SNAP_H - y : 60;
++		vm_size_t len = (vm_size_t)round_page(pa - base + (uint64_t)rows * 4 * 4320);
++		vm_offset_t va = ml_io_map_unmappable(base, len, VM_WIMG_IO);
++		volatile uint32_t *fb = (volatile uint32_t *)(va + (vm_offset_t)(pa - base));
++		for (uint32_t r = 0; r < rows; r++, y++) {
++			for (uint32_t x = 0; x < SNAP_W; x++) {
++				uint32_t p = fb[r * 4 * 1080 + x * 4];
++				snap[y * SNAP_W + x] = (uint16_t)(((p >> 8) & 0xf800) | ((p >> 5) & 0x7e0) | ((p >> 3) & 0x1f));
++			}
+ 		}
++		ml_io_unmap(va, len);
+ 	}
+ 	snprintf(out, n, "snap: %u x %u, %u bytes", SNAP_W, SNAP_H, (uint32_t)sizeof(snap));
+ }
