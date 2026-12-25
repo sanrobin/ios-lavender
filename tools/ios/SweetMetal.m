@@ -154,6 +154,8 @@ static int lenient;     /* the window server: a refused draw is left out, the re
 #define BB_FLAG "/private/var/sweet-shaders/backboardd-once"
 extern int rename(const char *, const char *);
 extern int fsync(int);
+extern uint64_t dispatch_time(uint64_t, int64_t);
+extern void dispatch_after_f(uint64_t, id, void *, void (*)(void *));
 extern long pwrite(int, const void *, unsigned long, long);
 extern int kill(int, int);
 extern int getpid(void);
@@ -172,11 +174,11 @@ extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
  * The one-time flag of go file "bb" starts afresh.
  */
 #define WS_STATE "/private/var/sweet-shaders/window-server"
-#define HEALTHY_NS 60000000000ull
+#define HEALTHY_NS 60000000000ll
 #define MAX_BAD 2
 struct ws_state { char magic[8], session[40]; uint32_t healthy, bad, pad[2]; };
 static struct ws_state ws;
-static uint64_t ws_start;       /* 0: nothing left to note */
+static void ws_lasted(void *);
 static uint32_t ws_fails;       /* command buffers in a row that the GPU did not do */
 
 static int
@@ -235,8 +237,22 @@ ws_allowed(void)
 	}
 	snprintf(t, sizeof(t), "SweetMetal: window server: %s (%s; short boots before: %u)", yes ? "Metal" : "CPU", why, ws.bad);
 	say(t);
-	ws_start = yes ? sg_now_ns() : 0;
+	if (yes) {
+		dispatch_after_f(dispatch_time(0, HEALTHY_NS), dispatch_queue_create("sweetmetal.lasted", 0), 0, ws_lasted);
+	}
 	return yes;
+}
+
+/* a timer, not a frame: a still screen draws nothing */
+static void
+ws_lasted(void *unused)
+{
+	(void)unused;
+	if (ws_fails == 0) {
+		ws.healthy = 1;
+		ws.bad = 0;
+		say(ws_write() ? "SweetMetal: window server: record not written" : "SweetMetal: window server: Metal lasted a minute");
+	}
 }
 
 /* after each command buffer (one queue) */
@@ -245,12 +261,6 @@ ws_note(BOOL done)
 {
 	if (done) {
 		ws_fails = 0;
-		if (ws_start && sg_now_ns() - ws_start > HEALTHY_NS) {
-			ws_start = 0;
-			ws.healthy = 1;
-			ws.bad = 0;
-			say(ws_write() ? "SweetMetal: window server: record not written" : "SweetMetal: window server: Metal lasted a minute");
-		}
 	} else if (++ws_fails >= 3) {
 		/* a GPU that stopped: the next start draws with the CPU */
 		say("SweetMetal: window server: the GPU does not answer: ending, the next start uses the CPU");
