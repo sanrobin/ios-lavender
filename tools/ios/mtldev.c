@@ -398,6 +398,110 @@ metal_blend(struct sg_device *d, id dev)
 }
 
 /*
+ * Step eight (boot 302): a draw with compiled shaders. QuartzCore's own
+ * std_vert0_lpf (position = matrix in buffer 2 * attribute 0, colour =
+ * attribute 3) and fs_color (air/fs_color.ll: the colour out), both
+ * compiled on the phone by SweetMetal (swcomp). A green quad over the left
+ * half of a blue target, identity matrix.
+ */
+static id
+library(id dev, const char *path)
+{
+	return ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, SEL_("newLibraryWithFile:error:"),
+	    (id)CFStringCreateWithCString(0, path, 0x08000100), 0);
+}
+
+static void
+metal_compiled(struct sg_device *d, id dev)
+{
+	char t[160];
+	id qc = library(dev, "/System/Library/Frameworks/QuartzCore.framework/default.metallib");
+	id mine = library(dev, "/private/var/sweet-fs_color.bc");
+	id vf = qc ? ((id (*)(id, SEL, id))objc_msgSend)(qc, SEL_("newFunctionWithName:"),
+	    (id)CFStringCreateWithCString(0, "std_vert0_lpf", 0x08000100)) : 0;
+	id ff = mine ? ((id (*)(id, SEL, id))objc_msgSend)(mine, SEL_("newFunctionWithName:"),
+	    (id)CFStringCreateWithCString(0, "fs_color", 0x08000100)) : 0;
+	snprintf(t, sizeof(t), "mtldev: compiled: libraries %p %p, functions %p %p", (void *)qc, (void *)mine, (void *)vf, (void *)ff);
+	sg_log(d, t);
+	if (!vf || !ff) {
+		return;
+	}
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 256, 256, 0);
+	id tex = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+	id pd = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPipelineDescriptor"), SEL_("new"));
+	id vd = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLVertexDescriptor"), SEL_("vertexDescriptor"));
+	if (!pd || !vd || !tex) {
+		sg_log(d, "mtldev: compiled: no descriptors");
+		return;
+	}
+	id as = ((id (*)(id, SEL))objc_msgSend)(vd, SEL_("attributes"));
+	for (int k = 0; k < 2; k++) {
+		id a = ((id (*)(id, SEL, uint64_t))objc_msgSend)(as, SEL_("objectAtIndexedSubscript:"), k ? 3 : 0);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setFormat:"), 31);         /* Float4 */
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setOffset:"), k ? 16 : 0);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setBufferIndex:"), 0);
+	}
+	id l0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(vd, SEL_("layouts")),
+	    SEL_("objectAtIndexedSubscript:"), 0);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(l0, SEL_("setStride:"), 32);
+	((void (*)(id, SEL, id))objc_msgSend)(pd, SEL_("setVertexFunction:"), vf);
+	((void (*)(id, SEL, id))objc_msgSend)(pd, SEL_("setFragmentFunction:"), ff);
+	((void (*)(id, SEL, id))objc_msgSend)(pd, SEL_("setVertexDescriptor:"), vd);
+	id ca = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(pd, SEL_("colorAttachments")),
+	    SEL_("objectAtIndexedSubscript:"), 0);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(ca, SEL_("setPixelFormat:"), 80);
+	id pso = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, SEL_("newRenderPipelineStateWithDescriptor:error:"), pd, 0);
+	id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+	id a0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
+	    SEL_("objectAtIndexedSubscript:"), 0);
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	if (!pso || !a0 || !q) {
+		snprintf(t, sizeof(t), "mtldev: compiled: pipeline %p: not set up", (void *)pso);
+		sg_log(d, t);
+		return;
+	}
+	MTLClearColor blue = { 0, 0, 1, 1 };
+	((void (*)(id, SEL, id))objc_msgSend)(a0, SEL_("setTexture:"), tex);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 2);
+	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), blue);
+	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
+	static const float vtx[32] = {          /* the left half, green */
+		-1, -1, 0, 1, 0, 1, 0, 1,
+		0, -1, 0, 1, 0, 1, 0, 1,
+		-1, 1, 0, 1, 0, 1, 0, 1,
+		0, 1, 0, 1, 0, 1, 0, 1,
+	};
+	static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	((void (*)(id, SEL, id))objc_msgSend)(enc, SEL_("setRenderPipelineState:"), pso);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), ident, sizeof(ident), 2);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
+	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+	uint64_t st = ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
+	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    pix, 1024, r, 0);
+	uint32_t green = 0, blue_ = 0;
+	for (int y = 0; y < 256; y++) {
+		for (int x = 0; x < 256; x++) {
+			uint32_t v = pix[y * 256 + x];
+			if (x < 128) {
+				green += v == 0xff00ff00u;
+			} else {
+				blue_ += v == 0xff0000ffu;
+			}
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: compiled: st %llu, left %u/32768 green (%08x), right %u/32768 blue (%08x)%s", (unsigned long long)st,
+	    green, pix[128 * 256 + 64], blue_, pix[128 * 256 + 192], st == 4 && green == 32768 && blue_ == 32768 ? ": COMPILED SHADERS DRAW" : "");
+	sg_log(d, t);
+}
+
+/*
  * Step six (boot 280): texture sampling. A 2x2 BGRA texture (red, green /
  * blue, white) stretched over a 256x256 target by a "sweet.texture"
  * pipeline (float4 position + float4 u,v a vertex, nearest): each quarter
@@ -666,6 +770,7 @@ main(void)
 		close(gf);
 	}
 	int want_tex = gotext[0] == 't' && gotext[1] == 'e' && gotext[2] == 'x';
+	int want_air = gotext[0] == 'a' && gotext[1] == 'i' && gotext[2] == 'r';
 	unlink(GO);
 	id dev = MTLCreateSystemDefaultDevice();
 	if (dev) {
@@ -687,6 +792,10 @@ main(void)
 			metal_uvmap(&d, dev);
 			metal_texture(&d, dev);
 			metal_blend(&d, dev);
+		}
+		if (want_air) {
+			sg_log(&d, "mtldev: compiled shader test (go file: air)");
+			metal_compiled(&d, dev);
 		}
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */

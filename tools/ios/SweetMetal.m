@@ -41,6 +41,7 @@
 #include "sgpu.h"
 #include "fs_vcolor.h"
 #include "fs_tex.h"
+#include "swcomp.h"
 
 typedef signed char BOOL;
 @class Protocol;
@@ -60,6 +61,15 @@ extern const char *getprogname(void);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int strcmp(const char *, const char *);
 extern uint32_t IOSurfaceGetID(void *);
+extern void *malloc(size_t);
+extern void free(void *);
+extern void *memcpy(void *, const void *, size_t);
+extern int open(const char *, int, ...);
+extern long read(int, void *, size_t);
+extern int close(int);
+extern long lseek(int, long, int);
+extern void *dispatch_data_create_map(void *, const void **, size_t *);
+extern BOOL CFURLGetFileSystemRepresentation(void *, BOOL, unsigned char *, long);
 
 typedef struct { uint64_t width, height, depth; } MTLSize;
 typedef struct { uint64_t location, length; } NSRange;
@@ -223,6 +233,69 @@ resolve_zero(Class cls, const char *who, SEL asked)
 @implementation SweetMetalPipelineTex
 @end
 
+/*
+ * Compiled shaders (swcomp: AIR -> ir3, on the device). A library holds the
+ * .metallib's bytes; a function is a name in it; a render pipeline with a
+ * vertex and a fragment function of ours compiles both and keeps the
+ * pipeline's vertex descriptor.
+ */
+static id make(Class c);
+@interface SweetMetalLibrary : SweetObject {
+@public
+	void *bytes;
+	size_t size;
+}
+@end
+@interface SweetMetalFunction : SweetObject {
+@public
+	SweetMetalLibrary *lib;
+	char fname[128];
+	int type;               /* MTLFunctionType: 1 vertex, 2 fragment, 3 kernel */
+}
+@end
+@implementation SweetMetalFunction
+- (id)name { return (id)CFStringCreateWithCString(0, fname, 0x08000100); }
+- (uint64_t)functionType { return (uint64_t)type; }
+@end
+@implementation SweetMetalLibrary
+- (id)newFunctionWithName:(id)n
+{
+	char t[128] = "";
+	if (!n || !CFStringGetCString((CFStringRef)n, t, sizeof(t), 0x08000100)) {
+		return (id)0;
+	}
+	int ty = swc_library_function_type(bytes, size, t);
+	if (ty < 0) {
+		return (id)0;
+	}
+	SweetMetalFunction *f = make([SweetMetalFunction class]);
+	f->lib = self;
+	snprintf(f->fname, sizeof(f->fname), "%s", t);
+	f->type = ty == 0 ? 1 : ty == 1 ? 2 : ty == 2 ? 3 : 0;
+	return f;
+}
+- (id)newFunctionWithName:(id)n constantValues:(id)v error:(id *)err
+{
+	if (err) {
+		*err = (id)0;
+	}
+	(void)v;        /* function constants: not read yet (all unsupplied) */
+	return [self newFunctionWithName:n];
+}
+@end
+
+struct sweet_vattr { uint32_t format, offset, buffer; };
+@interface SweetMetalPipelineC : SweetMetalRPipe {
+@public
+	struct swc_shader *vs, *fs;
+	struct sg_buffer vcode, fcode;
+	struct sweet_vattr attr[16];            /* by [[attribute(n)]]; format 0: none */
+	uint32_t stride[31], step[31];
+}
+@end
+@implementation SweetMetalPipelineC
+@end
+
 @interface SweetMetalPipeline : SweetObject {
 @public
 	struct sg_kernel k;
@@ -322,6 +395,9 @@ make(Class c)
 	int textured;           /* the texture pipeline */
 	uint32_t blend;         /* the pipeline's blending */
 	id ftex;                /* fragment texture 0 (a SweetMetalTexture) */
+	SweetMetalPipelineC *comp;      /* a pipeline of compiled shaders */
+	const struct sg_buffer *vbuf[31], *fbuf[31];    /* [[buffer(n)]] bindings */
+	uint64_t voff[31], foff[31];
 }
 + (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc;
 @end
@@ -495,7 +571,8 @@ target_of(SweetMetalTexture *t)
 	vcolor = p && object_getClass(p) == (Class)[SweetMetalPipelineVC class];
 	textured = p && object_getClass(p) == (Class)[SweetMetalPipelineTex class];
 	Class c = p ? object_getClass(p) : 0;
-	blend = c == (Class)[SweetMetalRPipe class] || vcolor || textured ? ((SweetMetalRPipe *)p)->blend : 0;
+	comp = c == (Class)[SweetMetalPipelineC class] ? (SweetMetalPipelineC *)p : 0;
+	blend = c == (Class)[SweetMetalRPipe class] || vcolor || textured || comp ? ((SweetMetalRPipe *)p)->blend : 0;
 }
 - (void)setFragmentTexture:(id)t atIndex:(uint64_t)i
 {
@@ -509,25 +586,70 @@ target_of(SweetMetalTexture *t)
 		vb = buf ? &((SweetMetalBuffer *)buf)->b : 0;
 		vboff = off;
 	}
+	if (i < 31) {
+		vbuf[i] = buf ? &((SweetMetalBuffer *)buf)->b : 0;
+		voff[i] = off;
+	}
 }
-- (void)setVertexBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
+- (void)setVertexBufferOffset:(uint64_t)off atIndex:(uint64_t)i
+{
+	if (i == 0) {
+		vboff = off;
+	}
+	if (i < 31) {
+		voff[i] = off;
+	}
+}
+- (void)setFragmentBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
+{
+	if (i < 31) {
+		fbuf[i] = buf ? &((SweetMetalBuffer *)buf)->b : 0;
+		foff[i] = off;
+	}
+}
+/* bytes into the command buffer's upload buffer; their offset there, or -1 */
+- (int64_t)upload:(const void *)p length:(uint64_t)n
 {
 	SweetMetalCommandBuffer *o = owner;
-	if (i != 0 || o->used + n > o->upload.size) {
+	if (o->used + n > o->upload.size) {
 		o->ok = 0;
-		return;
+		return -1;
 	}
 	const unsigned char *s = p;
 	volatile unsigned char *d = (volatile unsigned char *)o->upload.cpu + o->used;
 	for (uint64_t j = 0; j < n; j++) {
 		d[j] = s[j];
 	}
-	vb = &o->upload;
-	vboff = o->used;
+	int64_t at = (int64_t)o->used;
 	o->used = (o->used + n + 63) & ~63ull;
+	return at;
+}
+- (void)setVertexBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
+{
+	int64_t at = i < 31 ? [self upload:p length:n] : -1;
+	if (at < 0) {
+		owner->ok = 0;
+		return;
+	}
+	if (i == 0) {
+		vb = &owner->upload;
+		vboff = (uint64_t)at;
+	}
+	vbuf[i] = &owner->upload;
+	voff[i] = (uint64_t)at;
 }
 - (void)setFragmentBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
 {
+	if (comp) {
+		int64_t at = i < 31 ? [self upload:p length:n] : -1;
+		if (at < 0) {
+			owner->ok = 0;
+			return;
+		}
+		fbuf[i] = &owner->upload;
+		foff[i] = (uint64_t)at;
+		return;
+	}
 	if (i >= 16 || n > 16) {
 		owner->ok = 0;
 		return;
@@ -539,6 +661,62 @@ target_of(SweetMetalTexture *t)
 	}
 	ncolor = i + 1 > ncolor ? (uint32_t)i + 1 : ncolor;
 }
+/* a draw with compiled shaders: swc_emit_draw's state over the base state of the vertex-colour draw */
+- (void)drawCompiled:(uint32_t)prim first:(uint32_t)first count:(uint32_t)count target:(const struct sg_target *)g
+{
+	static uint32_t state[4096];
+	struct swc_vattr va[16];
+	unsigned nva = 0;
+	struct swc_buf vb_[31], fb_[31];
+	SweetMetalPipelineC *p = comp;
+	struct sg_cmdbuf *cb = &owner->cb;
+	char err[160];
+	for (int i = 0; i < 31; i++) {
+		vb_[i].gpu = vbuf[i] ? vbuf[i]->gpu + voff[i] : 0;
+		vb_[i].size = vbuf[i] && vbuf[i]->size > voff[i] ? (uint32_t)(vbuf[i]->size - voff[i]) : 0;
+		fb_[i].gpu = fbuf[i] ? fbuf[i]->gpu + foff[i] : 0;
+		fb_[i].size = fbuf[i] && fbuf[i]->size > foff[i] ? (uint32_t)(fbuf[i]->size - foff[i]) : 0;
+		if (vbuf[i]) {
+			sg_use(cb, vbuf[i], SG_READ);
+		}
+		if (fbuf[i]) {
+			sg_use(cb, fbuf[i], SG_READ);
+		}
+	}
+	for (uint32_t a = 0; a < 16; a++) {
+		const struct sweet_vattr *d = &p->attr[a];
+		if (d->format == 0) {
+			continue;
+		}
+		struct swc_vattr *v = &va[nva];
+		if (d->buffer >= 31 || !vbuf[d->buffer] || !swc_vertex_format(d->format, v)) {
+			snprintf(err, sizeof(err), "SweetMetal: attribute %u: format %u buffer %u not served or not bound", a, d->format, d->buffer);
+			say(err);
+			owner->ok = 0;
+			return;
+		}
+		uint64_t skip = (uint64_t)d->offset + (p->step[d->buffer] == 1 ? (uint64_t)p->stride[d->buffer] * first : 0);
+		v->attr = a;
+		v->gpu = vb_[d->buffer].gpu + skip;
+		v->size = vb_[d->buffer].size > skip ? (uint32_t)(vb_[d->buffer].size - skip) : 0;
+		v->stride = p->stride[d->buffer];
+		v->instanced = p->step[d->buffer] == 2;
+		nva++;
+	}
+	uint32_t n = swc_emit_draw(p->vs, p->fs, p->vcode.gpu, p->fcode.gpu, va, nva, vb_, fb_, 31, state, 4096, err, sizeof(err));
+	if (n == 0) {
+		char t[200];
+		snprintf(t, sizeof(t), "SweetMetal: compiled draw refused: %s", err);
+		say(t);
+		owner->ok = 0;
+		return;
+	}
+	sg_use(cb, &p->vcode, SG_READ);
+	sg_use(cb, &p->fcode, SG_READ);
+	cb->ext = state;
+	cb->next = n;
+	sg_draw(cb, g, &kvs2, &kfsvc, 0, 0, &fullscreen, 0, 32, 0, count, prim | SG_VCOLOR);
+}
 - (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count
 {
 	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : 0;     /* MTLPrimitiveTypeTriangle(Strip) */
@@ -549,6 +727,10 @@ target_of(SweetMetalTexture *t)
 	}
 	struct sg_target g = target_of(target);
 	owner->cb.blend = blend;
+	if (comp) {
+		[self drawCompiled:prim first:(uint32_t)first count:(uint32_t)count target:&g];
+		return;
+	}
 	if (textured) {
 		SweetMetalTexture *x = (SweetMetalTexture *)ftex;
 		if (x == 0 || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
@@ -704,11 +886,81 @@ target_of(SweetMetalTexture *t)
 	return x;
 }
 
+/* the descriptor's functions, if they are ours: compiled, with its vertex descriptor; 0 if they are not ours */
+static SweetMetalPipelineC *
+compiled_pipeline(id d)
+{
+	id vf = MSG(id)(d, sel_registerName("vertexFunction"));
+	id ff = MSG(id)(d, sel_registerName("fragmentFunction"));
+	Class fc = (Class)[SweetMetalFunction class];
+	if (!vf || !ff || object_getClass(vf) != fc || object_getClass(ff) != fc) {
+		return 0;
+	}
+	SweetMetalFunction *v = (SweetMetalFunction *)vf, *f = (SweetMetalFunction *)ff;
+	char err[200], t[240];
+	struct swc_shader *vs = swc_shader_new(v->lib->bytes, v->lib->size, v->fname, 0, 0, 512, err, sizeof(err));
+	if (!vs) {
+		snprintf(t, sizeof(t), "SweetMetal: %s: %s", v->fname, err);
+		say(t);
+		return 0;
+	}
+	struct swc_shader *fs = swc_shader_new(f->lib->bytes, f->lib->size, f->fname, 0, 0, 512, err, sizeof(err));
+	if (!fs) {
+		snprintf(t, sizeof(t), "SweetMetal: %s: %s", f->fname, err);
+		say(t);
+		swc_shader_free(vs);
+		return 0;
+	}
+	SweetMetalPipelineC *p = make([SweetMetalPipelineC class]);
+	p->vs = vs;
+	p->fs = fs;
+	uint32_t nv, nf;
+	const uint32_t *cv = swc_shader_code(vs, &nv), *cf = swc_shader_code(fs, &nf);
+	if (sg_buffer_new(&dev, &p->vcode, (nv * 4 + 4095) & ~4095u) || sg_buffer_new(&dev, &p->fcode, (nf * 4 + 4095) & ~4095u)) {
+		say("SweetMetal: no memory for shader code");
+		return 0;
+	}
+	for (uint32_t i = 0; i < nv; i++) {
+		p->vcode.cpu[i] = cv[i];
+	}
+	for (uint32_t i = 0; i < nf; i++) {
+		p->fcode.cpu[i] = cf[i];
+	}
+	id vd = MSG(id)(d, sel_registerName("vertexDescriptor"));
+	if (vd) {
+		id as = MSG(id)(vd, sel_registerName("attributes")), ls = MSG(id)(vd, sel_registerName("layouts"));
+		SEL at = sel_registerName("objectAtIndexedSubscript:");
+		for (uint64_t i = 0; i < 16; i++) {
+			id a = MSG(id, uint64_t)(as, at, i);
+			if (a) {
+				p->attr[i].format = (uint32_t)MSG(uint64_t)(a, sel_registerName("format"));
+				p->attr[i].offset = (uint32_t)MSG(uint64_t)(a, sel_registerName("offset"));
+				p->attr[i].buffer = (uint32_t)MSG(uint64_t)(a, sel_registerName("bufferIndex"));
+			}
+		}
+		for (uint64_t i = 0; i < 31; i++) {
+			id l = MSG(id, uint64_t)(ls, at, i);
+			if (l) {
+				p->stride[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stride"));
+				p->step[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stepFunction"));
+			}
+		}
+	}
+	swc_shader_info(vs, err, sizeof(err));
+	snprintf(t, sizeof(t), "SweetMetal: compiled %s: %s", v->fname, err);
+	say(t);
+	swc_shader_info(fs, err, sizeof(err));
+	snprintf(t, sizeof(t), "SweetMetal: compiled %s: %s", f->fname, err);
+	say(t);
+	return p;
+}
+
 - (id)newRenderPipelineStateWithDescriptor:(id)d error:(id *)err
 {
 	if (err) {
 		*err = (id)0;
 	}
+	SweetMetalPipelineC *cp = d ? compiled_pipeline(d) : 0;
 	/*
 	 * Two fixed pipelines until there is a shader compiler: position from
 	 * vertex buffer 0 (float4) and the colour from fragment bytes 0; or, for
@@ -720,7 +972,7 @@ target_of(SweetMetalTexture *t)
 	if (label) {
 		CFStringGetCString((CFStringRef)label, l, sizeof(l), 0x08000100 /* UTF-8 */);
 	}
-	SweetMetalRPipe *p = make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] :
+	SweetMetalRPipe *p = cp ? (SweetMetalRPipe *)cp : make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] :
 	    strcmp(l, "sweet.texture") == 0 ? [SweetMetalPipelineTex class] : [SweetMetalRPipe class]);
 	/* colour attachment 0 blending: MTLRenderPipelineColorAttachmentDescriptor */
 	id ca = d ? MSG(id, uint64_t)(MSG(id)(d, sel_registerName("colorAttachments")), sel_registerName("objectAtIndexedSubscript:"), (uint64_t)0) : 0;
@@ -742,6 +994,80 @@ target_of(SweetMetalTexture *t)
 - (id)newCommandQueue
 {
 	return make([SweetMetalCommandQueue class]);
+}
+
+/* libraries: the .metallib's bytes, kept; functions compile when a pipeline uses them */
+static id
+library_of(const void *p, size_t n)
+{
+	if (!p || n < 4 || swc_library_functions(p, n) < 0) {
+		return (id)0;
+	}
+	SweetMetalLibrary *l = make([SweetMetalLibrary class]);
+	l->bytes = malloc(n);
+	if (!l->bytes) {
+		return (id)0;
+	}
+	memcpy(l->bytes, p, n);
+	l->size = n;
+	return l;
+}
+
+static id
+library_at(const char *path)
+{
+	int fd = open(path, 0);
+	if (fd < 0) {
+		return (id)0;
+	}
+	long n = lseek(fd, 0, 2);
+	void *b = n > 0 ? malloc((size_t)n) : 0;
+	id l = 0;
+	if (b && lseek(fd, 0, 0) == 0 && read(fd, b, (size_t)n) == n) {
+		l = library_of(b, (size_t)n);
+	}
+	free(b);
+	close(fd);
+	char t[200];
+	snprintf(t, sizeof(t), "SweetMetal: library %s: %s", path, l ? "ours" : "not read");
+	say(t);
+	return l;
+}
+
+- (id)newLibraryWithData:(id)data error:(id *)err
+{
+	if (err) {
+		*err = (id)0;
+	}
+	const void *p = 0;
+	size_t n = 0;
+	void *m = data ? dispatch_data_create_map((void *)data, &p, &n) : 0;
+	(void)m;
+	return library_of(p, n);
+}
+
+- (id)newLibraryWithFile:(id)path error:(id *)err
+{
+	if (err) {
+		*err = (id)0;
+	}
+	char t[512] = "";
+	if (!path || !CFStringGetCString((CFStringRef)path, t, sizeof(t), 0x08000100)) {
+		return (id)0;
+	}
+	return library_at(t);
+}
+
+- (id)newLibraryWithURL:(id)url error:(id *)err
+{
+	if (err) {
+		*err = (id)0;
+	}
+	unsigned char t[512];
+	if (!url || !CFURLGetFileSystemRepresentation((void *)url, 1, t, sizeof(t))) {
+		return (id)0;
+	}
+	return library_at((const char *)t);
 }
 
 - (id)newCommandQueueWithMaxCommandBufferCount:(uint64_t)n

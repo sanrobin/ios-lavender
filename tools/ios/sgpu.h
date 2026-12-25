@@ -64,6 +64,8 @@ struct sg_cmdbuf {
 	struct sg_tex tex;               /* sg_texture: for SG_TEXTURE draws */
 	const struct sg_buffer *border;  /* zeroed: TPL1 border colours */
 	uint32_t blend;                  /* RB_MRT_BLEND_CONTROL[0] for the next draws, 0: no blending (sg_blend_control) */
+	const uint32_t *ext;             /* compiled shaders' draw state (swcomp swc_emit_draw) for the next sg_draw: */
+	uint32_t next;                   /* replaces the built-in programs and constants; cleared by sg_draw */
 };
 
 enum { SG_READ = 1, SG_WRITE = 2 };

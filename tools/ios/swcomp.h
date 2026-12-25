@@ -42,4 +42,44 @@ void swc_free(struct swc_result *r);
 #ifdef __cplusplus
 }
 #endif
+
+/* ---- compiled shaders kept for drawing (swc_shader) and their draw state ---- */
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* a function's type in a library: 0 vertex, 1 fragment, 2 kernel, 3 unqualified (a bare module); -1 none */
+int swc_library_function_type(const void *lib, size_t size, const char *name);
+struct swc_shader;
+struct swc_shader *swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc_constant *fc,
+    unsigned nfc, unsigned gpu_id, char *err, size_t errlen);
+void swc_shader_free(struct swc_shader *s);
+int swc_shader_stage(const struct swc_shader *s);                       /* 0 vertex, 1 fragment, 2 compute */
+const uint32_t *swc_shader_code(const struct swc_shader *s, uint32_t *ndwords);  /* code + its constant data */
+uint32_t swc_shader_info(const struct swc_shader *s, char *t, size_t n);      /* one line for a log */
+
+struct swc_vattr {                      /* a vertex attribute as the Metal vertex descriptor gives it */
+	uint32_t attr;                  /* [[attribute(n)]] */
+	uint32_t vfmt, swap, isint;     /* a5xx_vtx_fmt, a3xx_color_swap, integer */
+	uint64_t gpu;                   /* address of the first vertex's attribute */
+	uint32_t size, stride;          /* bytes from there to the buffer's end; the layout's stride */
+	uint32_t instanced;
+};
+struct swc_buf {                        /* a Metal buffer binding: [[buffer(n)]] */
+	uint64_t gpu;                   /* 0: nothing bound */
+	uint32_t size;
+};
+/* MTLVertexFormat to vfmt/swap/isint; 0 if not served */
+int swc_vertex_format(uint32_t mtl, struct swc_vattr *a);
+/*
+ * The draw's shader state as PM4 (Mesa fd5_program_emit, fd5_emit_vertex_bufs,
+ * ir3_emit_user_consts / ubos / immediates, MIT): the program, the vertex
+ * fetch, both stages' constants. vs_code/fs_code: where swc_shader_code is in
+ * GPU memory. Returns the dwords written to out, 0 on error (err says why).
+ */
+uint32_t swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t vs_code, uint64_t fs_code,
+    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_buf *vbufs, const struct swc_buf *fbufs, unsigned nbufs,
+    uint32_t *out, uint32_t cap, char *err, size_t errlen);
+#ifdef __cplusplus
+}
+#endif
 #endif

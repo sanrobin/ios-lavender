@@ -24,3 +24,8 @@ $CC -D_DARWIN_C_SOURCE -c "$D/aircomp.c" -o "$O/aircomp.o"
 clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -fuse-ld=lld -Wl,-adhoc_codesign -o "$O/aircomp" \
     "$O/aircomp.o" "$O/swcomp.o" $(cat "$B/archives.txt") -lc++ -lz -lm
 ls -la "$O/aircomp"
+# SweetMetal with the compiler in it (replaces build.sh's SweetMetal; run build.sh first for SweetMetal.o, sgpu.o)
+clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -fuse-ld=lld -Wl,-adhoc_codesign -bundle -o "$O/SweetMetal" \
+    "$O/SweetMetal.o" "$O/sgpu.o" "$O/swcomp.o" $(cat "$B/archives.txt") -lc++ -lz -lm -lobjc \
+    -framework CoreFoundation -framework Foundation -framework Metal -framework IOKit -framework IOSurface
+ls -la "$O/SweetMetal"

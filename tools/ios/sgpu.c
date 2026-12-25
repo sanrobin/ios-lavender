@@ -484,7 +484,7 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
     uint32_t first, uint32_t count, uint32_t prim)
 {
-	if (!room(cb, 600 + nvec4 * 4) || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
+	if (!room(cb, 600 + nvec4 * 4 + cb->next) || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
 	    (t->pitch & 63) || t->pitch < t->width * 4 || count == 0 || stride == 0 || nvec4 > 16 ||
 	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || vboffset + (uint64_t)stride * (first + count) > vb->size) {
 		cb->err = 1;
@@ -536,6 +536,15 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		reg1(cb, 0xe1a9, 1u | 0xffffu << 16);                   /* RB_BLEND_CNTL: ENABLE_BLEND mrt 0, sample mask */
 	}
 	prim &= 0xff;
+	if (cb->ext) {
+		/* compiled shaders: their program, vertex fetch and constants (swc_emit_draw), after the base state */
+		for (uint32_t i = 0; i < cb->next; i++) {
+			put(cb, cb->ext[i]);
+		}
+		cb->ext = 0;
+		cb->next = 0;
+		goto draw;
+	}
 	pkt7(cb, CP_LOAD_STATE4, 3);                            /* VS program, SB4_VS_SHADER */
 	put(cb, (SS4_INDIRECT << 16) | (8u << 18) | (vs->units << 22));
 	put(cb, ((uint32_t)vs->code.gpu & ~3u) | ST4_SHADER); put(cb, (uint32_t)(vs->code.gpu >> 32));
@@ -550,6 +559,7 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 			put(cb, fsconsts[i]);
 		}
 	}
+draw:
 	pkt7(cb, 56, 3); put(cb, prim | (2u << 6)); put(cb, 1); put(cb, count);       /* CP_DRAW_INDX_OFFSET: auto index, 1 instance */
 	/* FIRST is in the fetch base (VFD_INDEX_OFFSET stays 0) */
 	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
