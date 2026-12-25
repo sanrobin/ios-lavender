@@ -1,0 +1,35 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0301: surfaces with rows the GPU can read
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -533,6 +533,28 @@
+ 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
+ 		return kIOReturnBadArgument;
+ 	}
++	/*
++	 * 0301: SpringBoard's still picture of the blurred wallpaper (App Library
++	 * at rest) came with rows padded to 32 bytes (1125 pixels: 4512). The GPU
++	 * wants 64; CoreAnimation then left the picture out: a black background.
++	 * Only a size that is that automatic padding is widened, never memory the
++	 * caller laid out itself.
++	 */
++	uint64_t tight = (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement;
++	if (s->bytesPerElement == 4 && s->elementWidth == 1 && (s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) != 0 &&
++	    s->bytesPerRow == ((tight + 31) & ~31ull) &&
++	    props->getObject("IOSurfaceAddress") == NULL && props->getObject("IOSurfacePlaneInfo") == NULL) {
++		static uint32_t told;
++		uint32_t asked = s->bytesPerRow;
++		s->bytesPerRow = sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement);
++		if (told < 24) {
++			char who[32];
++			told++;
++			proc_selfname(who, sizeof(who));
++			IOLog("SWEET SURF: %s: %ux%u fmt 0x%x: rows %u -> %u for the GPU\n", who, s->width, s->height,
++			    s->pixelFormat, asked, s->bytesPerRow);
++		}
++	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 
+ 	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
