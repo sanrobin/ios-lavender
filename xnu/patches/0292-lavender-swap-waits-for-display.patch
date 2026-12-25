@@ -1,0 +1,99 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0292: the window server waits for the display, a full ring is waited for
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2054,6 +2054,26 @@
+ 	gw(0x807, g.wptr & 1023);
+ }
+ 
++/*
++ * 0292: under sweet_gpu_mtx, released while asleep. A full ring is waited for:
++ * the CPU copy it used to fall back to read frames the GPU had not drawn yet
++ * (a black band on the panel, boot 360).
++ */
++static int
++present_room(void)
++{
++	uint64_t t0 = mach_absolute_time();
++	while (((g.wptr - gr(0x806)) & 1023) > 600) {
++		if (gpu_hung || us_since(t0) > 2000000) {
++			return -1;
++		}
++		lck_mtx_unlock(&sweet_gpu_mtx);
++		IOSleep(1);
++		lck_mtx_lock(&sweet_gpu_mtx);
++	}
++	return 0;
++}
++
+ static uint32_t
+ present_fence(void)
+ {
+@@ -2089,7 +2109,7 @@
+ 		return -1;
+ 	}
+ 	lck_mtx_lock(&sweet_gpu_mtx);           /* 0291: held briefly by everybody but the start and the tests */
+-	if (((g.wptr - gr(0x806)) & 1023) > 600) {     /* 0269: the ring is full of submissions */
++	if (present_room()) {
+ 		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		return -1;
+ 	}
+@@ -2187,7 +2207,7 @@
+ 		return -1;
+ 	}
+ 	lck_mtx_lock(&sweet_gpu_mtx);           /* 0291: held briefly by everybody but the start and the tests */
+-	if (((g.wptr - gr(0x806)) & 1023) > 600) {
++	if (present_room()) {
+ 		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		return -1;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,6 +37,7 @@
+ #include "SweetSurface.h"
+ 
+ /* 0259: frame statistics, logged every 5 s from the vsync timer */
++static volatile bool sweet_fb_paced;    /* 0292: the last frame shown was a GPU copy */
+ static uint32_t sweet_fbst_swaps, sweet_fbst_replaced, sweet_fbst_gpu, sweet_fbst_cpu1, sweet_fbst_cpun;
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+@@ -667,6 +668,7 @@
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 			fb->fDirty = false;
++			IOLockWakeup(fb->fLock, &fb->fDirty, false);
+ 			memcpy(taken, fb->fPendHold, sizeof(taken));
+ 			bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 		}
+@@ -685,6 +687,7 @@
+ 		uint32_t before = sweet_fbst_gpu;
+ 		fb->present(rec);
+ 		by_gpu = sweet_fbst_gpu != before;
++		sweet_fb_paced = by_gpu;
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 		IOLockLock(fb->fLock);
+ 		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+@@ -754,6 +757,20 @@
+ 		}
+ 	}
+ 	IOLockLock(fLock);
++	/*
++	 * 0292: wait until the frame before has been taken for the panel. Without
++	 * it the window server ran up to 2 s ahead of the GPU (boot 360) and the
++	 * copies queued behind frames nobody would see. At most 100 ms.
++	 */
++	if (sweet_fb_paced && fDirty && !fPowerOff) {
++		AbsoluteTime until;
++		clock_interval_to_deadline(100, kMillisecondScale, &until);
++		while (fDirty && !fPowerOff) {
++			if (IOLockSleepDeadline(fLock, &fDirty, until, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
++	}
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	sweet_fbst_swaps++;
+ 	if (fDirty) {
