@@ -153,6 +153,110 @@ static uint32_t t_n, t_draws, t_dwords, t_bos;
 static int lenient;     /* the window server: a refused draw is left out, the rest of the frame is drawn */
 #define BB_FLAG "/private/var/sweet-shaders/backboardd-once"
 extern int rename(const char *, const char *);
+extern int fsync(int);
+extern long pwrite(int, const void *, unsigned long, long);
+extern int kill(int, int);
+extern int getpid(void);
+extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+
+/*
+ * May the window server draw with Metal? The kernel has said yes already
+ * (boot-arg sweetgpuwin=1, or HakiosGPU does not open). One record on the
+ * card: the boot it was written in, whether Metal lasted HEALTHY_NS there,
+ * and how many boots in a row before did not.
+ *   first start in a boot: Metal
+ *   another start in the same boot: the one before died, so the CPU until
+ *     the next boot
+ *   MAX_BAD boots in a row that did not last: the CPU until "bb"
+ *   the record cannot be read or written: the CPU
+ * The one-time flag of go file "bb" starts afresh.
+ */
+#define WS_STATE "/private/var/sweet-shaders/window-server"
+#define HEALTHY_NS 60000000000ull
+#define MAX_BAD 2
+struct ws_state { char magic[8], session[40]; uint32_t healthy, bad, pad[2]; };
+static struct ws_state ws;
+static uint64_t ws_start;       /* 0: nothing left to note */
+static uint32_t ws_fails;       /* command buffers in a row that the GPU did not do */
+
+static int
+ws_write(void)
+{
+	int f = open(WS_STATE, 0x202 /* O_RDWR | O_CREAT */, 0666);
+	if (f < 0) {
+		return -1;
+	}
+	int r = pwrite(f, &ws, sizeof(ws), 0) == (long)sizeof(ws) && fsync(f) == 0 ? 0 : -1;    /* now: the phone may stop next */
+	close(f);
+	return r;
+}
+
+static BOOL
+ws_allowed(void)
+{
+	static int asked;
+	char t[160];
+	struct ws_state old;
+	size_t len = sizeof(ws.session) - 1;
+	if (asked++) {
+		return 0;
+	}
+	memset(&old, 0, sizeof(old));
+	memset(&ws, 0, sizeof(ws));
+	memcpy(ws.magic, "sweetws1", 8);
+	if (sysctlbyname("kern.bootsessionuuid", ws.session, &len, 0, 0) || ws.session[0] == 0) {
+		say("SweetMetal: window server: no boot session: CPU");
+		return 0;
+	}
+	int f = open(WS_STATE, 0);
+	if (f >= 0) {
+		if (read(f, &old, sizeof(old)) != (long)sizeof(old) || strncmp(old.magic, "sweetws1", 8)) {
+			memset(&old, 0, sizeof(old));
+		}
+		close(f);
+	}
+	const char *why = "first start in this boot";
+	BOOL yes = 1;
+	if (rename(BB_FLAG, BB_FLAG ".used") == 0) {
+		why = "asked for";
+	} else if (strncmp(old.session, ws.session, sizeof(ws.session)) == 0) {
+		why = "it ended in this boot already";
+		yes = 0;
+	} else if (old.session[0]) {
+		ws.bad = old.healthy ? 0 : old.bad + 1;
+		if (ws.bad >= MAX_BAD) {
+			why = "it did not last in the boots before";
+			yes = 0;
+		}
+	}
+	if (yes && ws_write()) {
+		why = "its record cannot be written";
+		yes = 0;
+	}
+	snprintf(t, sizeof(t), "SweetMetal: window server: %s (%s; short boots before: %u)", yes ? "Metal" : "CPU", why, ws.bad);
+	say(t);
+	ws_start = yes ? sg_now_ns() : 0;
+	return yes;
+}
+
+/* after each command buffer (one queue) */
+static void
+ws_note(BOOL done)
+{
+	if (done) {
+		ws_fails = 0;
+		if (ws_start && sg_now_ns() - ws_start > HEALTHY_NS) {
+			ws_start = 0;
+			ws.healthy = 1;
+			ws.bad = 0;
+			say(ws_write() ? "SweetMetal: window server: record not written" : "SweetMetal: window server: Metal lasted a minute");
+		}
+	} else if (++ws_fails >= 3) {
+		/* a GPU that stopped: the next start draws with the CPU */
+		say("SweetMetal: window server: the GPU does not answer: ending, the next start uses the CPU");
+		kill(getpid(), 9);
+	}
+}
 
 /* --- answers for what nothing implements --- */
 static Protocol *protos[40];
@@ -708,6 +812,7 @@ surf_unref(uint32_t h)
 
 @interface SweetMetalCommandBuffer : SweetObject {
 @public
+	BOOL refused;           /* the kernel did not take it */
 	struct sg_cmdbuf cb;
 	struct sg_buffer upload;        /* -setVertexBytes: data, bump-allocated */
 	uint64_t used;
@@ -777,6 +882,11 @@ finish(void *p)
 			say(t);
 		}
 		cb->status = r == 0 ? 4 : 5;
+		if (lenient) {
+			ws_note(r == 0);
+		}
+	} else if (lenient && cb->refused) {
+		ws_note(0);
 	}
 	if (lenient && cb->t1) {
 		t_done += sg_now_ns() - cb->t1;
@@ -910,6 +1020,7 @@ make(Class c)
 	uint64_t now = sg_now_ns();
 	sg_use_first(&cb, &upload, used);
 	int r = ok ? sg_commit(&cb) : -1;
+	refused = ok && r;      /* by the kernel, not by the encoder */
 	if (lenient) {
 		t1 = sg_now_ns();
 		t_enc += now - t0;
@@ -1545,13 +1656,9 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	char t[120];
 	snprintf(t, sizeof(t), "SweetMetal: -initWithAcceleratorPort: %u", port);
 	say(t);
-	/*
-	 * Only the test program, and the window server once per flag file: it
-	 * takes the flag away before anything else, so after a crash its next
-	 * start draws with the CPU again. (go file "bb" of mtldev sets it.)
-	 */
+	/* only the test program, and the window server while it goes well */
 	if (strcmp(getprogname(), "sweet-gputest") != 0 &&
-	    !(strcmp(getprogname(), "backboardd") == 0 && rename(BB_FLAG, BB_FLAG ".used") == 0)) {
+	    !(strcmp(getprogname(), "backboardd") == 0 && dev.conn && ws_allowed())) {
 		return (id)0;
 	}
 	lenient = strcmp(getprogname(), "backboardd") == 0;

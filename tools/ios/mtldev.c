@@ -1298,14 +1298,17 @@ dump_class(struct sg_device *d, id c)
 	}
 }
 
-/* go file "bb": the window server draws with Metal, once: the flag SweetMetal looks for, then a restart of backboardd */
+/*
+ * Go file "bb": the window server starts afresh with Metal (the flag SweetMetal looks for, then a restart of backboardd).
+ * To test the fall-back: "bk" only stops backboardd; "bs" first notes a boot before that did not last.
+ */
 extern int proc_listallpids(void *, int);
 extern int proc_name(int, void *, uint32_t);
 extern int kill(int, int);
 extern int strcmp(const char *, const char *);
 extern int chmod(const char *, int);
 static void
-restart_window_server(struct sg_device *d)
+restart_window_server(struct sg_device *d, int how)
 {
 	static int pids[2048];
 	char name[64], t[120];
@@ -1317,9 +1320,22 @@ restart_window_server(struct sg_device *d)
 	}
 	mkdir("/private/var/sweet-shaders", 0777);
 	chmod("/private/var/sweet-shaders", 0777);
-	int f = open("/private/var/sweet-shaders/backboardd-once", 0x601, 0666);
-	if (f >= 0) {
-		close(f);
+	int f = -1;
+	if (how == 'b') {
+		f = open("/private/var/sweet-shaders/backboardd-once", 0x601, 0666);
+		if (f >= 0) {
+			close(f);
+		}
+	} else if (how == 's') {
+		/* as if the boot before had been the first one that did not last (SweetMetal.m struct ws_state) */
+		struct { char magic[8], session[40]; uint32_t healthy, bad, pad[2]; } w = { "sweetws", "another-boot", 0, 1, { 0 } };
+		w.magic[7] = '1';
+		f = open("/private/var/sweet-shaders/window-server", 0x601, 0666);
+		if (f >= 0) {
+			write(f, &w, sizeof(w));
+			close(f);
+			chmod("/private/var/sweet-shaders/window-server", 0666);
+		}
 	}
 	int n = proc_listallpids(pids, sizeof(pids));
 	for (int i = 0; i < n && i < 2048; i++) {
@@ -1431,9 +1447,9 @@ main(int argc, char **argv)
 	for (unsigned i = 0; i < sizeof(gotext) - 1 && argv[2][i]; i++) {
 		gotext[i] = argv[2][i];
 	}
-	if (gotext[0] == 'b' && gotext[1] == 'b') {
+	if (gotext[0] == 'b' && (gotext[1] == 'b' || gotext[1] == 'k' || gotext[1] == 's')) {
 		(void)sg_open(&d);
-		restart_window_server(&d);
+		restart_window_server(&d, gotext[1]);
 		return 0;
 	}
 	if (gotext[0] == 'l' && gotext[1] == 's') {
