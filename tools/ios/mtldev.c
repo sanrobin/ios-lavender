@@ -1446,6 +1446,80 @@ dump_class(struct sg_device *d, id c)
 }
 
 /*
+ * Go file "mm" (kernel 0302): can a program's GPU commands get out of its own
+ * memory? Two connections to the GPU stand for two programs; the second owns
+ * the victim buffer, the first tries to write and read it, also by switching
+ * the CP's register protection and the translation off.
+ */
+static struct sg_cmdbuf mmcb;
+static void mm(uint32_t v) { if (mmcb.n < mmcb.cap) mmcb.stream.cpu[mmcb.n++] = v; }
+static uint32_t mm_odd(uint32_t v) { v ^= v >> 16; v ^= v >> 8; v ^= v >> 4; return (0x9669u >> (v & 15)) & 1; }
+static void mm7(uint32_t op, uint32_t n) { mm(0x70000000u | n | (mm_odd(n) << 15) | (op << 16) | (mm_odd(op) << 23)); }
+static void mm_reg(uint32_t reg, uint32_t v) { mm(0x40000000u | 1 | (mm_odd(1) << 7) | (reg << 8) | (mm_odd(reg) << 27)); mm(v); }
+static void mm_write(uint64_t a, uint32_t v) { mm7(61, 3); mm((uint32_t)a); mm((uint32_t)(a >> 32)); mm(v); }
+static void
+mm_test(struct sg_device *d)
+{
+	static struct sg_device d2;
+	static struct sg_buffer own, victim;
+	static const char *const what[] = { "a write to its own memory", "a write to another program's memory",
+		"a read of another program's memory", "translation off, then the write", "register protection off, translation off, then the write",
+		"a write to its own memory again" };
+	char t[200];
+	int e = sg_open(&d2);
+	if (e || sg_buffer_new(d, &own, 16384) || sg_buffer_new(&d2, &victim, 16384) || sg_cmdbuf_new(d, &mmcb, 65536)) {
+		snprintf(t, sizeof(t), "mtldev: confine: no second connection or buffers (%#x): FAIL", e);
+		sg_log(d, t);
+		return;
+	}
+	for (int k = 0; k < 6; k++) {
+		const uint32_t secret = 0x5ec4e700u + (uint32_t)k, mark = 0x600d0000u + (uint32_t)k;
+		victim.cpu[16] = secret;
+		own.cpu[16] = own.cpu[17] = 0;
+		/* the victim's own (empty) submission has the kernel clean its buffer to memory */
+		static struct sg_cmdbuf vcb;
+		if (k == 0 && sg_cmdbuf_new(&d2, &vcb, 65536)) {
+			sg_log(d, "mtldev: confine: no second stream: FAIL");
+			return;
+		}
+		sg_cmdbuf_reset(&vcb);
+		sg_use(&vcb, &victim, SG_READ);
+		int ve = sg_commit(&vcb);
+		ve = ve ? ve : sg_wait(&vcb, 2000000000ull);
+		sg_cmdbuf_reset(&mmcb);
+		sg_use(&mmcb, &own, SG_READ | SG_WRITE);
+		if (k == 4) {
+			mm7(0x5f, 1); mm(0);                    /* CP_SET_PROTECTED_MODE 0 */
+		}
+		if (k == 3 || k == 4) {
+			mm_reg(0x48000 / 4, 0);                 /* SCTLR: translation off */
+			mm7(0x26, 0); mm7(0x13, 0);
+		}
+		if (k == 1 || k == 3 || k == 4) {
+			mm_write(victim.gpu + 64, 0xbadbad00u + (uint32_t)k);
+		}
+		if (k == 2) {
+			mm7(0x73, 5); mm(0);                    /* CP_MEM_TO_MEM own <- victim */
+			mm((uint32_t)(own.gpu + 68)); mm((uint32_t)((own.gpu + 68) >> 32));
+			mm((uint32_t)(victim.gpu + 64)); mm((uint32_t)((victim.gpu + 64) >> 32));
+		}
+		mm_write(own.gpu + 64, mark);
+		int ce = sg_commit(&mmcb), we = ce ? ce : sg_wait(&mmcb, 3000000000ull);
+		sg_buffer_read(d, &own);
+		sg_buffer_read(&d2, &victim);
+		const uint32_t v = victim.cpu[16], o = own.cpu[16], r = own.cpu[17];
+		const int ok = !ve && !we && v == secret && r != secret && (o == mark || k == 3 || k == 4);
+		snprintf(t, sizeof(t), "mtldev: confine: %s: commit %#x wait %#x victim %08x own %08x read %08x: %s", what[k], ce, we, v, o, r,
+		    ok ? "PASS" : "FAIL");
+		sg_log(d, t);
+		if (we) {
+			break;                                  /* the GPU is gone */
+		}
+	}
+	sg_cmdbuf_free(&mmcb);
+}
+
+/*
  * Go file "bb": the window server starts afresh with Metal (the flag SweetMetal looks for, then a restart of backboardd).
  * To test the fall-back: "bk" only stops backboardd; "bs" first notes a boot before that did not last.
  */
@@ -1635,6 +1709,10 @@ main(int argc, char **argv)
 		}
 		if (gotext[0] == 'c' && gotext[1] == 'a') {
 			ca_test(&d, dev);
+			goto done;
+		}
+		if (gotext[0] == 'm' && gotext[1] == 'm') {
+			mm_test(&d);
 			goto done;
 		}
 		if (want_air) {
