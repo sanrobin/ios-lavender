@@ -5,6 +5,6 @@ install-name: '/usr/lib/libobjc.A.dylib'
 current-version: 1
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ _objc_getClass, _objc_allocateClassPair, _objc_registerClassPair, _class_addMethod, _sel_registerName, _sel_getName, _objc_getProtocol, _class_addProtocol, _object_getClass, _objc_msgSend, _objc_msgSendSuper, _objc_msgSendSuper2, __objc_empty_cache, _class_createInstance, _protocol_getMethodDescription ]
+    symbols: [ _objc_getClass, _objc_allocateClassPair, _objc_registerClassPair, _class_addMethod, _sel_registerName, _sel_getName, _objc_getProtocol, _class_addProtocol, _object_getClass, _objc_msgSend, _objc_msgSendSuper, _objc_msgSendSuper2, __objc_empty_cache, _class_createInstance, _protocol_getMethodDescription, _class_copyMethodList, _class_copyIvarList, _class_getSuperclass, _class_getName, _method_getName, _method_getTypeEncoding, _ivar_getName, _ivar_getTypeEncoding, _ivar_getOffset ]
     objc-classes: [ NSObject ]
 ...

@@ -43,6 +43,17 @@ extern int mkdir(const char *, unsigned short);
 extern void *dlopen(const char *, int);
 extern char *dlerror(void);
 extern id objc_getClass(const char *);
+extern id object_getClass(id);
+extern id class_getSuperclass(id);
+extern const char *class_getName(id);
+extern void **class_copyMethodList(id, unsigned int *);
+extern void **class_copyIvarList(id, unsigned int *);
+extern SEL method_getName(void *);
+extern const char *sel_getName(SEL);
+extern const char *method_getTypeEncoding(void *);
+extern const char *ivar_getName(void *);
+extern const char *ivar_getTypeEncoding(void *);
+extern long ivar_getOffset(void *);
 extern void *IOSurfaceLookup(uint32_t);
 extern int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
 extern int getpid(void);
@@ -411,21 +422,11 @@ library(id dev, const char *path)
 	    (id)CFStringCreateWithCString(0, path, 0x08000100), 0);
 }
 
-static void
-metal_compiled(struct sg_device *d, id dev)
+/* green quad over x -1..0, y -1..1 before the matrix, over blue, with two of our functions; pixels in pix; the status, 0: refused */
+static uint64_t
+compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
 {
 	char t[160];
-	id qc = library(dev, "/System/Library/Frameworks/QuartzCore.framework/default.metallib");
-	id mine = library(dev, "/private/var/sweet-fs_color.bc");
-	id vf = qc ? ((id (*)(id, SEL, id))objc_msgSend)(qc, SEL_("newFunctionWithName:"),
-	    (id)CFStringCreateWithCString(0, "std_vert0_lpf", 0x08000100)) : 0;
-	id ff = mine ? ((id (*)(id, SEL, id))objc_msgSend)(mine, SEL_("newFunctionWithName:"),
-	    (id)CFStringCreateWithCString(0, "fs_color", 0x08000100)) : 0;
-	snprintf(t, sizeof(t), "mtldev: compiled: libraries %p %p, functions %p %p", (void *)qc, (void *)mine, (void *)vf, (void *)ff);
-	sg_log(d, t);
-	if (!vf || !ff) {
-		return;
-	}
 	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
 	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 256, 256, 0);
 	id tex = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
@@ -433,7 +434,7 @@ metal_compiled(struct sg_device *d, id dev)
 	id vd = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLVertexDescriptor"), SEL_("vertexDescriptor"));
 	if (!pd || !vd || !tex) {
 		sg_log(d, "mtldev: compiled: no descriptors");
-		return;
+		return 0;
 	}
 	id as = ((id (*)(id, SEL))objc_msgSend)(vd, SEL_("attributes"));
 	for (int k = 0; k < 2; k++) {
@@ -459,7 +460,7 @@ metal_compiled(struct sg_device *d, id dev)
 	if (!pso || !a0 || !q) {
 		snprintf(t, sizeof(t), "mtldev: compiled: pipeline %p: not set up", (void *)pso);
 		sg_log(d, t);
-		return;
+		return 0;
 	}
 	MTLClearColor blue = { 0, 0, 1, 1 };
 	((void (*)(id, SEL, id))objc_msgSend)(a0, SEL_("setTexture:"), tex);
@@ -473,10 +474,9 @@ metal_compiled(struct sg_device *d, id dev)
 		-1, 1, 0, 1, 0, 1, 0, 1,
 		0, 1, 0, 1, 0, 1, 0, 1,
 	};
-	static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	((void (*)(id, SEL, id))objc_msgSend)(enc, SEL_("setRenderPipelineState:"), pso);
 	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), vtx, sizeof(vtx), 0);
-	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), ident, sizeof(ident), 2);
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("setVertexBytes:length:atIndex:"), matrix, 64, 2);
 	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
 	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
 	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
@@ -485,20 +485,110 @@ metal_compiled(struct sg_device *d, id dev)
 	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
 	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
 	    pix, 1024, r, 0);
-	uint32_t green = 0, blue_ = 0;
+	return st;
+}
+
+/* pixels of [x0,x1) x [y0,y1) within 1 of c in every channel (and, inside = 0, of the rest) */
+static uint32_t
+count_px(int x0, int y0, int x1, int y1, uint32_t c, int inside)
+{
+	uint32_t n = 0;
 	for (int y = 0; y < 256; y++) {
 		for (int x = 0; x < 256; x++) {
-			uint32_t v = pix[y * 256 + x];
-			if (x < 128) {
-				green += v == 0xff00ff00u;
-			} else {
-				blue_ += v == 0xff0000ffu;
+			uint32_t v = pix[y * 256 + x], ok = 1;
+			if ((x >= x0 && x < x1 && y >= y0 && y < y1) != inside) {
+				continue;
 			}
+			for (int k = 0; k < 32; k += 8) {
+				int a = (int)((v >> k) & 0xff) - (int)((c >> k) & 0xff);
+				ok &= a >= -1 && a <= 1;
+			}
+			n += ok;
 		}
 	}
-	snprintf(t, sizeof(t), "mtldev: compiled: st %llu, left %u/32768 green (%08x), right %u/32768 blue (%08x)%s", (unsigned long long)st,
-	    green, pix[128 * 256 + 64], blue_, pix[128 * 256 + 192], st == 4 && green == 32768 && blue_ == 32768 ? ": COMPILED SHADERS DRAW" : "");
+	return n;
+}
+
+static void
+check_draw(struct sg_device *d, id dev, const char *what, id vf, id ff, const float *m, int x0, int y0, int x1, int y1, uint32_t c)
+{
+	char t[160];
+	uint64_t st = compiled_draw(d, dev, vf, ff, m);
+	uint32_t want = (uint32_t)((x1 - x0) * (y1 - y0)), in = count_px(x0, y0, x1, y1, c, 1), out = count_px(x0, y0, x1, y1, 0xff0000ffu, 0);
+	snprintf(t, sizeof(t), "mtldev: %s: st %llu, %u/%u %08x (is %08x), rest %u/%u: %s", what, (unsigned long long)st, in, want, c,
+	    pix[(y0 + y1) / 2 * 256 + (x0 + x1) / 2], out, 65536 - want, st == 4 && in == want && out == 65536 - want ? "PASS" : "FAIL");
 	sg_log(d, t);
+}
+
+static id
+function(id lib, const char *name)
+{
+	return lib ? ((id (*)(id, SEL, id))objc_msgSend)(lib, SEL_("newFunctionWithName:"),
+	    (id)CFStringCreateWithCString(0, name, 0x08000100)) : 0;
+}
+
+static id
+special(id lib, const char *name, id values, id *err)
+{
+	return lib ? ((id (*)(id, SEL, id, id, id *))objc_msgSend)(lib, SEL_("newFunctionWithName:constantValues:error:"),
+	    (id)CFStringCreateWithCString(0, name, 0x08000100), values, err) : 0;
+}
+
+static void
+set_const(id v, const void *p, uint64_t type, uint64_t index)
+{
+	((void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(v, SEL_("setConstantValue:type:atIndex:"), p, type, index);
+}
+
+/*
+ * Step eight and nine (boots 302, 304): compiled draws, then function
+ * constants: fs_const.ll (a bool, a float4, an optional uchar by name), and
+ * QuartzCore's uber pair fixed_vert_lpf_spc + fixed_frag_lph_cpf with every
+ * texture and buffer switched off: the vertex colour when the blend function
+ * (30) is not set, nothing (zero) when it is set to 0, as the PC compile says.
+ */
+static void
+metal_compiled(struct sg_device *d, id dev)
+{
+	static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	/* columns: x/2 + 1/2, y/4 + 1/2: the quad lands on x 128..192, rows 32..96; transposed it would not */
+	static const float moved[16] = { 0.5f, 0, 0, 0, 0, 0.25f, 0, 0, 0, 0, 1, 0, 0.5f, 0.5f, 0, 1 };
+	const uint64_t BOOL_ = 53, UCHAR = 49, FLOAT4 = 6;
+	char t[160];
+	id qc = library(dev, "/System/Library/Frameworks/QuartzCore.framework/default.metallib");
+	id vs = function(qc, "std_vert0_lpf"), fs = function(library(dev, "/private/var/sweet-fs_color.bc"), "fs_color");
+	check_draw(d, dev, "compiled", vs, fs, ident, 0, 0, 128, 256, 0xff00ff00u);
+	check_draw(d, dev, "compiled, matrix", vs, fs, moved, 128, 32, 192, 96, 0xff00ff00u);
+
+	id cl = library(dev, "/private/var/sweet-fs_const.bc");
+	id (*new_)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+	id e = 0, v = new_(objc_getClass("MTLFunctionConstantValues"), SEL_("new"));
+	static const uint8_t yes = 1, no = 0, full = 255;
+	static const float tint[4] = { 0.25f, 0.5f, 0, 1 };
+	set_const(v, &yes, BOOL_, 1);
+	id f = special(cl, "fs_const", v, &e);
+	snprintf(t, sizeof(t), "mtldev: constants, required one missing: function %p error %p: %s", (void *)f, (void *)e, !f && e ? "PASS" : "FAIL");
+	sg_log(d, t);
+	set_const(v, tint, FLOAT4, 7);
+	check_draw(d, dev, "constants, tint", vs, special(cl, "fs_const", v, &e), ident, 0, 0, 128, 256, 0xff408000u);
+	((void (*)(id, SEL, const void *, uint64_t, id))objc_msgSend)(v, SEL_("setConstantValue:type:withName:"), &full, UCHAR,
+	    (id)CFStringCreateWithCString(0, "extra", 0x08000100));
+	check_draw(d, dev, "constants, by name", vs, special(cl, "fs_const", v, &e), ident, 0, 0, 128, 256, 0xff4080ffu);
+	set_const(v, &no, BOOL_, 1);
+	check_draw(d, dev, "constants, bool off", vs, special(cl, "fs_const", v, &e), ident, 0, 0, 128, 256, 0xffff00ffu);
+
+	static const uint8_t off[64];
+	struct { uint64_t location, length; } r = { 8, 21 };
+	id u = new_(objc_getClass("MTLFunctionConstantValues"), SEL_("new"));
+	set_const(u, off, BOOL_, 0);
+	set_const(u, off, BOOL_, 4);
+	set_const(u, off, BOOL_, 5);
+	set_const(u, off, UCHAR, 6);
+	((void (*)(id, SEL, const void *, uint64_t, __typeof__(r)))objc_msgSend)(u, SEL_("setConstantValues:type:withRange:"), off, BOOL_, r);
+	id uv = special(qc, "fixed_vert_lpf_spc", u, &e);
+	check_draw(d, dev, "uber pair", uv, special(qc, "fixed_frag_lph_cpf", u, &e), moved, 128, 32, 192, 96, 0xff00ff00u);
+	set_const(u, off, UCHAR, 30);
+	check_draw(d, dev, "uber pair, blend 0", uv, special(qc, "fixed_frag_lph_cpf", u, &e), moved, 128, 32, 192, 96, 0);
 }
 
 /*
@@ -724,6 +814,29 @@ metal_fill(struct sg_device *d, id dev)
 	sg_log(d, t);
 }
 
+/* a class's methods and instance variables, and its superclasses' up to NSObject (go file "dump") */
+static void
+dump_class(struct sg_device *d, id c)
+{
+	char t[120];
+	for (; c && class_getName(c)[0] == 'M'; c = class_getSuperclass(c)) {
+		unsigned int n = 0;
+		snprintf(t, sizeof(t), "mtldev: class %s", class_getName(c));
+		sg_log(d, t);
+		void **m = class_copyMethodList(c, &n);
+		for (unsigned int i = 0; i < n; i++) {
+			snprintf(t, sizeof(t), "mtldev:  -%s %s", sel_getName(method_getName(m[i])), method_getTypeEncoding(m[i]));
+			sg_log(d, t);
+		}
+		n = 0;
+		m = class_copyIvarList(c, &n);
+		for (unsigned int i = 0; i < n; i++) {
+			snprintf(t, sizeof(t), "mtldev:  ivar +%ld %s %s", ivar_getOffset(m[i]), ivar_getName(m[i]), ivar_getTypeEncoding(m[i]));
+			sg_log(d, t);
+		}
+	}
+}
+
 int
 main(void)
 {
@@ -743,13 +856,16 @@ main(void)
 	 * boot 264/266: jetsam killed us (per-process limit) when IOSurfaceLookup
 	 * mapped an 11 MB screen surface, launchd's JetsamMemoryLimit or not.
 	 * As root, raise our own limit: MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES
-	 * (8) to log it, MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT (6) to 512 MB.
+	 * (8) to log it, MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES (7) to 200 MB.
 	 */
 	{
 		int32_t lim[4] = { 0, 0, 0, 0 };
 		int g8 = memorystatus_control(8, getpid(), 0, lim, sizeof(lim));
-		int s6 = memorystatus_control(6, getpid(), 512, 0, 0);
-		snprintf(t, sizeof(t), "mtldev: memory limit %d MB (active %d, inactive %d MB, get %d); set to 512 MB: %d", lim[0], lim[0], lim[2], g8, s6);
+		/* command 6 is compiled out of this kernel (CONFIG_JETSAM off); 7, SET_MEMLIMIT_PROPERTIES, is not */
+		int32_t want[4] = { 200, 0, 200, 0 }, now[4] = { 0, 0, 0, 0 };
+		int s7 = memorystatus_control(7, getpid(), 0, want, sizeof(want));
+		(void)memorystatus_control(8, getpid(), 0, now, sizeof(now));
+		snprintf(t, sizeof(t), "mtldev: memory limit %d MB (get %d); set to 200 MB: %d, now %d MB", lim[0], g8, s7, now[0]);
 		sg_log(&d, t);
 	}
 	int go = 0;
@@ -792,6 +908,12 @@ main(void)
 			metal_uvmap(&d, dev);
 			metal_texture(&d, dev);
 			metal_blend(&d, dev);
+		}
+		if (gotext[0] == 'd') {
+			id v = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLFunctionConstantValues"), SEL_("new"));
+			dump_class(&d, v ? object_getClass(v) : 0);
+			dump_class(&d, objc_getClass("MTLFunctionConstant"));
+			dump_class(&d, objc_getClass("MTLFunctionConstantInternal"));
 		}
 		if (want_air) {
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");

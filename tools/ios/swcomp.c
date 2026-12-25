@@ -9,8 +9,10 @@
 #include <string.h>
 #include <sys/time.h>
 
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/air/nir_air.h"
+#include "compiler/air/air_module.h"
 #include "ir3/ir3_compiler.h"
 #include "ir3/ir3_nir.h"
 #include "ir3/ir3_shader.h"
@@ -32,6 +34,9 @@ compiler_for(unsigned gpu_id)
 	const struct fd_dev_info *info = fd_dev_info_raw(&id);
 	if (!info) {
 		return NULL;
+	}
+	if (!compilers[0]) {
+		glsl_type_singleton_init_or_ref();      /* kept for the process's life */
 	}
 	int slot = compilers[0] ? 1 : 0;
 	compilers[slot] = ir3_compiler_create(NULL, &id, info, &(struct ir3_compiler_options) {});
@@ -155,6 +160,7 @@ swc_compile(const void *lib, size_t size, const char *entry, const struct swc_co
 		for (unsigned i = 0; i < ncv; i++) {
 			if (cv[i].index == fc[j].index) {
 				cv[i].bits = fc[j].bits;
+				memcpy(cv[i].more, fc[j].more, sizeof(cv[i].more));
 				cv[i].supplied = true;
 			}
 		}
@@ -244,6 +250,103 @@ struct swc_shader {
 	int stage;
 };
 
+/* a function's module: the library's own bytes, for a bare module */
+static int
+find_module(void *mem, const void *lib, size_t size, const char *entry, const void **bitcode, size_t *bitcode_size,
+    char *err, size_t errlen)
+{
+	struct air_metallib m;
+	const char *e = NULL;
+	if (!is_metallib(lib, size)) {
+		*bitcode = lib;
+		*bitcode_size = size;
+		return 1;
+	}
+	if (!air_metallib_parse(mem, lib, size, &m, &e)) {
+		snprintf(err, errlen, "metallib: %s", e ? e : "?");
+		return 0;
+	}
+	for (unsigned i = 0; i < m.num_functions; i++) {
+		if (entry && strcmp(entry, m.functions[i].name) == 0) {
+			*bitcode = m.functions[i].bitcode;
+			*bitcode_size = m.functions[i].bitcode_size;
+			return 1;
+		}
+	}
+	snprintf(err, errlen, "no function %s", entry ? entry : "(null)");
+	return 0;
+}
+
+/* !air.function_constants: { the global, "type", "name", i32 index, i1 required } */
+int
+swc_function_constants(const void *lib, size_t size, const char *entry, struct swc_constant_decl *d, int max)
+{
+	char err[8];
+	const char *e = NULL;
+	const void *bitcode;
+	size_t bitcode_size;
+	int n = 0;
+	void *mem = ralloc_context(NULL);
+	struct air_module *m = find_module(mem, lib, size, entry, &bitcode, &bitcode_size, err, sizeof(err)) ?
+	    air_module_read(mem, bitcode, bitcode_size, &e) : NULL;
+	for (unsigned i = 0; m && i < m->num_named_md; i++) {
+		if (strcmp(m->named_md[i].name, "air.function_constants") != 0) {
+			continue;
+		}
+		for (unsigned k = 0; k < m->named_md[i].num_ops; k++) {
+			const struct air_md *node = m->named_md[i].ops[k];
+			uint64_t index, required = 0;
+			if (!node || node->kind != AIR_MD_NODE || node->num_ops < 4 || !node->ops[1] || !node->ops[2] || !node->ops[3] ||
+			    node->ops[1]->kind != AIR_MD_STRING || node->ops[2]->kind != AIR_MD_STRING ||
+			    node->ops[3]->kind != AIR_MD_VALUE || !air_const_uint(node->ops[3]->value, &index)) {
+				continue;
+			}
+			if (node->num_ops > 4 && node->ops[4] && node->ops[4]->kind == AIR_MD_VALUE) {
+				air_const_uint(node->ops[4]->value, &required);
+			}
+			if (n < max) {
+				snprintf(d[n].type, sizeof(d[n].type), "%.*s", (int)node->ops[1]->len, node->ops[1]->str);
+				snprintf(d[n].name, sizeof(d[n].name), "%.*s", (int)node->ops[2]->len, node->ops[2]->str);
+				d[n].index = (uint32_t)index;
+				d[n].required = required != 0;
+			}
+			n++;
+		}
+	}
+	ralloc_free(mem);
+	return n;
+}
+
+/*
+ * What swc_emit_draw does not bind yet: anything but constant buffers. Asked of the optimised shader, not of the
+ * module's argument list: QuartzCore's uber shaders declare every texture and buffer, and the function constants
+ * decide which are used.
+ */
+static int
+unserved(nir_shader *nir, char *err, size_t errlen)
+{
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type == nir_instr_type_tex) {
+					nir_tex_instr *t = nir_instr_as_tex(instr);
+					snprintf(err, errlen, "samples texture %u: not served", t->texture_index);
+					return 1;
+				}
+				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				const char *n = nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].name;
+				if (strstr(n, "ssbo") || strstr(n, "image") || strstr(n, "global") || strstr(n, "shared")) {
+					snprintf(err, errlen, "uses %s: not served", n);
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
 struct swc_shader *
 swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc_constant *fc, unsigned nfc,
     unsigned gpu_id, char *err, size_t errlen)
@@ -254,29 +357,12 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 		return NULL;
 	}
 	void *mem = ralloc_context(NULL);
-	const void *bitcode = lib;
-	size_t bitcode_size = size;
+	const void *bitcode;
+	size_t bitcode_size;
 	const char *e = NULL;
-	if (is_metallib(lib, size)) {
-		struct air_metallib m;
-		if (!air_metallib_parse(mem, lib, size, &m, &e)) {
-			snprintf(err, errlen, "metallib: %s", e ? e : "?");
-			ralloc_free(mem);
-			return NULL;
-		}
-		unsigned pick = m.num_functions;
-		for (unsigned i = 0; i < m.num_functions; i++) {
-			if (entry && strcmp(entry, m.functions[i].name) == 0) {
-				pick = i;
-			}
-		}
-		if (pick == m.num_functions) {
-			snprintf(err, errlen, "no function %s", entry ? entry : "(null)");
-			ralloc_free(mem);
-			return NULL;
-		}
-		bitcode = m.functions[pick].bitcode;
-		bitcode_size = m.functions[pick].bitcode_size;
+	if (!find_module(mem, lib, size, entry, &bitcode, &bitcode_size, err, errlen)) {
+		ralloc_free(mem);
+		return NULL;
 	}
 	struct air_constant_value *cv = NULL;
 	unsigned ncv = air_module_function_constants(mem, bitcode, bitcode_size, &cv);
@@ -284,6 +370,7 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 		for (unsigned i = 0; i < ncv; i++) {
 			if (cv[i].index == fc[j].index) {
 				cv[i].bits = fc[j].bits;
+				memcpy(cv[i].more, fc[j].more, sizeof(cv[i].more));
 				cv[i].supplied = true;
 			}
 		}
@@ -296,6 +383,10 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 		ralloc_free(mem);
 		return NULL;
 	}
+	/* QuartzCore's shaders build a config struct in memory at fixed offsets: registers, not private memory */
+	NIR_PASS(_, nir, nir_lower_scratch_to_var);
+	NIR_PASS(_, nir, nir_lower_indirect_derefs, nir_var_function_temp, ~0u);
+	NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 	gl_shader_stage stage = nir->info.stage;
 	NIR_PASS(_, nir, nir_lower_system_values);
 	NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
@@ -304,6 +395,10 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	const struct ir3_shader_nir_options nopts = { 0 };
 	ir3_nir_lower_io_to_temporaries(nir);
 	ir3_finalize_nir(compiler, &nopts, nir);
+	if (unserved(nir, err, errlen)) {
+		ralloc_free(mem);
+		return NULL;
+	}
 	struct ir3_shader *shader = rzalloc_size(mem, sizeof(*shader));
 	shader->compiler = compiler;
 	shader->type = stage;
@@ -331,6 +426,9 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 		snprintf(err, errlen, "ir3 assemble failed");
 		ralloc_free(mem);
 		return NULL;
+	}
+	if (getenv("SWC_DISASM")) {
+		ir3_shader_disasm(v, bin, stdout);
 	}
 	s->mem = mem;
 	s->shader = shader;

@@ -52,9 +52,9 @@ def put_region(region, data):
         o += len(chunk)
 
 
-def get(path):
+def get(path, limit=None):
     out, off, size = bytearray(), 0, None
-    while size is None or off < size:
+    while size is None or off < (size if limit is None else min(size, limit)):
         r = cmd('gpu fread %d %s' % (off, path))
         f = r.split()
         if f[0] != 'fread:' or f[1] != 'error' or f[2] != '0':
@@ -83,8 +83,9 @@ def main():
         print(r)
         if 'error 0 resid 0' not in r:
             sys.exit(1)
-        back = get(sys.argv[3])
-        if back != data:
+        # fsave does not truncate: over a larger file the old tail stays, so compare what was written
+        back = get(sys.argv[3], len(data))
+        if back[:len(data)] != data:
             sys.exit('%s: read back differs' % sys.argv[3])
         print('%s: %d bytes written and read back' % (sys.argv[3], len(data)))
     else:

@@ -14,7 +14,8 @@ extern "C" {
 
 struct swc_constant {                   /* a function constant as the pipeline supplies it */
 	uint32_t index;
-	uint64_t bits;                  /* the value's bits, as AIR reads them (bool: 0/1) */
+	uint64_t bits;                  /* the value's bytes from bit 0 up, as memcpy leaves them (bool: 0/1) */
+	uint64_t more[3];               /* bytes 8..31 of a value wider than 8 (float3, float4) */
 };
 
 struct swc_result {
@@ -49,6 +50,13 @@ extern "C" {
 #endif
 /* a function's type in a library: 0 vertex, 1 fragment, 2 kernel, 3 unqualified (a bare module); -1 none */
 int swc_library_function_type(const void *lib, size_t size, const char *name);
+/* the function constants a function declares: how many (up to max written), 0 for none or no such function */
+struct swc_constant_decl {
+	char name[64], type[16];        /* "fc_generic", "bool" */
+	uint32_t index;
+	int required;                   /* 0: declared optional (the shader asks is_function_constant_defined) */
+};
+int swc_function_constants(const void *lib, size_t size, const char *entry, struct swc_constant_decl *d, int max);
 struct swc_shader;
 struct swc_shader *swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc_constant *fc,
     unsigned nfc, unsigned gpu_id, char *err, size_t errlen);

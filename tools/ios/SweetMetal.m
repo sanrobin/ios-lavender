@@ -67,6 +67,11 @@ extern void *memcpy(void *, const void *, size_t);
 extern int open(const char *, int, ...);
 extern long read(int, void *, size_t);
 extern int close(int);
+extern const void *CFErrorCreate(void *, CFStringRef, long, const void *);
+extern const void *CFDictionaryCreate(void *, const void **, const void **, long, const void *, const void *);
+extern const char kCFTypeDictionaryKeyCallBacks[], kCFTypeDictionaryValueCallBacks[];
+extern const CFStringRef kCFErrorLocalizedDescriptionKey;
+extern id objc_getClass(const char *);
 extern long lseek(int, long, int);
 extern void *dispatch_data_create_map(void *, const void **, size_t *);
 extern BOOL CFURLGetFileSystemRepresentation(void *, BOOL, unsigned char *, long);
@@ -251,11 +256,92 @@ static id make(Class c);
 	SweetMetalLibrary *lib;
 	char fname[128];
 	int type;               /* MTLFunctionType: 1 vertex, 2 fragment, 3 kernel */
+	int specialized;        /* made with constant values */
+	unsigned nfc;
+	struct swc_constant *fc;        /* the function constants supplied */
 }
 @end
+
+/* an NSError (CFError is toll-free) in Metal's library domain, and the log line */
+static id
+metal_error(const char *text)
+{
+	const void *k = kCFErrorLocalizedDescriptionKey, *v = CFStringCreateWithCString(0, text, 0x08000100);
+	const void *info = CFDictionaryCreate(0, &k, &v, 1, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+	say(text);
+	return (id)CFErrorCreate(0, CFStringCreateWithCString(0, "MTLLibraryErrorDomain", 0x08000100), 3 /* CompileFailure */, info);
+}
+
+/* a function constant's MTLDataType and size, from the type name in the module ("bool", "uchar3", "float4") */
+static uint32_t
+constant_type(const char *t, uint32_t *bytes)
+{
+	static const struct { const char *name; uint32_t type, size; } ty[] = {
+		{ "float", 3, 4 }, { "half", 16, 2 }, { "int", 29, 4 }, { "uint", 33, 4 }, { "short", 37, 2 }, { "ushort", 41, 2 },
+		{ "char", 45, 1 }, { "uchar", 49, 1 }, { "bool", 53, 1 },
+	};
+	for (unsigned i = 0; i < sizeof(ty) / sizeof(ty[0]); i++) {
+		const char *a = ty[i].name, *b = t;
+		while (*a && *a == *b) {
+			a++;
+			b++;
+		}
+		if (*a) {
+			continue;
+		}
+		uint32_t n = *b == 0 ? 1 : b[1] == 0 && *b >= '2' && *b <= '4' ? (uint32_t)(*b - '0') : 0;
+		if (n) {
+			*bytes = ty[i].size * n;
+			return ty[i].type + n - 1;
+		}
+	}
+	return 0;
+}
+
+/* Metal's own MTLFunctionConstant for a declaration (what its value table is asked with) */
+static id
+constant_key(const struct swc_constant_decl *d, uint32_t type)
+{
+	id k = MSG(id)(objc_getClass("MTLFunctionConstantInternal"), sel_registerName("alloc"));
+	id name = (id)CFStringCreateWithCString(0, d->name, 0x08000100);
+	k = k ? MSG(id, id, uint64_t, uint64_t, BOOL)(k, sel_registerName("initWithName:type:index:required:"), name, (uint64_t)type,
+	    (uint64_t)d->index, (BOOL)d->required) : 0;
+	MSG(void)(name, sel_registerName("release"));
+	return k;
+}
 @implementation SweetMetalFunction
 - (id)name { return (id)CFStringCreateWithCString(0, fname, 0x08000100); }
 - (uint64_t)functionType { return (uint64_t)type; }
+/* NSDictionary: name -> MTLFunctionConstant */
+- (id)functionConstantsDictionary
+{
+	struct swc_constant_decl *d = 0;
+	const void **kv = 0;
+	int nd = swc_function_constants(lib->bytes, lib->size, fname, 0, 0), n = 0;
+	if (nd > 0) {
+		d = malloc((size_t)nd * sizeof(*d));
+		kv = malloc((size_t)nd * 2 * sizeof(*kv));
+	}
+	if (d && kv) {
+		swc_function_constants(lib->bytes, lib->size, fname, d, nd);
+		for (int i = 0; i < nd; i++) {
+			uint32_t len, dt = constant_type(d[i].type, &len);
+			id k = dt ? constant_key(&d[i], dt) : 0;
+			if (k) {
+				kv[n] = CFStringCreateWithCString(0, d[i].name, 0x08000100);
+				kv[nd + n++] = k;
+			}
+		}
+	}
+	id r = (id)CFDictionaryCreate(0, kv, kv ? kv + nd : 0, n, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+	for (int i = 0; i < n; i++) {
+		MSG(void)((id)kv[i], sel_registerName("release"));
+		MSG(void)((id)kv[nd + i], sel_registerName("release"));
+	}
+	free(d);
+	free(kv);
+	return MSG(id)(r, sel_registerName("autorelease"));
+}
 @end
 @implementation SweetMetalLibrary
 - (id)newFunctionWithName:(id)n
@@ -270,17 +356,103 @@ static id make(Class c);
 	}
 	SweetMetalFunction *f = make([SweetMetalFunction class]);
 	f->lib = self;
+	MSG(void)(self, sel_registerName("retain"));   /* the function reads the library's bytes when it compiles */
 	snprintf(f->fname, sizeof(f->fname), "%s", t);
 	f->type = ty == 0 ? 1 : ty == 1 ? 2 : ty == 2 ? 3 : 0;
 	return f;
 }
+/*
+ * Function constants. The module lists what it declares (index, type, name,
+ * required); Metal's MTLFunctionConstantValues answers for each one, by index
+ * or by name, with -constantValueWithFunctionConstant: (a pointer to the
+ * value's bytes, or 0 when the caller set none; boot 303's class dump).
+ */
 - (id)newFunctionWithName:(id)n constantValues:(id)v error:(id *)err
 {
 	if (err) {
 		*err = (id)0;
 	}
-	(void)v;        /* function constants: not read yet (all unsupplied) */
-	return [self newFunctionWithName:n];
+	SweetMetalFunction *f = (SweetMetalFunction *)[self newFunctionWithName:n];
+	if (!f) {
+		id e = metal_error("SweetMetal: no such function");
+		if (err) {
+			*err = e;
+		}
+		return (id)0;
+	}
+	f->specialized = 1;
+	char t[200] = "";
+	struct swc_constant_decl *d = 0;
+	int nd = swc_function_constants(bytes, size, f->fname, 0, 0);
+	if (nd > 0) {
+		d = malloc((size_t)nd * sizeof(*d));
+		f->fc = malloc((size_t)nd * sizeof(*f->fc));
+		if (!d || !f->fc) {
+			snprintf(t, sizeof(t), "SweetMetal: %s: no memory for constants", f->fname);
+			nd = 0;
+		} else {
+			swc_function_constants(bytes, size, f->fname, d, nd);
+		}
+	}
+	for (int i = 0; i < nd && !t[0]; i++) {
+		uint32_t len = 0, type = constant_type(d[i].type, &len);
+		if (!type) {
+			snprintf(t, sizeof(t), "SweetMetal: %s: constant %s has type %s: not served", f->fname, d[i].name, d[i].type);
+			break;
+		}
+		id k = v ? constant_key(&d[i], type) : 0;
+		const unsigned char *p = k ? MSG(const void *, id)(v, sel_registerName("constantValueWithFunctionConstant:"), k) : 0;
+		if (p) {
+			struct swc_constant *c = &f->fc[f->nfc++];
+			c->index = d[i].index;
+			c->bits = c->more[0] = c->more[1] = c->more[2] = 0;
+			for (uint32_t j = 0; j < len; j++) {
+				uint64_t x = type >= 53 ? p[j] != 0 : p[j];
+				*(j < 8 ? &c->bits : &c->more[j / 8 - 1]) |= x << (j % 8 * 8);
+			}
+		} else if (d[i].required) {
+			snprintf(t, sizeof(t), "SweetMetal: %s: required constant %s (%u) has no value", f->fname, d[i].name, d[i].index);
+		}
+		if (k) {
+			MSG(void)(k, sel_registerName("release"));
+		}
+	}
+	if (d) {
+		free(d);
+	}
+	if (t[0]) {
+		id e = metal_error(t);
+		if (err) {
+			*err = e;
+		}
+		MSG(void)(f, sel_registerName("release"));
+		return (id)0;
+	}
+	if (nd > 0) {
+		snprintf(t, sizeof(t), "SweetMetal: %s: %u of %d constants supplied", f->fname, f->nfc, nd);
+		say(t);
+	}
+	return f;
+}
+- (void)newFunctionWithName:(id)n constantValues:(id)v completionHandler:(void (^)(id, id))done
+{
+	id e = 0;
+	id f = [self newFunctionWithName:n constantValues:v error:&e];
+	if (done) {
+		done(f, e);
+	}
+}
+/* MTLFunctionDescriptor: name, constantValues */
+- (id)newFunctionWithDescriptor:(id)fd error:(id *)err
+{
+	if (err) {
+		*err = (id)0;
+	}
+	if (!fd) {
+		return (id)0;
+	}
+	id n = MSG(id)(fd, sel_registerName("name")), v = MSG(id)(fd, sel_registerName("constantValues"));
+	return v ? [self newFunctionWithName:n constantValues:v error:err] : [self newFunctionWithName:n];
 }
 @end
 
@@ -887,8 +1059,31 @@ target_of(SweetMetalTexture *t)
 }
 
 /* the descriptor's functions, if they are ours: compiled, with its vertex descriptor; 0 if they are not ours */
+static struct swc_shader *
+compile_function(SweetMetalFunction *f, id *err)
+{
+	char e[200], t[360];
+	struct swc_constant_decl d[128];
+	struct swc_shader *s = 0;
+	int nd = f->specialized ? 0 : swc_function_constants(f->lib->bytes, f->lib->size, f->fname, d, 128);
+	for (int i = 0; i < nd && i < 128; i++) {
+		if (d[i].required) {
+			snprintf(e, sizeof(e), "needs constant %s: made without constant values", d[i].name);
+			goto bad;
+		}
+	}
+	s = swc_shader_new(f->lib->bytes, f->lib->size, f->fname, f->fc, f->nfc, 512, e, sizeof(e));
+	if (s) {
+		return s;
+	}
+bad:
+	snprintf(t, sizeof(t), "SweetMetal: %s: %s", f->fname, e);
+	*err = metal_error(t);
+	return 0;
+}
+
 static SweetMetalPipelineC *
-compiled_pipeline(id d)
+compiled_pipeline(id d, id *cerr)
 {
 	id vf = MSG(id)(d, sel_registerName("vertexFunction"));
 	id ff = MSG(id)(d, sel_registerName("fragmentFunction"));
@@ -898,16 +1093,12 @@ compiled_pipeline(id d)
 	}
 	SweetMetalFunction *v = (SweetMetalFunction *)vf, *f = (SweetMetalFunction *)ff;
 	char err[200], t[240];
-	struct swc_shader *vs = swc_shader_new(v->lib->bytes, v->lib->size, v->fname, 0, 0, 512, err, sizeof(err));
+	struct swc_shader *vs = compile_function(v, cerr);
 	if (!vs) {
-		snprintf(t, sizeof(t), "SweetMetal: %s: %s", v->fname, err);
-		say(t);
 		return 0;
 	}
-	struct swc_shader *fs = swc_shader_new(f->lib->bytes, f->lib->size, f->fname, 0, 0, 512, err, sizeof(err));
+	struct swc_shader *fs = compile_function(f, cerr);
 	if (!fs) {
-		snprintf(t, sizeof(t), "SweetMetal: %s: %s", f->fname, err);
-		say(t);
 		swc_shader_free(vs);
 		return 0;
 	}
@@ -917,7 +1108,7 @@ compiled_pipeline(id d)
 	uint32_t nv, nf;
 	const uint32_t *cv = swc_shader_code(vs, &nv), *cf = swc_shader_code(fs, &nf);
 	if (sg_buffer_new(&dev, &p->vcode, (nv * 4 + 4095) & ~4095u) || sg_buffer_new(&dev, &p->fcode, (nf * 4 + 4095) & ~4095u)) {
-		say("SweetMetal: no memory for shader code");
+		*cerr = metal_error("SweetMetal: no memory for shader code");
 		return 0;
 	}
 	for (uint32_t i = 0; i < nv; i++) {
@@ -960,7 +1151,14 @@ compiled_pipeline(id d)
 	if (err) {
 		*err = (id)0;
 	}
-	SweetMetalPipelineC *cp = d ? compiled_pipeline(d) : 0;
+	id cerr = 0;
+	SweetMetalPipelineC *cp = d ? compiled_pipeline(d, &cerr) : 0;
+	if (cerr) {             /* our functions, and they did not compile: no pipeline, not a stand-in */
+		if (err) {
+			*err = cerr;
+		}
+		return (id)0;
+	}
 	/*
 	 * Two fixed pipelines until there is a shader compiler: position from
 	 * vertex buffer 0 (float4) and the colour from fragment bytes 0; or, for

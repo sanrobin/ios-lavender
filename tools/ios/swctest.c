@@ -37,12 +37,39 @@ main(int argc, char **argv)
 	size_t vn, fn;
 	void *vl = slurp(argv[1], &vn), *fl = slurp(argv[3], &fn);
 	char err[200], t[200];
-	struct swc_shader *vs = vl ? swc_shader_new(vl, vn, argv[2], NULL, 0, 512, err, sizeof(err)) : NULL;
+	struct swc_constant vc[64], fc[64];
+	unsigned nvc = 0, nfc = 0;
+	memset(vc, 0, sizeof(vc));
+	memset(fc, 0, sizeof(fc));
+	for (int i = 5; i < argc; i++) {        /* function constants: v:INDEX=BITS, f:INDEX=BITS, b: both */
+		char *eq = strchr(argv[i], '=');
+		if (argv[i][0] == '\0' || argv[i][1] != ':' || !eq || nvc == 64 || nfc == 64) {
+			printf("bad constant %s\n", argv[i]);
+			return 2;
+		}
+		struct swc_constant c = { (uint32_t)strtoul(argv[i] + 2, NULL, 0), strtoull(eq + 1, NULL, 0), { 0 } };
+		if (argv[i][0] != 'f') {
+			vc[nvc++] = c;
+		}
+		if (argv[i][0] != 'v') {
+			fc[nfc++] = c;
+		}
+	}
+	static struct swc_constant_decl dl[128];
+	for (int k = 0; k < 2; k++) {
+		int nd = swc_function_constants(k ? fl : vl, k ? fn : vn, argv[k ? 4 : 2], dl, 128);
+		printf("%s declares %d constants", argv[k ? 4 : 2], nd);
+		for (int i = 0; i < nd && i < 4; i++) {
+			printf("; %u %s %s%s", dl[i].index, dl[i].type, dl[i].name, dl[i].required ? " (required)" : "");
+		}
+		printf("\n");
+	}
+	struct swc_shader *vs = vl ? swc_shader_new(vl, vn, argv[2], vc, nvc, 512, err, sizeof(err)) : NULL;
 	if (!vs) {
 		printf("vs: %s\n", err);
 		return 1;
 	}
-	struct swc_shader *fs = fl ? swc_shader_new(fl, fn, argv[4], NULL, 0, 512, err, sizeof(err)) : NULL;
+	struct swc_shader *fs = fl ? swc_shader_new(fl, fn, argv[4], fc, nfc, 512, err, sizeof(err)) : NULL;
 	if (!fs) {
 		printf("fs: %s\n", err);
 		return 1;
