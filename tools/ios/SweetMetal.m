@@ -145,8 +145,35 @@ say(const char *t)
 }
 
 /* what the window server's first full-screen frames, and a few later ones, are made of: a line a draw, pixels read back when done */
-/* these frames' draws go to the log; and the next 3 when /private/var/sweet-trace appears (taken away: once) */
+/* these frames' draws go to the log; and the next 3 whenever what /private/var/sweet-trace says changes (backboardd may not rename it) */
 static int trace_left;
+static void
+trace_asked(uint32_t frame)
+{
+	static char last[16];
+	char now[16] = { 0 };
+	if (trace_left > 0) {
+		trace_left--;
+		return;
+	}
+	if (frame % 4 != 1) {
+		return;
+	}
+	int fd = open("/private/var/sweet-trace", 0);
+	if (fd >= 0) {
+		int differ = 0;
+		if (read(fd, now, sizeof(now) - 1) > 0) {
+			for (unsigned i = 0; i < sizeof(now); i++) {
+				differ |= now[i] != last[i];
+			}
+		}
+		if (differ) {
+			memcpy(last, now, sizeof(now));
+			trace_left = frame == 1 ? 0 : 3;        /* what was there before the start: old */
+		}
+		close(fd);
+	}
+}
 static int tracing(uint32_t frame) { return frame == 2 || frame % 1000 == 0 || trace_left > 0; }
 static uint32_t frames;
 /* where the window server's time goes, over 100 command buffers: encoding, the commit call, commit to done; ns */
@@ -1431,11 +1458,7 @@ ours(id t)
 	}
 	if (lenient && tex->width == 1125 && tex->height == 2436 && !cb->frame) {
 		cb->frame = ++frames;
-		if (trace_left > 0) {
-			trace_left--;
-		} else if (rename("/private/var/sweet-trace", "/private/var/sweet-shaders/trace.used") == 0) {
-			trace_left = 3;
-		}
+		trace_asked(cb->frame);
 		cb->shown = tracing(cb->frame) ? tex : 0;
 	}
 	if (cb->shown || (lenient && tracing(frames + 1))) {
@@ -1743,8 +1766,8 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		owner->ok = lenient;
 		return;
 	}
-	if (owner->shown) {
-		char t[300];
+	if (owner->shown || trace_left > 0) {
+		char t[400];
 		int q = snprintf(t, sizeof(t), "SweetMetal: %s %u%s s %u,%u,%u,%u b %x", p->name[0] ? p->name : "?", count, cb->idx ? "i" : "v",
 		    ras.sx, ras.sy, ras.sw, ras.sh, cb->blend);
 		const struct sg_buffer *pb = nva ? vbuf[p->attr[va[0].attr].buffer] : 0;
@@ -1753,9 +1776,10 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 			memcpy(v0, (const char *)pb->cpu + (va[0].gpu - pb->gpu) + i * va[0].stride, 8);
 			q += snprintf(t + q, sizeof(t) - q, " %d,%d", (int)v0[0], (int)v0[1]);
 		}
-		for (int i = 0; i < SWC_TEXS && q < 260; i++) {
+		for (int i = 0; i < SWC_TEXS && q < 340; i++) {
 			if (fs_.tex[i].gpu) {
-				q += snprintf(t + q, sizeof(t) - q, " t%d %ux%u/%u", i, fs_.tex[i].width, fs_.tex[i].height, fs_.tex[i].format);
+				q += snprintf(t + q, sizeof(t) - q, " t%d %ux%u/%u@%llx", i, fs_.tex[i].width, fs_.tex[i].height, fs_.tex[i].format,
+				    (unsigned long long)fs_.tex[i].gpu);
 			}
 		}
 		say(t);
