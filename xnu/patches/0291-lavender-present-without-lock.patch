@@ -1,0 +1,166 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0291: a screen copy does not hold the GPU while it waits
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2031,6 +2031,53 @@
+  * the doubled pitch, each base aligned down and the rest as an x offset.
+  * Returns 0 when the GPU did it, else the caller copies with the CPU.
+  */
++/*
++ * 0291: a screen copy's end. blit_kick polls under sweet_gpu_mtx; the copy
++ * waits in the ring behind the frame still being rendered (about 19 ms), and
++ * all that time the window server could not queue its next frame. Now the
++ * copy is queued, the mutex released, and only the display's thread waits,
++ * asleep, for a fence of its own: written by the cache flush event, so after
++ * the pixels. The idle at the end is for what follows in the ring: a render
++ * pass starts by invalidating the colour cache.
++ */
++#define PRESENT_FENCE_OFF       0x800u
++
++static void
++present_kick(uint32_t fence)                    /* under sweet_gpu_mtx */
++{
++	ev(29, g.res_pa + 64, 1);               /* PC_CCU_FLUSH_COLOR_TS */
++	pkt7(0x46, 4);                          /* CP_EVENT_WRITE CACHE_FLUSH_TS: the fence */
++	ring_put(4);
++	ring_put((uint32_t)(g.res_pa + PRESENT_FENCE_OFF)); ring_put((uint32_t)((g.res_pa + PRESENT_FENCE_OFF) >> 32)); ring_put(fence);
++	pkt7(0x26, 0);                          /* CP_WAIT_FOR_IDLE */
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++}
++
++static uint32_t
++present_fence(void)
++{
++	flush_dcache64((addr64_t)(g.res_pa + PRESENT_FENCE_OFF), 64, TRUE);
++	return ((volatile uint32_t *)(g.res + PRESENT_FENCE_OFF))[0];
++}
++
++static int
++present_wait(uint32_t fence)                    /* without the mutex; 1: done */
++{
++	uint64_t t0 = mach_absolute_time();
++	for (uint32_t spin = 0; present_fence() != fence; spin++) {
++		if (gpu_hung || us_since(t0) > 2000000) {
++			return present_fence() == fence;
++		}
++		if (spin < 30) {
++			IODelay(10);
++		} else {
++			IOSleep(1);
++		}
++	}
++	return 1;
++}
++
+ int
+ sweet_gpu_present(uint64_t src_pa, uint32_t spitch, uint32_t sx, uint32_t sy,
+     uint64_t dst_pa, uint32_t dpitch, uint32_t w, uint32_t h)
+@@ -2041,9 +2088,7 @@
+ 	    ((2 * spitch) & 63) || ((2 * dpitch) & 63)) {
+ 		return -1;
+ 	}
+-	if (!lck_mtx_try_lock(&sweet_gpu_mtx)) {
+-		return -1;
+-	}
++	lck_mtx_lock(&sweet_gpu_mtx);           /* 0291: held briefly by everybody but the start and the tests */
+ 	if (((g.wptr - gr(0x806)) & 1023) > 600) {     /* 0269: the ring is full of submissions */
+ 		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		return -1;
+@@ -2072,20 +2117,20 @@
+ 		blit_one(48, sa & ~63ull, 2 * spitch, sxs + w, rows, da & ~63ull, 2 * dpitch,
+ 		    sxs, sxs + w - 1, dxs, dxs + w - 1, rows);
+ 	}
+-	blit_kick(fence);
+-	int ok = ((volatile uint32_t *)g.res)[8] == fence;
++	present_kick(fence);
++	lck_mtx_unlock(&sweet_gpu_mtx);
++	int ok = present_wait(fence);
+ 	gpu_us += us_since(t0);
+ 	if (!ok) {
+ 		gpu_present_on = 0;
+ 		printf("SWEET GPU: screen copy fence %08x missing (res %08x, rptr %u wptr %u, status %08x), back to the CPU\n",
+-		    fence, ((volatile uint32_t *)g.res)[8], gr(0x806), g.wptr & 1023, gr(0x4f5));
++		    fence, present_fence(), gr(0x806), g.wptr & 1023, gr(0x4f5));
+ 	}
+ 	if (ok && (++frames % 300) == 1) {
+ 		printf("SWEET GPU: screen copy %u: %ux%u, cache clean %llu us, GPU %llu us per frame\n",
+ 		    frames, w, h, clean_us / (frames < 300 ? 1 : 300), gpu_us / (frames < 300 ? 1 : 300));
+ 		clean_us = gpu_us = 0;
+ 	}
+-	lck_mtx_unlock(&sweet_gpu_mtx);
+ 	return ok ? 0 : -1;
+ }
+ 
+@@ -2141,9 +2186,7 @@
+ 	    (spitch & 63) || (src_pa & 63) || ((2 * dpitch) & 63)) {
+ 		return -1;
+ 	}
+-	if (!lck_mtx_try_lock(&sweet_gpu_mtx)) {
+-		return -1;
+-	}
++	lck_mtx_lock(&sweet_gpu_mtx);           /* 0291: held briefly by everybody but the start and the tests */
+ 	if (((g.wptr - gr(0x806)) & 1023) > 600) {
+ 		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		return -1;
+@@ -2170,20 +2213,20 @@
+ 		}
+ 		blit_scale(src_pa, spitch, sw, sh, 0, sy1, sw - 1, sy2, da & ~63ull, 2 * dpitch, rows, dxs, dxs + w - 1);
+ 	}
+-	blit_kick(fence);
+-	int ok = ((volatile uint32_t *)g.res)[8] == fence;
++	present_kick(fence);
++	lck_mtx_unlock(&sweet_gpu_mtx);
++	int ok = present_wait(fence);
+ 	gpu_us += us_since(t0);
+ 	if (!ok) {
+ 		gpu_present_on = 0;
+ 		printf("SWEET GPU: fitted screen copy fence %08x missing (res %08x, rptr %u wptr %u, status %08x), back to the CPU\n",
+-		    fence, ((volatile uint32_t *)g.res)[8], gr(0x806), g.wptr & 1023, gr(0x4f5));
++		    fence, present_fence(), gr(0x806), g.wptr & 1023, gr(0x4f5));
+ 	}
+ 	if (ok && (++frames % 300) == 1) {
+ 		printf("SWEET GPU: fitted screen copy %u: %ux%u -> %ux%u, GPU %llu us per frame\n",
+ 		    frames, sw, sh, w, h, gpu_us / (frames < 300 ? 1 : 300));
+ 		gpu_us = 0;
+ 	}
+-	lck_mtx_unlock(&sweet_gpu_mtx);
+ 	return ok ? 0 : -1;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -680,15 +680,29 @@
+ 	if (fb->fConsShown && sweet_console_copy_dirty(fb->backBuffer())) {
+ 		fb->flipBack();
+ 	}
++	bool by_gpu = false;
+ 	if (rec != NULL) {
++		uint32_t before = sweet_fbst_gpu;
+ 		fb->present(rec);
++		by_gpu = sweet_fbst_gpu != before;
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 		IOLockLock(fb->fLock);
+ 		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+ 		memcpy(fb->fShowHold, taken, sizeof(taken));
+ 		IOLockUnlock(fb->fLock);
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	/*
++	 * 0291: the wait for a GPU copy is part of the frame's time: a full period
++	 * after it made 16.7 + the copy's time between frames. CPU copies keep the
++	 * pause: at full rate they took the whole CPU.
++	 */
++	uint32_t next = SWEET_FB_VSYNC_US;
++	if (by_gpu) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
++		next = ns / 1000 + 1000 < SWEET_FB_VSYNC_US ? (uint32_t)(SWEET_FB_VSYNC_US - ns / 1000) : 1000;
++	}
++	sender->setTimeoutUS(next);
+ }
+ 
+ void
