@@ -57,6 +57,12 @@ extern long ivar_getOffset(void *);
 extern void *IOSurfaceLookup(uint32_t);
 extern int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
 extern int getpid(void);
+extern int rename(const char *, const char *);
+extern int execv(const char *, char *const *);
+extern int posix_spawn(int *, const char *, const void *, const void *, char *const *, char *const *);
+extern int waitpid(int, int *, int);
+extern void ls_register_posters(struct sg_device *);
+extern void ca_test(struct sg_device *, id);        /* catest.c */
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -69,7 +75,10 @@ copy(const char *from, const char *to, int mode)
 	if (a < 0) {
 		return -1;
 	}
-	b = open(to, 0x601 /* O_WRONLY | O_CREAT | O_TRUNC */, mode);
+	/* a new file renamed over the old one: other processes may have the old one mapped */
+	char tmp[256];
+	snprintf(tmp, sizeof(tmp), "%s.new", to);
+	b = open(tmp, 0x601 /* O_WRONLY | O_CREAT | O_TRUNC */, mode);
 	if (b < 0) {
 		close(a);
 		return -2;
@@ -82,7 +91,8 @@ copy(const char *from, const char *to, int mode)
 	}
 	close(a);
 	close(b);
-	return n < 0 ? -4 : r;
+	r = n < 0 ? -4 : r;
+	return r ? r : rename(tmp, to) ? -5 : 0;
 }
 
 #define GO "/private/var/sweet-go-compute"
@@ -1288,9 +1298,68 @@ dump_class(struct sg_device *d, id c)
 	}
 }
 
-int
-main(void)
+/*
+ * The job itself only waits for go files and runs each one in a process of
+ * its own ("sweet-gputest run TEXT"): a crash costs one try, not a reboot.
+ * A new build beside this one (sweet-gputest.new) replaces it first.
+ */
+#define SELF "/private/var/sweet-gputest"
+
+static void
+run_child(struct sg_device *d, char *text)
 {
+	char t[120];
+	int pid = 0, st = 0;
+	char *const av[] = { "sweet-gputest", "run", text, 0 };
+	static char *const env[] = { 0 };
+	int r = posix_spawn(&pid, SELF, 0, 0, av, env);
+	if (r == 0) {
+		waitpid(pid, &st, 0);
+	}
+	snprintf(t, sizeof(t), "mtldev: run over: spawn %d, status %#x", r, st);
+	sg_log(d, t);
+}
+
+static int
+supervise(int again)
+{
+	struct sg_device d;
+	static char text[16];
+	(void)sg_open(&d);
+	if (!again) {
+		/* every boot: the wallpaper extensions' registration does not survive one, and SpringBoard aborts without it */
+		static char ls[] = "ls";
+		run_child(&d, ls);
+	}
+	sg_log(&d, "mtldev: waiting for " GO);
+	for (;;) {
+		usleep(300000);
+		if (access(GO, 0)) {
+			continue;
+		}
+		if (access(SELF ".new", 0) == 0 && rename(SELF ".new", SELF) == 0) {
+			static char *const av[] = { "sweet-gputest", "again", 0 };
+			execv(SELF, av);        /* the new build finds the go file */
+		}
+		usleep(200000);                 /* the upload is one write behind the name */
+		long n = 0;
+		int f = open(GO, 0);
+		if (f >= 0) {
+			n = read(f, text, sizeof(text) - 1);
+			close(f);
+		}
+		text[n > 0 ? n : 0] = 0;
+		unlink(GO);
+		run_child(&d, text);
+	}
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc < 3) {
+		return supervise(argc == 2);
+	}
 	struct sg_device d;
 	struct sg_buffer b;
 	char t[120], n[64] = "?";
@@ -1301,7 +1370,7 @@ main(void)
 	mkdir(BUNDLE, 0755);
 	int c1 = copy("/private/var/sweet-SweetMetal", BUNDLE "/SweetMetal", 0755);
 	int c2 = copy("/private/var/sweet-SweetMetal.plist", BUNDLE "/Info.plist", 0644);
-	snprintf(t, sizeof(t), "mtldev: HakiosGPU %#x; bundle copied: %d %d; waiting for " GO, r, c1, c2);
+	snprintf(t, sizeof(t), "mtldev: HakiosGPU %#x; bundle copied: %d %d", r, c1, c2);
 	sg_log(&d, t);
 	/*
 	 * boot 264/266: jetsam killed us (per-process limit) when IOSurfaceLookup
@@ -1319,26 +1388,21 @@ main(void)
 		snprintf(t, sizeof(t), "mtldev: memory limit %d MB (get %d); set to 200 MB: %d, now %d MB", lim[0], g8, s7, now[0]);
 		sg_log(&d, t);
 	}
-	int go = 0;
-	for (int i = 0; i < 1800 && !(go = access(GO, 0) == 0); i++) {
-		usleep(1000000);
-	}
-	if (!go) {
-		return 0;
-	}
 	/*
 	 * Boot 280: the phone froze in the texture test (the whole SoC, no USB):
 	 * it runs last, and only when the go file says "tex".
 	 */
 	char gotext[16] = "";
-	int gf = open(GO, 0);
-	if (gf >= 0) {
-		(void)read(gf, gotext, sizeof(gotext) - 1);
-		close(gf);
+	for (unsigned i = 0; i < sizeof(gotext) - 1 && argv[2][i]; i++) {
+		gotext[i] = argv[2][i];
+	}
+	if (gotext[0] == 'l' && gotext[1] == 's') {
+		(void)sg_open(&d);
+		ls_register_posters(&d);
+		return 0;
 	}
 	int want_tex = gotext[0] == 't' && gotext[1] == 'e' && gotext[2] == 'x';
 	int want_air = gotext[0] == 'a' && gotext[1] == 'i' && gotext[2] == 'r';
-	unlink(GO);
 	id dev = MTLCreateSystemDefaultDevice();
 	if (dev) {
 		id s = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("name"));
@@ -1366,6 +1430,10 @@ main(void)
 			dump_class(&d, objc_getClass("MTLFunctionConstant"));
 			dump_class(&d, objc_getClass("MTLFunctionConstantInternal"));
 		}
+		if (gotext[0] == 'c' && gotext[1] == 'a') {
+			ca_test(&d, dev);
+			goto done;
+		}
 		if (want_air) {
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");
 			metal_compiled(&d, dev);
@@ -1392,6 +1460,7 @@ main(void)
 		snprintf(t, sizeof(t), "mtldev: after dlopen, MTLCreateSystemDefaultDevice() = %p", (void *)dev);
 		sg_log(&d, t);
 	}
+done:
 	sg_close(&d);
 	return 0;
 }

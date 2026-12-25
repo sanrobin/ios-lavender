@@ -41,7 +41,7 @@ struct sg_kernel {
 	uint32_t fullregs;              /* highest full register used + 1 */
 };
 
-#define SG_MAX_BOS 64
+#define SG_MAX_BOS 256          /* HG_SUBMIT_BOS */
 
 struct sg_submit_bo { uint32_t flags, handle; uint64_t presumed; };
 
@@ -50,6 +50,13 @@ struct sg_tex {
 	uint64_t offset;
 	uint32_t width, height, pitch, bgra;
 	uint32_t linear;                /* 1: bilinear, else nearest; clamped to the edge */
+};
+/* viewport (Metal: origin top left, y down in the target), scissor, colour write mask and blend colour of a draw */
+struct sg_raster {
+	float x, y, w, h, znear, zfar;
+	uint32_t sx, sy, sw, sh;        /* within the target, not empty */
+	uint32_t mask;                  /* 1 red, 2 green, 4 blue, 8 alpha */
+	float blend[4];
 };
 struct sg_cmdbuf {
 	struct sg_device *dev;
@@ -66,6 +73,7 @@ struct sg_cmdbuf {
 	uint32_t blend;                  /* RB_MRT_BLEND_CONTROL[0] for the next draws, 0: no blending (sg_blend_control) */
 	const uint32_t *ext;             /* compiled shaders' draw state (swcomp swc_emit_draw) for the next sg_draw: */
 	uint32_t next;                   /* replaces the built-in programs and constants; cleared by sg_draw */
+	const struct sg_raster *ras;     /* for the next sg_draw (0: the whole target, all channels); cleared by it */
 	uint32_t instances;              /* with ext: 0 is 1 */
 	uint64_t idx;                    /* with ext: the first index's address (0: no indices), */
 	uint32_t idxmax, idx32;          /* how many the buffer holds from there, and 32-bit instead of 16-bit ones */
@@ -115,6 +123,7 @@ struct sg_target {
 	uint32_t width, height, pitch;  /* pitch in bytes, a multiple of 64 */
 	uint32_t bgra;                  /* 1: B,G,R,A in memory (iOS surfaces), 0: R,G,B,A */
 	uint32_t yup;                   /* 1: y up (Metal: +1 is the top row), else y down */
+	uint32_t fmt, cpp, srgb;        /* sg_target_format's; fmt 0: 32-bit RGBA8/BGRA8 (bgra) */
 };
 enum { SG_TRIANGLES = 4, SG_TRISTRIP = 6 };     /* DI_PT_TRILIST, DI_PT_TRISTRIP */
 /*
@@ -129,6 +138,8 @@ enum { SG_VCOLOR = 0x100 };
  * set by sg_texture for the draws after it.
  */
 enum { SG_TEXTURE = 0x200 };
+/* an MTLPixelFormat as a render target: fills fmt, cpp, srgb, bgra; 0 if not served */
+int sg_target_format(uint32_t mtl, struct sg_target *t);
 void sg_texture(struct sg_cmdbuf *cb, const struct sg_tex *t);
 /* Metal MTLBlendFactor / MTLBlendOperation values to cb->blend; 0 if unsupported */
 uint32_t sg_blend_control(uint32_t srgb, uint32_t drgb, uint32_t oprgb, uint32_t sa, uint32_t da, uint32_t opa);

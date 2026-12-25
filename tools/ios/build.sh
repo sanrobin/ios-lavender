@@ -26,6 +26,9 @@ ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/sgte
 CC="clang -target arm64-apple-ios16.0 -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -I$3 -I$D"
 $CC -x objective-c -fobjc-runtime=ios-16.0 -c "$D/SweetMetal.m" -o "$3/SweetMetal.o"
 $CC -c "$D/mtldev.c" -o "$3/mtldev.o"
+$CC -fblocks -c "$D/catest.c" -o "$3/catest.o"
 # SweetMetal itself links in build-air.sh (it carries the shader compiler)
-ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/mtldev" "$3/mtldev.o" "$3/sgpu.o" \
+ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/mtldev" "$3/mtldev.o" "$3/catest.o" "$3/sgpu.o" \
     "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd" "$D/IOSurface.tbd"
+# "ls" (register the wallpaper extensions) asks LaunchServices for a rebuild
+python3 "$D/sign-ent.py" "$3/mtldev" com.apple.lsapplicationworkspace.rebuildappdatabases

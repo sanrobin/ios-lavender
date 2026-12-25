@@ -479,13 +479,49 @@ sg_blend_control(uint32_t srgb, uint32_t drgb, uint32_t oprgb, uint32_t sa, uint
 	return v ? v : 1u << 31;        /* all zero factors, add: still blending (bit 31 is outside every field) */
 }
 
+int
+sg_target_format(uint32_t mtl, struct sg_target *t)
+{
+	/* a5xx_color_fmt; swap 1 (WXYZ) for the B, G, R, A orders */
+	static const struct { uint8_t mtl, fmt, cpp, srgb, bgra; } f[] = {
+		{ 1, 0x02, 1, 0, 0 }, { 10, 0x03, 1, 0, 0 }, { 25, 0x17, 2, 0, 0 }, { 30, 0x0f, 2, 0, 0 },     /* A8 R8 R16F RG8 */
+		{ 55, 0x4a, 4, 0, 0 }, { 65, 0x45, 4, 0, 0 }, { 70, 0x30, 4, 0, 0 }, { 71, 0x30, 4, 1, 0 },    /* R32F RG16F RGBA8 sRGB */
+		{ 80, 0x30, 4, 0, 1 }, { 81, 0x30, 4, 1, 1 }, { 90, 0x37, 4, 0, 0 }, { 94, 0x37, 4, 0, 1 },    /* BGRA8 sRGB RGB10A2 BGR10A2 */
+		{ 115, 0x62, 8, 0, 0 },                                                                        /* RGBA16F */
+	};
+	for (unsigned i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+		if (f[i].mtl == mtl) {
+			t->fmt = f[i].fmt;
+			t->cpp = f[i].cpp;
+			t->srgb = f[i].srgb;
+			t->bgra = f[i].bgra;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* binary16 of a colour component (no denormals, no infinities) */
+static uint32_t
+half_of(float f)
+{
+	union { float f; uint32_t u; } x = { f };
+	int e = (int)(x.u >> 23 & 255) - 127 + 15;
+	uint32_t s = x.u >> 16 & 0x8000;
+	return e <= 0 ? s : e > 30 ? s | 0x7bff : s | (uint32_t)e << 10 | (x.u >> 13 & 0x3ff);
+}
+
+static uint32_t fbits(float f) { union { float f; uint32_t u; } x = { f }; return x.u; }
+
 void
 sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,
     const uint32_t *fsconsts, uint32_t nvec4, const struct sg_buffer *vb, uint64_t vboffset, uint32_t stride,
     uint32_t first, uint32_t count, uint32_t prim)
 {
-	if (!room(cb, 600 + nvec4 * 4 + cb->next) || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
-	    (t->pitch & 63) || t->pitch < t->width * 4 || count == 0 || stride == 0 || nvec4 > 16 ||
+	const struct sg_raster *ras = cb->ras;
+	cb->ras = 0;
+	if (!room(cb, 640 + nvec4 * 4 + cb->next) || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
+	    (t->pitch & 63) || t->pitch < t->width * (t->fmt ? t->cpp : 4) || count == 0 || stride == 0 || nvec4 > 16 ||
 	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || (!cb->ext && vboffset + (uint64_t)stride * (first + count) > vb->size)) {
 		cb->err = 1;
 		return;
@@ -524,13 +560,34 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 	if (prim & SG_TEXTURE) {
 		emit_texture(cb);
 	}
+	if (t->fmt) {
+		reg1(cb, 0xe152, t->fmt | (t->bgra ? 1u : 0u) << 13 | t->srgb << 15);    /* RB_MRT_BUF_INFO[0] */
+		reg1(cb, 0xe5d3, t->fmt | t->srgb << 10);                                /* SP_FS_MRT_REG[0] */
+	}
+	uint32_t mask = ras ? ras->mask & 15 : 15;
+	if (ras) {
+		pkt4(cb, 0xe010, 6);                                    /* GRAS_CL_VPORT_X/Y/Z OFFSET/SCALE */
+		put(cb, fbits(ras->x + ras->w / 2)); put(cb, fbits(ras->w / 2));
+		put(cb, fbits(ras->y + ras->h / 2)); put(cb, fbits(t->yup ? -ras->h / 2 : ras->h / 2));
+		put(cb, fbits(ras->znear)); put(cb, fbits(ras->zfar - ras->znear));
+		pkt4(cb, 0xe0aa, 2);                                    /* GRAS_SC_SCREEN_SCISSOR: Metal's scissor */
+		put(cb, ras->sx | ras->sy << 16); put(cb, (ras->sx + ras->sw - 1) | (ras->sy + ras->sh - 1) << 16);
+		pkt4(cb, 0xe1a0, 8);                                    /* RB_BLEND_RED..ALPHA: UNORM8 and half in one word, then the float */
+		for (int i = 0; i < 4; i++) {
+			float v = ras->blend[i] < 0 ? 0 : ras->blend[i] > 1 ? 1 : ras->blend[i];
+			put(cb, (uint32_t)(v * 255 + 0.5f) | half_of(ras->blend[i]) << 16); put(cb, fbits(ras->blend[i]));
+		}
+	}
+	if (mask != 15) {
+		reg1(cb, 0xe150, 12u << 3 | mask << 7);                 /* RB_MRT_CONTROL[0]: ROP_COPY, the channels written */
+	}
 	if (cb->blend) {
 		/*
 		 * Blending on render target 0, as Mesa fd5_blend.c (MIT): the draw
 		 * state wrote copy / no blend; these come after it.
 		 */
 		pkt4(cb, 0xe150, 2);                                    /* RB_MRT_CONTROL[0], RB_MRT_BLEND_CONTROL[0] */
-		put(cb, 1u | 2u | 12u << 3 | 0xfu << 7);               /* BLEND | BLEND2 | ROP_COPY | RGBA */
+		put(cb, 1u | 2u | 12u << 3 | mask << 7);               /* BLEND | BLEND2 | ROP_COPY | the channels written */
 		put(cb, cb->blend & 0x7fffffffu);
 		reg1(cb, 0xe5c9, 1u | 0x100u);                          /* SP_BLEND_CNTL: ENABLE_BLEND mrt 0 | UNK8 */
 		reg1(cb, 0xe1a9, 1u | 0xffffu << 16);                   /* RB_BLEND_CNTL: ENABLE_BLEND mrt 0, sample mask */

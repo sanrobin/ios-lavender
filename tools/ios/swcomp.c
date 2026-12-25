@@ -324,6 +324,59 @@ swc_function_constants(const void *lib, size_t size, const char *entry, struct s
 }
 
 /*
+ * Derivatives and implicit-lod samples read the other pixels of a 2x2 block,
+ * also those outside the triangle. nir_shader_gather_info finds this out, but
+ * it does not run on this path, and without it the pixels outside are dead:
+ * antialiased edges went wrong in every block a triangle edge crosses.
+ */
+static bool
+wants_quads(nir_shader *nir)
+{
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(in, block) {
+				if (in->type == nir_instr_type_tex && nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(in))) {
+					return true;
+				}
+				if (in->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				switch (nir_instr_as_intrinsic(in)->intrinsic) {
+				case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
+				case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse:
+					return true;
+				default:
+					break;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/*
+ * A half4 varying: SP_VS_OUT_REG names full registers only, so a vertex
+ * output left in hr0.x is sent as r0.x (QuartzCore's flat colours came out
+ * as the vertex position). The fragment side reads halves from a full
+ * varying by itself (bary.f into a half register).
+ */
+static bool
+widen_output(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+	(void)data;
+	if (in->intrinsic != nir_intrinsic_store_output || nir_src_bit_size(in->src[0]) != 16) {
+		return false;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_src_type(in));
+	nir_def *v = in->src[0].ssa;
+	v = t == nir_type_int ? nir_i2i32(b, v) : t == nir_type_uint ? nir_u2u32(b, v) : nir_f2f32(b, v);
+	nir_src_rewrite(&in->src[0], v);
+	nir_intrinsic_set_src_type(in, t | 32);
+	return true;
+}
+
+/*
  * QuartzCore's uber shader samples with bias(lod_bias), and lod_bias is NaN when the pipeline has none
  * (fc_has_lod_bias 0): a constant NaN bias means no bias. What the a5xx does with a NaN there is not known.
  */
@@ -450,8 +503,14 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	    nir_lower_io_use_interpolated_input_intrinsics);
 	const struct ir3_shader_nir_options nopts = { 0 };
 	ir3_nir_lower_io_to_temporaries(nir);
+	if (stage == MESA_SHADER_VERTEX) {
+		NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_output, nir_metadata_control_flow, NULL);
+	}
 	ir3_finalize_nir(compiler, &nopts, nir);
 	drop_nan_bias(nir);
+	if (stage == MESA_SHADER_FRAGMENT) {
+		nir->info.fs.needs_quad_helper_invocations = wants_quads(nir);
+	}
 	struct swc_shader slots;
 	memset(&slots, 0, sizeof(slots));
 	slots.null_tex = -1;
