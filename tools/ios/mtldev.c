@@ -1298,6 +1298,41 @@ dump_class(struct sg_device *d, id c)
 	}
 }
 
+/* go file "bb": the window server draws with Metal, once: the flag SweetMetal looks for, then a restart of backboardd */
+extern int proc_listallpids(void *, int);
+extern int proc_name(int, void *, uint32_t);
+extern int kill(int, int);
+extern int strcmp(const char *, const char *);
+extern int chmod(const char *, int);
+static void
+restart_window_server(struct sg_device *d)
+{
+	static int pids[2048];
+	char name[64], t[120];
+	int c = copy("/private/var/sweet-SweetMetal", BUNDLE "/SweetMetal", 0755);
+	if (c) {
+		snprintf(t, sizeof(t), "mtldev: SweetMetal not copied (%d): not switching", c);
+		sg_log(d, t);
+		return;
+	}
+	mkdir("/private/var/sweet-shaders", 0777);
+	chmod("/private/var/sweet-shaders", 0777);
+	int f = open("/private/var/sweet-shaders/backboardd-once", 0x601, 0666);
+	if (f >= 0) {
+		close(f);
+	}
+	int n = proc_listallpids(pids, sizeof(pids));
+	for (int i = 0; i < n && i < 2048; i++) {
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "backboardd") == 0) {
+			snprintf(t, sizeof(t), "mtldev: flag %d; stopping backboardd %d: %d", f, pids[i], kill(pids[i], 9));
+			sg_log(d, t);
+			return;
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: flag %d; no backboardd among %d processes", f, n);
+	sg_log(d, t);
+}
+
 /*
  * The job itself only waits for go files and runs each one in a process of
  * its own ("sweet-gputest run TEXT"): a crash costs one try, not a reboot.
@@ -1395,6 +1430,11 @@ main(int argc, char **argv)
 	char gotext[16] = "";
 	for (unsigned i = 0; i < sizeof(gotext) - 1 && argv[2][i]; i++) {
 		gotext[i] = argv[2][i];
+	}
+	if (gotext[0] == 'b' && gotext[1] == 'b') {
+		(void)sg_open(&d);
+		restart_window_server(&d);
+		return 0;
 	}
 	if (gotext[0] == 'l' && gotext[1] == 's') {
 		(void)sg_open(&d);

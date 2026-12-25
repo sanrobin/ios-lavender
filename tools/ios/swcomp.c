@@ -257,6 +257,7 @@ struct swc_shader {
 	uint32_t texs, samps;                   /* the slots the optimised shader reads */
 	uint32_t inlines;                       /* samplers the shader declares itself (constexpr): their state */
 	struct swc_sampler inline_samp[SWC_SAMPS];
+	int fetch;                              /* the slot the render target is read through ([[color(0)]]); -1: not read */
 	int cached;                             /* came from the card, not from the compiler */
 	int null_tex;                           /* the slot of air.get_null_texture_*; -1: none */
 	uint8_t dim[SWC_TEXS];                  /* enum glsl_sampler_dim */
@@ -408,7 +409,7 @@ drop_nan_bias(nir_shader *nir)
 }
 
 /*
- * What swc_emit_draw does not bind yet (anything but constant buffers, 2D textures and samplers), and the texture
+ * What swc_emit_draw does not bind yet (anything but constant buffers, plain textures and samplers), and the texture
  * and sampler slots used. Asked of the optimised shader, not of the module's argument list: QuartzCore's uber
  * shaders declare every texture and buffer, and the function constants decide which are used.
  */
@@ -428,9 +429,10 @@ unserved(nir_shader *nir, struct swc_shader *s, char *err, size_t errlen)
 						snprintf(err, errlen, "texture %u, or one chosen at run time: not served", ti);
 						return 1;
 					}
-					if (t->is_array || (t->sampler_dim != GLSL_SAMPLER_DIM_2D &&
-					    !(null && t->sampler_dim == GLSL_SAMPLER_DIM_3D))) {
-						snprintf(err, errlen, "texture %u is not a plain 2D one: not served", ti);
+					(void)null;
+					if (t->is_array || (t->sampler_dim != GLSL_SAMPLER_DIM_2D && t->sampler_dim != GLSL_SAMPLER_DIM_3D &&
+					    t->sampler_dim != GLSL_SAMPLER_DIM_1D)) {
+						snprintf(err, errlen, "texture %u is not a plain 1D, 2D or 3D one: not served", ti);
 						return 1;
 					}
 					if ((s->texs >> ti & 1) && s->dim[ti] != t->sampler_dim) {
@@ -460,6 +462,72 @@ unserved(nir_shader *nir, struct swc_shader *s, char *err, size_t errlen)
 		}
 	}
 	return 0;
+}
+
+/*
+ * Metal's [[color(0)]] argument: the pixel as it is in the render target now.
+ * Apple's GPUs read their tile memory; a5xx has nothing like it (Mesa's
+ * nir_lower_fb_read is for a6xx, here it read zeros: every frame of the
+ * window server ended black). Rendering bypasses the tile memory, so the
+ * target is a texture like any other, read at the pixel's own place; every
+ * draw flushes the colour cache first. A primitive that covers a pixel its
+ * own draw has written already sees the older value.
+ */
+static bool
+fetch_as_texture(nir_shader *nir, int *slot)
+{
+	uint32_t used = 0;
+	bool ok = true;
+	nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+	nir_foreach_block(block, impl) {
+		nir_foreach_instr(instr, block) {
+			if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->texture_index < 32) {
+				used |= 1u << nir_instr_as_tex(instr)->texture_index;
+			}
+		}
+	}
+	int k = ffs(~used) - 1;
+	if (k < 0 || k >= SWC_TEXS) {
+		return false;
+	}
+	nir_builder b = nir_builder_create(impl);
+	nir_foreach_block(block, impl) {
+		nir_foreach_instr_safe(instr, block) {
+			if (instr->type != nir_instr_type_intrinsic) {
+				continue;
+			}
+			nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+			if (in->intrinsic != nir_intrinsic_load_output) {
+				continue;
+			}
+			if (nir_intrinsic_io_semantics(in).location != FRAG_RESULT_DATA0) {
+				ok = false;
+				continue;
+			}
+			b.cursor = nir_before_instr(instr);
+			nir_tex_instr *t = nir_tex_instr_create(nir, 2);
+			t->op = nir_texop_txf;
+			t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+			t->coord_components = 2;
+			t->dest_type = nir_type_float32;
+			t->texture_index = (unsigned)k;
+			t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2)));
+			t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+			nir_def_init(&t->instr, &t->def, 4, 32);
+			nir_builder_instr_insert(&b, &t->instr);
+			nir_def *v = nir_channels(&b, &t->def, nir_component_mask(in->def.num_components) << nir_intrinsic_component(in));
+			if (in->def.bit_size == 16) {
+				v = nir_f2f16(&b, v);
+			}
+			nir_def_replace(&in->def, v);
+			*slot = k;
+		}
+	}
+	BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+	nir->info.fs.uses_fbfetch_output = false;
+	nir->info.outputs_read = 0;
+	nir_metadata_preserve(impl, nir_metadata_control_flow);
+	return ok;
 }
 
 /*
@@ -647,6 +715,12 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	struct swc_shader slots;
 	memset(&slots, 0, sizeof(slots));
 	slots.null_tex = -1;
+	slots.fetch = -1;
+	if (stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output && !fetch_as_texture(nir, &slots.fetch)) {
+		snprintf(err, errlen, "reads the render target, and no texture slot is free (or it is not target 0): not served");
+		ralloc_free(mem);
+		return NULL;
+	}
 	for (unsigned i = 0; i < info.num_resources; i++) {
 		const struct air_resource *r = &info.resources[i];
 		if (r->kind == AIR_RESOURCE_TEXTURE && r->null_texture) {
@@ -749,6 +823,12 @@ swc_shader_info(const struct swc_shader *s, char *t, size_t n)
 	    v->inputs_count, v->outputs_count, s->texs, s->samps);
 }
 
+int
+swc_shader_fetch(const struct swc_shader *s)
+{
+	return s->stage == 1 ? s->fetch : -1;
+}
+
 void
 swc_shader_slots(const struct swc_shader *s, uint32_t *texs, uint32_t *samps)
 {
@@ -781,6 +861,10 @@ static const struct texfmt { uint8_t mtl, tfmt, swiz[4], cpp, srgb; } texfmts[] 
 #define SW(a, b, c, d) { A5XX_TEX_##a, A5XX_TEX_##b, A5XX_TEX_##c, A5XX_TEX_##d }
 	{ 1, TFMT5_8_UNORM, SW(ZERO, ZERO, ZERO, X), 1, 0 },            /* A8Unorm */
 	{ 10, TFMT5_8_UNORM, SW(X, ZERO, ZERO, ONE), 1, 0 },            /* R8Unorm */
+	{ 23, TFMT5_16_UINT, SW(X, ZERO, ZERO, ONE), 2, 0 },            /* R16Uint */
+	{ 40, TFMT5_5_6_5_UNORM, SW(Z, Y, X, ONE), 2, 0 },              /* B5G6R5Unorm */
+	{ 43, TFMT5_5_5_5_1_UNORM, SW(Z, Y, X, W), 2, 0 },              /* BGR5A1Unorm */
+	{ 105, TFMT5_32_32_FLOAT, SW(X, Y, ZERO, ONE), 8, 0 },          /* RG32Float */
 	{ 25, TFMT5_16_FLOAT, SW(X, ZERO, ZERO, ONE), 2, 0 },           /* R16Float */
 	{ 30, TFMT5_8_8_UNORM, SW(X, Y, ZERO, ONE), 2, 0 },             /* RG8Unorm */
 	{ 55, TFMT5_32_FLOAT, SW(X, ZERO, ZERO, ONE), 4, 0 },           /* R32Float */
@@ -1369,7 +1453,7 @@ stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_b
 		OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) | CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
 		OUT_RING(ring, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
 		for (unsigned i = 0; i < nt; i++) {
-			const struct swc_texture null = { zeros, 1, 1, 64, 70 };
+			const struct swc_texture null = { zeros, 1, 1, 64, 70, 1, 4096 };
 			const struct swc_texture *t = (int)i == s->null_tex ? &null : &b->tex[i];
 			const struct texfmt *f = texfmt_of(t->format);
 			if (!(s->texs >> i & 1)) {
@@ -1378,7 +1462,8 @@ stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_b
 				}
 				continue;
 			}
-			if (!t->gpu || !f || (t->pitch & 63) || (t->gpu & 31)) {
+			int vol = s->dim[i] == GLSL_SAMPLER_DIM_3D;
+			if (!t->gpu || !f || (t->pitch & 31) || (t->gpu & 31) || (vol && (t->layer == 0 || (t->layer & 4095)))) {
 				snprintf(err, errlen, "stage %d reads texture %u: %s", s->stage, i,
 				    t->gpu ? "its format or layout is not served" : "none bound");
 				return -1;
@@ -1388,10 +1473,10 @@ stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_b
 			    A5XX_TEX_CONST_0_SWIZ_Y(f->swiz[1]) | A5XX_TEX_CONST_0_SWIZ_Z(f->swiz[2]) | A5XX_TEX_CONST_0_SWIZ_W(f->swiz[3]));
 			OUT_RING(ring, A5XX_TEX_CONST_1_WIDTH(t->width) | A5XX_TEX_CONST_1_HEIGHT(t->height));
 			OUT_RING(ring, A5XX_TEX_CONST_2_PITCH(t->pitch) |
-			    A5XX_TEX_CONST_2_TYPE(s->dim[i] == GLSL_SAMPLER_DIM_3D ? A5XX_TEX_3D : A5XX_TEX_2D));
-			OUT_RING(ring, 0);              /* no array, no layers */
+			    A5XX_TEX_CONST_2_TYPE(vol ? A5XX_TEX_3D : s->dim[i] == GLSL_SAMPLER_DIM_1D ? A5XX_TEX_1D : A5XX_TEX_2D));
+			OUT_RING(ring, vol ? A5XX_TEX_CONST_3_MIN_LAYERSZ(t->layer) | A5XX_TEX_CONST_3_ARRAY_PITCH(t->layer) : 0);
 			OUT_RING(ring, (uint32_t)t->gpu);
-			OUT_RING(ring, (uint32_t)(t->gpu >> 32) | A5XX_TEX_CONST_5_DEPTH(1));
+			OUT_RING(ring, (uint32_t)(t->gpu >> 32) | A5XX_TEX_CONST_5_DEPTH(vol ? t->depth : 1));
 			for (int k = 6; k < 12; k++) {
 				OUT_RING(ring, 0);
 			}

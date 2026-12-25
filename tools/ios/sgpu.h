@@ -125,7 +125,7 @@ struct sg_target {
 	uint32_t yup;                   /* 1: y up (Metal: +1 is the top row), else y down */
 	uint32_t fmt, cpp, srgb;        /* sg_target_format's; fmt 0: 32-bit RGBA8/BGRA8 (bgra) */
 };
-enum { SG_TRIANGLES = 4, SG_TRISTRIP = 6 };     /* DI_PT_TRILIST, DI_PT_TRISTRIP */
+enum { SG_LINES = 2, SG_LINESTRIP = 3, SG_TRIANGLES = 4, SG_TRISTRIP = 6 };     /* DI_PT_TRILIST, DI_PT_TRISTRIP */
 /*
  * or'ed into prim: SG_VCOLOR, a second vertex attribute (RGBA32F at 16)
  * goes to the FS as a varying at locations 0-3 (a5xx_draw_state_vc; the

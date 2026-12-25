@@ -86,6 +86,7 @@ struct swc_texture {                    /* a Metal texture binding: [[texture(n)
 	uint64_t gpu;                   /* 0: nothing bound */
 	uint32_t width, height, pitch;  /* pitch: bytes a row, a multiple of 64 */
 	uint32_t format;                /* MTLPixelFormat */
+	uint32_t depth, layer;          /* 3D: slices, and bytes a slice (a multiple of 4096); else 0 */
 };
 struct swc_sampler {                    /* a Metal sampler binding: [[sampler(n)]], swc_sampler_state's words */
 	uint32_t samp0, samp1;
@@ -109,6 +110,8 @@ struct swc_bindings {                   /* what one stage has bound */
 uint32_t swc_texture_format(uint32_t mtl);
 /* 0 if the descriptor asks for something not served */
 int swc_sampler_state(const struct swc_sampler_desc *d, struct swc_sampler *s);
+/* the texture slot to bind the render target to: the shader reads it ([[color(0)]]); -1 if not */
+int swc_shader_fetch(const struct swc_shader *s);
 /* the texture and sampler slots the optimised shader reads, a bit each */
 void swc_shader_slots(const struct swc_shader *s, uint32_t *texs, uint32_t *samps);
 /* MTLVertexFormat to vfmt/swap/isint; 0 if not served */

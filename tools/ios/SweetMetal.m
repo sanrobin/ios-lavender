@@ -60,6 +60,7 @@ extern int CFStringGetCString(CFStringRef, char *, long, uint32_t);
 extern const char *getprogname(void);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int strcmp(const char *, const char *);
+extern int strncmp(const char *, const char *, size_t);
 extern uint32_t IOSurfaceGetID(void *);
 extern void *malloc(size_t);
 extern void free(void *);
@@ -142,6 +143,13 @@ say(const char *t)
 {
 	sg_log(dev.conn ? &dev : 0, t);
 }
+
+/* what the window server's first full-screen frames, and a few later ones, are made of: a line a draw, pixels read back when done */
+static int tracing(uint32_t frame) { return frame == 2 || frame % 80 == 0; }
+static uint32_t frames;
+static int lenient;     /* the window server: a refused draw is left out, the rest of the frame is drawn */
+#define BB_FLAG "/private/var/sweet-shaders/backboardd-once"
+extern int rename(const char *, const char *);
 
 /* --- answers for what nothing implements --- */
 static Protocol *protos[40];
@@ -257,6 +265,7 @@ resolve_zero(Class cls, const char *who, SEL asked)
 /* a render pipeline: its colour attachment 0 blending (sg_blend_control, 0 none) */
 @interface SweetMetalRPipe : SweetObject {
 @public
+	char name[72];          /* the descriptor's label, for the trace */
 	uint32_t blend;
 	uint32_t mask, masked;  /* colour write mask (sg_raster's bits), if the descriptor gave one */
 }
@@ -555,6 +564,8 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	uint32_t width, height, pitch, format;
 	uint32_t base;          /* where the pixels start in b (an IOSurface's offset) */
 	uint32_t cpp;           /* bytes a pixel */
+	uint32_t type;          /* MTLTextureType: 0 1D, 2 2D, 7 3D */
+	uint32_t depth, layer;  /* 3D: slices, bytes a slice; else 0 */
 	int shared;             /* an IOSurface's memory: the handle is shared by every texture of the surface */
 	SweetMetalTexture *parent;      /* a view: its pixels are the parent's */
 }
@@ -625,15 +636,18 @@ surf_unref(uint32_t h)
 	v->pitch = pitch;
 	v->base = base;
 	v->cpp = cpp;
+	v->type = type;
+	v->depth = depth;
+	v->layer = layer;
 	v->format = (uint32_t)f;
 	v->parent = [(parent ? parent : self) retain];
 	return v;
 }
 - (uint64_t)width { return width; }
 - (uint64_t)height { return height; }
-- (uint64_t)depth { return 1; }
+- (uint64_t)depth { return depth ? depth : 1; }
 - (uint64_t)pixelFormat { return format; }
-- (uint64_t)textureType { return 2; }           /* MTLTextureType2D */
+- (uint64_t)textureType { return type; }
 - (uint64_t)mipmapLevelCount { return 1; }
 - (uint64_t)sampleCount { return 1; }
 - (uint64_t)arrayLength { return 1; }
@@ -656,10 +670,19 @@ surf_unref(uint32_t h)
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(uint64_t)l slice:(uint64_t)sl withBytes:(const void *)in
     bytesPerRow:(uint64_t)bpr bytesPerImage:(uint64_t)bpi
 {
-	(void)bpi;
-	if (sl == 0) {
-		[self replaceRegion:r mipmapLevel:l withBytes:in bytesPerRow:bpr];
+	if (sl) {
+		return;
 	}
+	if (!layer) {
+		[self replaceRegion:r mipmapLevel:l withBytes:in bytesPerRow:bpr];
+		return;
+	}
+	uint32_t b0 = base;
+	for (uint64_t z = 0; z < r.size.depth && r.origin.z + z < depth; z++) {
+		base = b0 + (uint32_t)(r.origin.z + z) * layer;         /* one slice at a time (nobody else fills it meanwhile) */
+		[self replaceRegion:r mipmapLevel:l withBytes:(const char *)in + z * bpi bytesPerRow:bpr];
+	}
+	base = b0;
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(uint64_t)l withBytes:(const void *)in bytesPerRow:(uint64_t)bpr
 {
@@ -685,6 +708,8 @@ surf_unref(uint32_t h)
 	int ok;
 	id *kept;               /* what it uses, held until it is done */
 	unsigned nkept, capkept;
+	SweetMetalTexture *shown;       /* tracing: the full-screen target to read back */
+	uint32_t frame;
 	void *done;             /* dispatch group: left when the handlers have run */
 	void *handlers[16];     /* completed handlers (blocks) */
 	unsigned nhandlers;
@@ -744,6 +769,16 @@ finish(void *p)
 			say(t);
 		}
 		cb->status = r == 0 ? 4 : 5;
+	}
+	if (cb->shown && (cb->shown->b.cpu || sg_buffer_map(&dev, &cb->shown->b) == 0)) {
+		SweetMetalTexture *x = cb->shown;
+		char t[200];
+		int n = snprintf(t, sizeof(t), "SweetMetal: frame %u done, status %d:", cb->frame, (int)cb->status);
+		for (int i = 0; i < 8; i++) {
+			uint32_t px = x->width / 2 + (i % 4) * 9, py = x->height * (i + 1) / 8 - 10;
+			n += snprintf(t + n, sizeof(t) - n, " %08x", *(volatile uint32_t *)((volatile char *)x->b.cpu + x->base + py * x->pitch + px * 4));
+		}
+		say(t);
 	}
 	for (unsigned i = 0; i < cb->nhandlers; i++) {
 		((void (^)(id))cb->handlers[i])(cb);
@@ -937,7 +972,7 @@ make(Class c)
 - (void)setBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
 {
 	if (i >= 16) {
-		owner->ok = 0;
+		owner->ok = lenient;
 		return;
 	}
 	SweetMetalBuffer *b = buf;
@@ -954,7 +989,7 @@ make(Class c)
 - (void)setBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
 {
 	if (i >= 16 || n > 16) {
-		owner->ok = 0;
+		owner->ok = lenient;
 		say("SweetMetal: setBytes: more than 16 bytes or index 16 and up: refused");
 		return;
 	}
@@ -968,7 +1003,7 @@ make(Class c)
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)l
 {
 	if (pipe == 0) {
-		owner->ok = 0;
+		owner->ok = lenient;
 		say("SweetMetal: dispatch without a pipeline: refused");
 		return;
 	}
@@ -1005,12 +1040,23 @@ target_of(SweetMetalTexture *t)
 		return (id)0;
 	}
 	struct sg_target probe;
-	if (!sg_target_format(tex->format, &probe)) {
+	if (!sg_target_format(tex->format, &probe) || (tex->pitch & 63)) {
 		char t[100];
 		snprintf(t, sizeof(t), "SweetMetal: render pass into format %u: refused", tex->format);
 		say(t);
 		cb->ok = 0;
 		return (id)0;
+	}
+	if (lenient && tex->width == 1125 && tex->height == 2436 && !cb->frame) {
+		cb->frame = ++frames;
+		cb->shown = tracing(cb->frame) ? tex : 0;
+	}
+	if (cb->shown || (lenient && tracing(frames + 1))) {
+		char t[160];
+		snprintf(t, sizeof(t), "SweetMetal: pass in frame %u: %ux%u format %u gpu %#llx pitch %u load %llu", cb->frame, tex->width, tex->height,
+		    tex->format, (unsigned long long)tex->b.gpu + tex->base, tex->pitch,
+		    (unsigned long long)MSG(uint64_t)(a0, sel_registerName("loadAction")));
+		say(t);
 	}
 	SweetMetalRenderEncoder *e = class_createInstance([SweetMetalRenderEncoder class], 0);
 	e->owner = [cb retain];
@@ -1135,7 +1181,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		if (!(texs >> i & 1) || !x || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
 			continue;               /* swc_emit_draw says which slot has none */
 		}
-		struct swc_texture k = { x->b.gpu + x->base, x->width, x->height, x->pitch, x->format };
+		struct swc_texture k = { x->b.gpu + x->base, x->width, x->height, x->pitch, x->format, x->depth, x->layer };
 		b->tex[i] = k;
 		sg_use(&owner->cb, &x->b, SG_READ);
 	}
@@ -1213,7 +1259,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 {
 	int64_t at = i < 31 ? [self upload:p length:n] : -1;
 	if (at < 0) {
-		owner->ok = 0;
+		owner->ok = lenient;
 		return;
 	}
 	if (i == 0) {
@@ -1227,7 +1273,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 {
 	int64_t at = i < 31 ? [self upload:p length:n] : -1;    /* a pipeline may be set after its bytes: kept for both kinds */
 	if (at < 0) {
-		owner->ok = 0;
+		owner->ok = lenient;
 		return;
 	}
 	fbuf[i] = &owner->upload;
@@ -1257,6 +1303,10 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	memset(&fs_, 0, sizeof(fs_));
 	[self textures:vtexs samplers:vsamps for:p->vs into:&vs_];
 	[self textures:ftexs samplers:fsamps for:p->fs into:&fs_];
+	int fetch = swc_shader_fetch(p->fs);
+	if (fetch >= 0) {
+		fs_.tex[fetch] = (struct swc_texture){ target->b.gpu + target->base, target->width, target->height, target->pitch, target->format, 0, 0 };
+	}
 	sg_use(cb, &border, SG_READ);
 	for (int i = 0; i < 31; i++) {
 		vb_[i].gpu = vbuf[i] ? vbuf[i]->gpu + voff[i] : 0;
@@ -1279,13 +1329,13 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		if (d->buffer >= 31 || !vbuf[d->buffer] || !swc_vertex_format(d->format, v)) {
 			snprintf(err, sizeof(err), "SweetMetal: attribute %u: format %u buffer %u not served or not bound", a, d->format, d->buffer);
 			say(err);
-			owner->ok = 0;
+			owner->ok = lenient;
 			return;
 		}
 		uint64_t skip = d->offset;
 		if (p->step[d->buffer] > 2) {
 			say("SweetMetal: per-patch vertex step: refused");
-			owner->ok = 0;
+			owner->ok = lenient;
 			return;
 		}
 		v->attr = a;
@@ -1301,8 +1351,25 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		char t[200];
 		snprintf(t, sizeof(t), "SweetMetal: compiled draw refused: %s", err);
 		say(t);
-		owner->ok = 0;
+		owner->ok = lenient;
 		return;
+	}
+	if (owner->shown) {
+		char t[300];
+		int q = snprintf(t, sizeof(t), "SweetMetal: %s %u%s s %u,%u,%u,%u b %x", p->name[0] ? p->name : "?", count, cb->idx ? "i" : "v",
+		    ras.sx, ras.sy, ras.sw, ras.sh, cb->blend);
+		const struct sg_buffer *pb = nva ? vbuf[p->attr[va[0].attr].buffer] : 0;
+		for (int i = 0; i < 3 && pb && pb->cpu; i += 2) {
+			float v0[2];
+			memcpy(v0, (const char *)pb->cpu + (va[0].gpu - pb->gpu) + i * va[0].stride, 8);
+			q += snprintf(t + q, sizeof(t) - q, " %d,%d", (int)v0[0], (int)v0[1]);
+		}
+		for (int i = 0; i < SWC_TEXS && q < 260; i++) {
+			if (fs_.tex[i].gpu) {
+				q += snprintf(t + q, sizeof(t) - q, " t%d %ux%u/%u", i, fs_.tex[i].width, fs_.tex[i].height, fs_.tex[i].format);
+			}
+		}
+		say(t);
 	}
 	sg_use(cb, &p->vcode, SG_READ);
 	sg_use(cb, &p->fcode, SG_READ);
@@ -1318,7 +1385,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		return;
 	}
 	if (prim == 0 || vb == 0) {
-		owner->ok = 0;
+		owner->ok = lenient;
 		say("SweetMetal: draw of points/lines or without a vertex buffer: refused");
 		return;
 	}
@@ -1331,7 +1398,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	if (textured) {
 		SweetMetalTexture *x = (SweetMetalTexture *)ftexs[0];
 		if (x == 0 || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
-			owner->ok = 0;
+			owner->ok = lenient;
 			say("SweetMetal: textured draw without a texture of ours: refused");
 			return;
 		}
@@ -1375,7 +1442,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 {
 	const struct swc_draw dr = { (int32_t)bv, (uint32_t)bi, 1 };
 	if (b == 0 || object_getClass(b) != (Class)[SweetMetalBuffer class] || it > 1) {
-		owner->ok = 0;
+		owner->ok = lenient;
 		say("SweetMetal: indexed draw without an index buffer of ours: refused");
 		return;
 	}
@@ -1387,15 +1454,18 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 - (void)draw:(uint64_t)type count:(uint64_t)count instances:(uint64_t)n indices:(const struct sg_buffer *)ib
     length:(uint64_t)len at:(uint64_t)o wide:(int)wide bases:(const struct swc_draw *)dr
 {
-	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : 0, size = wide ? 4 : 2;
+	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : type == 1 ? SG_LINES : type == 2 ? SG_LINESTRIP : 0, size = wide ? 4 : 2;
 	if (count == 0 || n == 0 || ras.sw == 0 || ras.sh == 0 || ras.mask == 0) {
 		return;                 /* nothing to draw */
 	}
 	if (prim == 0 || !comp || count > 0xffffffffu || n > 0xffffffffu || (o & (size - 1)) ||
 	    (ib && (o > len || count > (len - o) / size))) {
-		owner->ok = 0;
-		say(!comp ? "SweetMetal: indexed or instanced draw with a built-in pipeline: refused" :
-		    "SweetMetal: draw of points/lines, or indices outside their buffer: refused");
+		owner->ok = lenient;
+		char m[200];
+		snprintf(m, sizeof(m), "SweetMetal: draw refused: type %llu, %llu %s x %llu, index offset %llu of %llu, %s pipeline",
+		    (unsigned long long)type, (unsigned long long)count, ib ? (wide ? "indices32" : "indices16") : "vertices",
+		    (unsigned long long)n, (unsigned long long)o, (unsigned long long)len, comp ? "compiled" : "built-in");
+		say(m);
 		return;
 	}
 	struct sg_target g = target_of(target);
@@ -1427,9 +1497,16 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	char t[120];
 	snprintf(t, sizeof(t), "SweetMetal: -initWithAcceleratorPort: %u", port);
 	say(t);
-	if (strcmp(getprogname(), "sweet-gputest") != 0) {
-		return (id)0;           /* see above: only the test program, for now */
+	/*
+	 * Only the test program, and the window server once per flag file: it
+	 * takes the flag away before anything else, so after a crash its next
+	 * start draws with the CPU again. (go file "bb" of mtldev sets it.)
+	 */
+	if (strcmp(getprogname(), "sweet-gputest") != 0 &&
+	    !(strcmp(getprogname(), "backboardd") == 0 && rename(BB_FLAG, BB_FLAG ".used") == 0)) {
+		return (id)0;
 	}
+	lenient = strcmp(getprogname(), "backboardd") == 0;
 	self = [super init];
 	accel = port;
 	device = self;
@@ -1536,8 +1613,10 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	uint64_t w = MSG(uint64_t)(d, sel_registerName("width")), h = MSG(uint64_t)(d, sel_registerName("height"));
 	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
 	uint64_t ty = MSG(uint64_t)(d, sel_registerName("textureType"));
+	uint64_t dz = 1;
 	uint32_t cpp = f < 256 ? swc_texture_format((uint32_t)f) : 0;
-	if (w == 0 || h == 0 || w > 8192 || h > 8192 || cpp == 0 || ty != 2) {
+	if (w == 0 || h == 0 || w > 8192 || h > 8192 || cpp == 0 || (ty != 2 && ty != 7 && ty != 0) ||
+	    (dz = ty == 7 ? MSG(uint64_t)(d, sel_registerName("depth")) : 1) == 0 || dz > 512) {
 		char t[120];
 		snprintf(t, sizeof(t), "SweetMetal: texture %llux%llu type %llu format %llu: refused",
 		    (unsigned long long)w, (unsigned long long)h, (unsigned long long)ty, (unsigned long long)f);
@@ -1550,7 +1629,12 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	t->cpp = cpp;
 	t->pitch = ((uint32_t)w * cpp + 63) & ~63u;
 	t->format = (uint32_t)f;
-	if (sg_buffer_new(&dev, &t->b, (uint64_t)t->pitch * h) != 0) {
+	t->type = (uint32_t)ty;
+	if (ty == 7) {
+		t->depth = (uint32_t)dz;
+		t->layer = (uint32_t)((t->pitch * h + 4095) & ~4095ull);
+	}
+	if (sg_buffer_new(&dev, &t->b, ty == 7 ? (uint64_t)t->layer * dz : (uint64_t)t->pitch * h) != 0) {
 		return (id)0;
 	}
 	return t;
@@ -1559,8 +1643,8 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 /*
  * An IOSurface as a texture (kernel 0280): its own memory, so that a render
  * pass draws into what CoreAnimation shows. Contiguous surfaces only (the
- * GPU sees physical addresses); BGRA/RGBA 32-bit; rows a multiple of 64
- * bytes (RB_MRT_PITCH counts 64-byte units).
+ * GPU sees physical addresses); one-plane formats; rows a multiple of 32
+ * bytes (64 to draw into: RB_MRT_PITCH counts 64-byte units).
  */
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
@@ -1581,7 +1665,8 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	}
 	os_unfair_lock_unlock(&surf_lock);
 	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
-	if (r || (info.rowBytes & 63) || (f != 70 && f != 71 && f != 80 && f != 81)) {
+	uint32_t cpp = f < 256 ? swc_texture_format((uint32_t)f) : 0;
+	if (r || (info.rowBytes & 31) || cpp == 0 || (uint64_t)info.width * cpp > info.rowBytes) {
 		snprintf(t, sizeof(t), "SweetMetal: IOSurface %u as a texture: %#x (format %llu, rows %u bytes): refused", sid, r,
 		    (unsigned long long)f, r ? 0 : info.rowBytes);
 		say(t);
@@ -1593,7 +1678,8 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	x->pitch = info.rowBytes;
 	x->format = (uint32_t)f;
 	x->base = info.offset;
-	x->cpp = 4;
+	x->type = 2;
+	x->cpp = cpp;
 	return x;
 }
 
@@ -1729,6 +1815,7 @@ compiled_pipeline(id d, id *cerr)
 		};
 		p->blend = sg_blend_control((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3], (uint32_t)f[4], (uint32_t)f[5]);
 		char t[100];
+		snprintf(p->name, sizeof(p->name), "%s", strncmp(l, "com.apple.coreanimation.draw.", 29) == 0 ? l + 29 : l);  /* after "com.apple.coreanimation.draw" */
 		snprintf(t, sizeof(t), "SweetMetal: pipeline %s: blend %llu %llu %llu / %llu %llu %llu -> %08x", l, (unsigned long long)f[0],
 		    (unsigned long long)f[1], (unsigned long long)f[2], (unsigned long long)f[3], (unsigned long long)f[4], (unsigned long long)f[5], p->blend);
 		say(t);
