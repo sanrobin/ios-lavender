@@ -805,6 +805,193 @@ metal_textures(struct sg_device *d, id dev)
 }
 
 /*
+ * Step eleven: indexed and instanced draws. vs_inst.ll moves the vertex
+ * (buffer 0, attribute 0) by the instance's offset (buffer 1, attribute 1)
+ * and gives as colour vertex id / 4, instance id, base vertex & 15 and base
+ * instance, each / 15. Quad q (vertices 4q..4q+3) is column q of a 4 x 4
+ * grid, instance offset e moves it to row e % 4; so each cell says which
+ * vertices, which instance data and which ids the draw used.
+ */
+struct test_draw {
+	int indexed, wide;              /* else vertexStart, vertexCount; 32-bit indices */
+	uint32_t first, count;          /* first vertex, or first index in the buffer */
+	uint32_t n, bi;                 /* instances, base instance */
+	int32_t bv;                     /* base vertex */
+	uint64_t prim;                  /* MTLPrimitiveType */
+	uint32_t quads;                 /* bit q: quad q must appear */
+	int form;                       /* 0: the full selector, 1: without bases, 2: also without instances */
+};
+
+static uint64_t
+grid_draw(struct sg_device *d, id dev, id vf, id ff, uint32_t rate, id ib16, id ib32, const struct test_draw *dr, int ndr)
+{
+	id (*get)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+	id (*at)(id, SEL, uint64_t) = (id (*)(id, SEL, uint64_t))objc_msgSend;
+	void (*setn)(id, SEL, uint64_t) = (void (*)(id, SEL, uint64_t))objc_msgSend;
+	void (*seto)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 256, 256, 0);
+	id tex = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+	id pd = get(objc_getClass("MTLRenderPipelineDescriptor"), SEL_("new"));
+	id vd = get(objc_getClass("MTLVertexDescriptor"), SEL_("vertexDescriptor"));
+	for (uint64_t k = 0; k < 2; k++) {
+		id a = at(get(vd, SEL_("attributes")), SEL_("objectAtIndexedSubscript:"), k);
+		id l = at(get(vd, SEL_("layouts")), SEL_("objectAtIndexedSubscript:"), k);
+		setn(a, SEL_("setFormat:"), 31);
+		setn(a, SEL_("setBufferIndex:"), k);
+		setn(l, SEL_("setStride:"), 16);
+		if (k) {
+			setn(l, SEL_("setStepFunction:"), 2);
+			setn(l, SEL_("setStepRate:"), rate);
+		}
+	}
+	seto(pd, SEL_("setVertexFunction:"), vf);
+	seto(pd, SEL_("setFragmentFunction:"), ff);
+	seto(pd, SEL_("setVertexDescriptor:"), vd);
+	setn(at(get(pd, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), 0), SEL_("setPixelFormat:"), 80);
+	id pso = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, SEL_("newRenderPipelineStateWithDescriptor:error:"), pd, 0);
+	id rp = get(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+	id a0 = at(get(rp, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), 0);
+	id q = get(dev, SEL_("newCommandQueue"));
+	if (!pso || !tex || !a0 || !q) {
+		sg_log(d, "mtldev: grid: not set up");
+		return 0;
+	}
+	MTLClearColor blue = { 0, 0, 1, 1 };
+	seto(a0, SEL_("setTexture:"), tex);
+	setn(a0, SEL_("setLoadAction:"), 2);
+	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), blue);
+	id cb = get(q, SEL_("commandBuffer"));
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
+	static float v[16][4], o[8][4];
+	for (int i = 0; i < 16; i++) {          /* a strip each: bottom left, bottom right, top left, top right */
+		v[i][0] = -1 + 0.5f * (float)(i / 4 + (i & 1));
+		v[i][1] = 0.5f + 0.5f * (float)((i >> 1) & 1);
+		v[i][3] = 1;
+	}
+	for (int e = 0; e < 8; e++) {
+		o[e][1] = -0.5f * (float)(e & 3);
+	}
+	seto(enc, SEL_("setRenderPipelineState:"), pso);
+	void (*bytes)(id, SEL, const void *, uint64_t, uint64_t) = (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	bytes(enc, SEL_("setVertexBytes:length:atIndex:"), v, sizeof(v), 0);
+	bytes(enc, SEL_("setVertexBytes:length:atIndex:"), o, sizeof(o), 1);
+	for (int i = 0; i < ndr; i++, dr++) {
+		id ib = dr->wide ? ib32 : ib16;
+		uint64_t off = (uint64_t)dr->first * (dr->wide ? 4 : 2), w = (uint64_t)dr->wide;
+		if (!dr->indexed && dr->form == 0) {
+			((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc,
+			    SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"), dr->prim, dr->first, dr->count, dr->n, dr->bi);
+		} else if (!dr->indexed) {
+			((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc,
+			    SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:"), dr->prim, dr->first, dr->count, dr->n);
+		} else if (dr->form == 0) {
+			((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t, uint64_t, int64_t, uint64_t))objc_msgSend)(enc,
+			    SEL_("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:"),
+			    dr->prim, dr->count, w, ib, off, dr->n, dr->bv, dr->bi);
+		} else if (dr->form == 1) {
+			((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t, uint64_t))objc_msgSend)(enc,
+			    SEL_("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"),
+			    dr->prim, dr->count, w, ib, off, dr->n);
+		} else {
+			((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend)(enc,
+			    SEL_("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), dr->prim, dr->count, w, ib, off);
+		}
+	}
+	get(enc, SEL_("endEncoding"));
+	get(cb, SEL_("commit"));
+	get(cb, SEL_("waitUntilCompleted"));
+	MTLRegion r = { 0, 0, 0, 256, 256, 1 };
+	((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+	    pix, 1024, r, 0);
+	return ((uint64_t (*)(id, SEL))objc_msgSend)(cb, SEL_("status"));
+}
+
+static void
+check_grid(struct sg_device *d, id dev, const char *what, id vf, id ff, uint32_t rate, id ib16, id ib32, const struct test_draw *dr, int ndr)
+{
+	uint32_t want[16], ok = 0, cells = 0;
+	char t[160];
+	for (int c = 0; c < 16; c++) {
+		want[c] = 0xff0000ffu;
+	}
+	for (int i = 0; i < ndr; i++) {
+		for (uint32_t k = 0; k < dr[i].n; k++) {
+			for (uint32_t q = 0; q < 4; q++) {
+				if (dr[i].quads >> q & 1) {
+					uint32_t bv = dr[i].indexed ? (uint32_t)dr[i].bv : dr[i].first;
+					want[((dr[i].bi + k / rate) & 3) * 4 + q] = (dr[i].bi * 17) << 24 | (q * 17) << 16 |
+					    ((dr[i].bi + k) * 17) << 8 | (bv & 15) * 17;
+				}
+			}
+		}
+	}
+	uint64_t st = grid_draw(d, dev, vf, ff, rate, ib16, ib32, dr, ndr);
+	for (int c = 0; c < 16; c++) {
+		int x = (c & 3) * 64, y = (c >> 2) * 64;
+		uint32_t n = count_px(x, y, x + 64, y + 64, want[c], 1);
+		ok += n;
+		cells += n == 4096;
+	}
+	snprintf(t, sizeof(t), "mtldev: %s: st %llu, %u/16 cells, %u/65536: %s", what, (unsigned long long)st, cells, ok,
+	    st == 4 && ok == 65536 ? "PASS" : "FAIL");
+	sg_log(d, t);
+	for (int c = 0; c < 16 && ok != 65536; c++) {
+		uint32_t is = pix[((c >> 2) * 64 + 32) * 256 + (c & 3) * 64 + 32];
+		if (is != want[c]) {
+			snprintf(t, sizeof(t), "mtldev:   cell %d,%d: %08x, wanted %08x", c & 3, c >> 2, is, want[c]);
+			sg_log(d, t);
+		}
+	}
+}
+
+static void
+metal_draws(struct sg_device *d, id dev)
+{
+	/* [0,3) not used; 3: quads 0 and 2 as triangles; 15: strips of quads 0, 3 with a restart; 24: quad 2 as a strip; 28: quad 1, 100 times over */
+	static uint16_t i16[628];
+	static uint32_t i32[628];
+	static const uint16_t head[28] = { 9, 9, 9, 0, 1, 2, 2, 1, 3, 8, 9, 10, 10, 9, 11, 0, 1, 2, 3, 0xffff, 12, 13, 14, 15, 8, 9, 10, 11 };
+	static const uint16_t tri[6] = { 4, 5, 6, 6, 5, 7 };
+	for (int i = 0; i < 628; i++) {
+		i16[i] = i < 28 ? head[i] : tri[(i - 28) % 6];
+		i32[i] = i16[i] == 0xffff ? 0xffffffffu : i16[i];
+	}
+	id (*buf)(id, SEL, const void *, uint64_t, uint64_t) = (id (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	id b16 = buf(dev, SEL_("newBufferWithBytes:length:options:"), i16, sizeof(i16), 0);
+	id b32 = buf(dev, SEL_("newBufferWithBytes:length:options:"), i32, sizeof(i32), 0);
+	id vf = function(library(dev, "/private/var/sweet-vs_inst.bc"), "vs_inst"), ff = function(library(dev, "/private/var/sweet-fs_color.bc"), "fs_color");
+	static const struct { const char *what; uint32_t rate; struct test_draw d[3]; int n; } c[] = {
+		{ "draw, vertexStart 4", 1, { { 0, 0, 4, 4, 1, 0, 0, 4, 2, 1 } }, 1 },
+		{ "draw, 3 instances", 1, { { 0, 0, 8, 4, 3, 0, 0, 4, 4, 1 } }, 1 },
+		{ "draw, base instance", 1, { { 0, 0, 12, 4, 2, 2, 0, 4, 8, 0 } }, 1 },
+		{ "draw, step rate 2", 2, { { 0, 0, 0, 4, 4, 0, 0, 4, 1, 1 } }, 1 },
+		{ "draw, step rate 2, base instance", 2, { { 0, 0, 0, 4, 4, 1, 0, 4, 1, 0 } }, 1 },
+		{ "indexed, 16-bit", 1, { { 1, 0, 3, 12, 1, 0, 0, 3, 5, 2 } }, 1 },
+		{ "indexed, 32-bit", 1, { { 1, 1, 3, 12, 1, 0, 0, 3, 5, 2 } }, 1 },
+		{ "indexed, 4 instances", 1, { { 1, 0, 3, 12, 4, 0, 0, 3, 5, 1 } }, 1 },
+		{ "indexed, 16-bit strips, restart", 1, { { 1, 0, 15, 9, 1, 0, 0, 4, 9, 2 } }, 1 },
+		{ "indexed, 32-bit strips, restart", 1, { { 1, 1, 15, 9, 2, 0, 0, 4, 9, 1 } }, 1 },
+		{ "indexed, base vertex and instance", 1, { { 1, 0, 3, 12, 2, 1, 4, 3, 10, 0 } }, 1 },
+		{ "indexed, base vertex -4", 1, { { 1, 1, 24, 4, 1, 0, -4, 4, 2, 0 } }, 1 },
+		{ "indexed, 600 indices", 1, { { 1, 0, 28, 600, 1, 0, 0, 3, 2, 2 } }, 1 },
+		{ "indexed, plain, indexed", 1, { { 1, 0, 24, 4, 1, 0, 4, 4, 8, 0 }, { 0, 0, 0, 4, 2, 0, 0, 4, 1, 1 }, { 1, 1, 24, 4, 1, 3, 0, 4, 4, 0 } }, 3 },
+	};
+	if (!vf || !ff || !b16 || !b32) {
+		sg_log(d, "mtldev: draws: no functions or buffers: FAIL");
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+		check_grid(d, dev, c[i].what, vf, ff, c[i].rate, b16, b32, c[i].d, c[i].n);
+	}
+	static const struct test_draw past = { 1, 0, 28, 601, 1, 0, 0, 3, 0, 2 };
+	uint64_t st = grid_draw(d, dev, vf, ff, 1, b16, b32, &past, 1);
+	char t[120];
+	snprintf(t, sizeof(t), "mtldev: indices past the buffer's end: st %llu: %s", (unsigned long long)st, st != 4 && st != 0 ? "PASS" : "FAIL");
+	sg_log(d, t);
+}
+
+/*
  * Step eight and nine (boots 302, 304): compiled draws, then function
  * constants: fs_const.ll (a bool, a float4, an optional uchar by name), and
  * QuartzCore's uber pair fixed_vert_lpf_spc + fixed_frag_lph_cpf with every
@@ -1183,6 +1370,7 @@ main(void)
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");
 			metal_compiled(&d, dev);
 			metal_textures(&d, dev);
+			metal_draws(&d, dev);
 		}
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */

@@ -105,7 +105,8 @@ main(int argc, char **argv)
 		swc_sampler_state(&sd, &fb.samp[i]);
 	}
 	static uint32_t out[8192];
-	uint32_t n = swc_emit_draw(vs, fs, 0x300000000ull, 0x300001000ull, a, 3, &vb, &fb, 0x500000000ull, out, 8192, err, sizeof(err));
+	const struct swc_draw dr = { 5, 3, 1 };
+	uint32_t n = swc_emit_draw(vs, fs, 0x300000000ull, 0x300001000ull, a, 3, &dr, &vb, &fb, 0x500000000ull, out, 8192, err, sizeof(err));
 	if (!n) {
 		printf("emit: %s\n", err);
 		return 1;

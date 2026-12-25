@@ -764,7 +764,8 @@ emit_shader(struct ring *r, const struct stage *st)
 	out_addr(r, st->code, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER));
 }
 
-static void
+/* returns the size of a vertex's varyings in the VPC */
+static uint32_t
 program_emit(struct ring *ring, struct stage *s)
 {
 	uint32_t color_regid[8];
@@ -1001,6 +1002,7 @@ program_emit(struct ring *ring, struct stage *s)
 	OUT_RING(ring, 0x0000fcfc);
 	OUT_RING(ring, 0x000000fc);
 	OUT_RING(ring, 0x00000000);
+	return l.max_loc;
 }
 
 static int
@@ -1031,7 +1033,7 @@ vertex_bufs(struct ring *ring, const struct ir3_shader_variant *vp, const struct
 		OUT_RING(ring, A5XX_VFD_DECODE_INSTR_IDX(j) | A5XX_VFD_DECODE_INSTR_FORMAT(a->vfmt) |
 		    COND(a->instanced, A5XX_VFD_DECODE_INSTR_INSTANCED) | A5XX_VFD_DECODE_INSTR_SWAP(a->swap) |
 		    A5XX_VFD_DECODE_INSTR_UNK30 | COND(!a->isint, A5XX_VFD_DECODE_INSTR_FLOAT));
-		OUT_RING(ring, 1);
+		OUT_RING(ring, a->instanced && a->rate ? a->rate : 1);
 		OUT_PKT4(ring, REG_A5XX_VFD_DEST_CNTL(j), 1);
 		OUT_RING(ring, A5XX_VFD_DEST_CNTL_INSTR_WRITEMASK(vp->inputs[i].compmask) |
 		    A5XX_VFD_DEST_CNTL_INSTR_REGID(vp->inputs[i].regid));
@@ -1067,7 +1069,7 @@ const_indirect(struct ring *ring, const struct ir3_shader_variant *v, uint32_t r
 /* One stage's constants: zeros over constlen first (driver params and anything not supplied read 0), then the UBO
  * ranges ir3 pushed (from the bound buffers, or the shader's own constant data), the UBO pointers, the immediates. */
 static int
-stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t code, const struct swc_buf *bufs,
+stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t code, const struct swc_buf *bufs, const struct swc_draw *dr,
     char *err, size_t errlen)
 {
 	const unsigned nbufs = SWC_BUFS;
@@ -1124,6 +1126,16 @@ stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t cod
 	size = MIN2(size + (int)base, (int)v->constlen) - (int)base;
 	if (size > 0) {
 		const_user(ring, v, base * 4, size * 4, cs->immediates);
+	}
+	if (dr && v->need_driver_params && ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS, v->constlen)) {
+		/* [[vertex_id]], [[instance_id]], [[base_vertex]], [[base_instance]] (Mesa ir3_emit_driver_params) */
+		uint32_t offset = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+		uint32_t p[sizeof(struct ir3_driver_params_vs) / 4];
+		struct ir3_driver_params_vs dp = {
+			.vtxid_base = (uint32_t)dr->base_vertex, .instid_base = dr->base_instance, .is_indexed_draw = dr->indexed ? ~0u : 0,
+		};
+		memcpy(p, &dp, sizeof(p));
+		const_user(ring, v, offset * 4, MIN2(MIN2((uint32_t)ARRAY_SIZE(p), align(cs->num_driver_params, 4)), (v->constlen - offset) * 4) & ~3u, p);
 	}
 	return 0;
 }
@@ -1198,8 +1210,8 @@ stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_b
 
 uint32_t
 swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t vs_code, uint64_t fs_code,
-    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_bindings *vb, const struct swc_bindings *fb, uint64_t zeros,
-    uint32_t *out, uint32_t cap, char *err, size_t errlen)
+    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_draw *dr, const struct swc_bindings *vb, const struct swc_bindings *fb,
+    uint64_t zeros, uint32_t *out, uint32_t cap, char *err, size_t errlen)
 {
 	if (!vs || !fs || vs->stage != 0 || fs->stage != 1) {
 		snprintf(err, errlen, "needs a vertex and a fragment function");
@@ -1226,10 +1238,15 @@ swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t
 		OUT_PKT4(&r, REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR_LO, 2);
 		out_addr(&r, zeros, 0);
 	}
-	program_emit(&r, s);
+	uint32_t stride = program_emit(&r, s);
+	OUT_PKT4(&r, REG_A5XX_PC_PRIMITIVE_CNTL, 1);
+	OUT_RING(&r, A5XX_PC_PRIMITIVE_CNTL_STRIDE_IN_VPC(stride) | COND(dr->indexed, A5XX_PC_PRIMITIVE_CNTL_PRIMITIVE_RESTART));     /* always on in Metal */
+	OUT_PKT4(&r, REG_A5XX_VFD_INDEX_OFFSET, 2);
+	OUT_RING(&r, (uint32_t)dr->base_vertex);
+	OUT_RING(&r, dr->base_instance);                /* VFD_INSTANCE_START_OFFSET */
 	if (vertex_bufs(&r, vs->v, attrs, nattrs, err, errlen) ||
-	    stage_consts(&r, vs->v, vs_code, vb->buf, err, errlen) ||
-	    stage_consts(&r, fs->v, fs_code, fb->buf, err, errlen) ||
+	    stage_consts(&r, vs->v, vs_code, vb->buf, dr, err, errlen) ||
+	    stage_consts(&r, fs->v, fs_code, fb->buf, NULL, err, errlen) ||
 	    stage_textures(&r, vs, vb, zeros, err, errlen) ||
 	    stage_textures(&r, fs, fb, zeros, err, errlen)) {
 		return 0;

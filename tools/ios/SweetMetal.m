@@ -472,7 +472,7 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	struct swc_shader *vs, *fs;
 	struct sg_buffer vcode, fcode;
 	struct sweet_vattr attr[16];            /* by [[attribute(n)]]; format 0: none */
-	uint32_t stride[31], step[31];
+	uint32_t stride[31], step[31], rate[31];        /* a layout's stride, MTLVertexStepFunction, instances per step */
 }
 @end
 @implementation SweetMetalPipelineC
@@ -901,7 +901,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	ncolor = i + 1 > ncolor ? (uint32_t)i + 1 : ncolor;
 }
 /* a draw with compiled shaders: swc_emit_draw's state over the base state of the vertex-colour draw */
-- (void)drawCompiled:(uint32_t)prim first:(uint32_t)first count:(uint32_t)count target:(const struct sg_target *)g
+- (void)drawCompiled:(uint32_t)prim count:(uint32_t)count draw:(const struct swc_draw *)dr target:(const struct sg_target *)g
 {
 	static uint32_t state[4096];
 	struct swc_vattr va[16];
@@ -940,15 +940,21 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 			owner->ok = 0;
 			return;
 		}
-		uint64_t skip = (uint64_t)d->offset + (p->step[d->buffer] == 1 ? (uint64_t)p->stride[d->buffer] * first : 0);
+		uint64_t skip = d->offset;
+		if (p->step[d->buffer] > 2) {
+			say("SweetMetal: per-patch vertex step: refused");
+			owner->ok = 0;
+			return;
+		}
 		v->attr = a;
 		v->gpu = vb_[d->buffer].gpu + skip;
 		v->size = vb_[d->buffer].size > skip ? (uint32_t)(vb_[d->buffer].size - skip) : 0;
-		v->stride = p->stride[d->buffer];
+		v->stride = p->step[d->buffer] ? p->stride[d->buffer] : 0;     /* MTLVertexStepFunctionConstant: 0 */
 		v->instanced = p->step[d->buffer] == 2;
+		v->rate = p->rate[d->buffer];
 		nva++;
 	}
-	uint32_t n = swc_emit_draw(p->vs, p->fs, p->vcode.gpu, p->fcode.gpu, va, nva, &vs_, &fs_, border.gpu, state, 4096, err, sizeof(err));
+	uint32_t n = swc_emit_draw(p->vs, p->fs, p->vcode.gpu, p->fcode.gpu, va, nva, dr, &vs_, &fs_, border.gpu, state, 4096, err, sizeof(err));
 	if (n == 0) {
 		char t[200];
 		snprintf(t, sizeof(t), "SweetMetal: compiled draw refused: %s", err);
@@ -965,6 +971,10 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 - (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count
 {
 	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : 0;     /* MTLPrimitiveTypeTriangle(Strip) */
+	if (comp) {
+		[self drawPrimitives:type vertexStart:first vertexCount:count instanceCount:1 baseInstance:0];
+		return;
+	}
 	if (prim == 0 || vb == 0) {
 		owner->ok = 0;
 		say("SweetMetal: draw of points/lines or without a vertex buffer: refused");
@@ -972,10 +982,6 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	}
 	struct sg_target g = target_of(target);
 	owner->cb.blend = blend;
-	if (comp) {
-		[self drawCompiled:prim first:(uint32_t)first count:(uint32_t)count target:&g];
-		return;
-	}
 	if (textured) {
 		SweetMetalTexture *x = (SweetMetalTexture *)ftexs[0];
 		if (x == 0 || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
@@ -994,11 +1000,69 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 }
 - (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count instanceCount:(uint64_t)n
 {
-	if (n == 1) {
+	[self drawPrimitives:type vertexStart:first vertexCount:count instanceCount:n baseInstance:0];
+}
+- (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count instanceCount:(uint64_t)n
+    baseInstance:(uint64_t)bi
+{
+	if (!comp && n == 1 && bi == 0) {
 		[self drawPrimitives:type vertexStart:first vertexCount:count];
-	} else {
-		owner->ok = 0;
+		return;
 	}
+	const struct swc_draw dr = { (int32_t)first, (uint32_t)bi, 0 };
+	[self draw:type count:count instances:n indices:0 length:0 at:0 wide:0 bases:&dr];
+}
+- (void)drawIndexedPrimitives:(uint64_t)type indexCount:(uint64_t)count indexType:(uint64_t)it indexBuffer:(id)b
+    indexBufferOffset:(uint64_t)o
+{
+	[self drawIndexedPrimitives:type indexCount:count indexType:it indexBuffer:b indexBufferOffset:o instanceCount:1 baseVertex:0
+	    baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(uint64_t)type indexCount:(uint64_t)count indexType:(uint64_t)it indexBuffer:(id)b
+    indexBufferOffset:(uint64_t)o instanceCount:(uint64_t)n
+{
+	[self drawIndexedPrimitives:type indexCount:count indexType:it indexBuffer:b indexBufferOffset:o instanceCount:n baseVertex:0
+	    baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(uint64_t)type indexCount:(uint64_t)count indexType:(uint64_t)it indexBuffer:(id)b
+    indexBufferOffset:(uint64_t)o instanceCount:(uint64_t)n baseVertex:(int64_t)bv baseInstance:(uint64_t)bi
+{
+	const struct swc_draw dr = { (int32_t)bv, (uint32_t)bi, 1 };
+	if (b == 0 || object_getClass(b) != (Class)[SweetMetalBuffer class] || it > 1) {
+		owner->ok = 0;
+		say("SweetMetal: indexed draw without an index buffer of ours: refused");
+		return;
+	}
+	[self draw:type count:count instances:n indices:&((SweetMetalBuffer *)b)->b
+	    length:((SweetMetalBuffer *)b)->length at:o wide:it == 1 bases:&dr];
+}
+/* every draw with compiled shaders; ib: MTLIndexTypeUInt16 indices, or UInt32 (wide), from byte o of len (ib's own size is whole pages) */
+- (void)draw:(uint64_t)type count:(uint64_t)count instances:(uint64_t)n indices:(const struct sg_buffer *)ib
+    length:(uint64_t)len at:(uint64_t)o wide:(int)wide bases:(const struct swc_draw *)dr
+{
+	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : 0, size = wide ? 4 : 2;
+	if (count == 0 || n == 0) {
+		return;                 /* nothing to draw */
+	}
+	if (prim == 0 || !comp || count > 0xffffffffu || n > 0xffffffffu || (o & (size - 1)) ||
+	    (ib && (o > len || count > (len - o) / size))) {
+		owner->ok = 0;
+		say(!comp ? "SweetMetal: indexed or instanced draw with a built-in pipeline: refused" :
+		    "SweetMetal: draw of points/lines, or indices outside their buffer: refused");
+		return;
+	}
+	struct sg_target g = target_of(target);
+	struct sg_cmdbuf *cb = &owner->cb;
+	cb->blend = blend;
+	cb->instances = (uint32_t)n;
+	cb->idx = 0;
+	if (ib) {
+		sg_use(cb, ib, SG_READ);
+		cb->idx = ib->gpu + o;
+		cb->idxmax = (uint32_t)((len - o) / size);
+		cb->idx32 = (uint32_t)wide;
+	}
+	[self drawCompiled:prim count:(uint32_t)count draw:dr target:&g];
 }
 - (void)endEncoding
 {
@@ -1211,6 +1275,7 @@ compiled_pipeline(id d, id *cerr)
 			if (l) {
 				p->stride[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stride"));
 				p->step[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stepFunction"));
+				p->rate[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stepRate"));
 			}
 		}
 	}

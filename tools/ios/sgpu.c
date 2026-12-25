@@ -486,7 +486,7 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 {
 	if (!room(cb, 600 + nvec4 * 4 + cb->next) || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
 	    (t->pitch & 63) || t->pitch < t->width * 4 || count == 0 || stride == 0 || nvec4 > 16 ||
-	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || vboffset + (uint64_t)stride * (first + count) > vb->size) {
+	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || (!cb->ext && vboffset + (uint64_t)stride * (first + count) > vb->size)) {
 		cb->err = 1;
 		return;
 	}
@@ -560,8 +560,20 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		}
 	}
 draw:
-	pkt7(cb, 56, 3); put(cb, prim | (2u << 6)); put(cb, 1); put(cb, count);       /* CP_DRAW_INDX_OFFSET: auto index, 1 instance */
-	/* FIRST is in the fetch base (VFD_INDEX_OFFSET stays 0) */
+	/*
+	 * CP_DRAW_INDX_OFFSET (Mesa fd5_draw.h). The built-in programs have FIRST
+	 * in the fetch base (VFD_INDEX_OFFSET 0), compiled ones in VFD_INDEX_OFFSET.
+	 */
+	if (cb->idx) {
+		pkt7(cb, 56, 7); put(cb, prim | (0u << 6) | (cb->idx32 ? 2u : 1u) << 10);       /* DI_SRC_SEL_DMA, INDEX4_SIZE */
+		put(cb, cb->instances ? cb->instances : 1); put(cb, count); put(cb, 0);
+		put(cb, (uint32_t)cb->idx); put(cb, (uint32_t)(cb->idx >> 32)); put(cb, cb->idxmax);
+	} else {
+		pkt7(cb, 56, 3); put(cb, prim | (2u << 6));     /* auto index */
+		put(cb, cb->instances ? cb->instances : 1); put(cb, count);
+	}
+	cb->instances = 0;
+	cb->idx = 0;
 	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
 }
 

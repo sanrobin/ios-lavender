@@ -66,6 +66,9 @@ struct sg_cmdbuf {
 	uint32_t blend;                  /* RB_MRT_BLEND_CONTROL[0] for the next draws, 0: no blending (sg_blend_control) */
 	const uint32_t *ext;             /* compiled shaders' draw state (swcomp swc_emit_draw) for the next sg_draw: */
 	uint32_t next;                   /* replaces the built-in programs and constants; cleared by sg_draw */
+	uint32_t instances;              /* with ext: 0 is 1 */
+	uint64_t idx;                    /* with ext: the first index's address (0: no indices), */
+	uint32_t idxmax, idx32;          /* how many the buffer holds from there, and 32-bit instead of 16-bit ones */
 };
 
 enum { SG_READ = 1, SG_WRITE = 2 };

@@ -70,7 +70,13 @@ struct swc_vattr {                      /* a vertex attribute as the Metal verte
 	uint32_t vfmt, swap, isint;     /* a5xx_vtx_fmt, a3xx_color_swap, integer */
 	uint64_t gpu;                   /* address of the first vertex's attribute */
 	uint32_t size, stride;          /* bytes from there to the buffer's end; the layout's stride */
-	uint32_t instanced;
+	uint32_t instanced;             /* steps per instance, not per vertex */
+	uint32_t rate;                  /* instances per step (0: 1) */
+};
+/* which vertices: base_vertex is vertexStart for a draw without indices, baseVertex with them */
+struct swc_draw {
+	int32_t base_vertex;
+	uint32_t base_instance, indexed;
 };
 struct swc_buf {                        /* a Metal buffer binding: [[buffer(n)]] */
 	uint64_t gpu;                   /* 0: nothing bound */
@@ -110,14 +116,15 @@ int swc_vertex_format(uint32_t mtl, struct swc_vattr *a);
 /*
  * The draw's shader state as PM4 (Mesa fd5_program_emit, fd5_emit_vertex_bufs,
  * ir3_emit_user_consts / ubos / immediates, emit_textures, MIT): the program,
- * the vertex fetch, both stages' constants, textures and samplers.
+ * the vertex fetch, the draw's vertex and instance bases (registers and driver
+ * parameters), both stages' constants, textures and samplers.
  * vs_code/fs_code: where swc_shader_code is in GPU memory. zeros: 4 KB of
  * zeroed GPU memory (the border colours, and Metal's null texture). Returns
  * the dwords written to out, 0 on error (err says why).
  */
 uint32_t swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t vs_code, uint64_t fs_code,
-    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_bindings *vb, const struct swc_bindings *fb, uint64_t zeros,
-    uint32_t *out, uint32_t cap, char *err, size_t errlen);
+    const struct swc_vattr *attrs, unsigned nattrs, const struct swc_draw *dr, const struct swc_bindings *vb, const struct swc_bindings *fb,
+    uint64_t zeros, uint32_t *out, uint32_t cap, char *err, size_t errlen);
 #ifdef __cplusplus
 }
 #endif
