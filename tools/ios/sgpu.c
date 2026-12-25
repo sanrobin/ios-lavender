@@ -252,7 +252,7 @@ static int
 room(struct sg_cmdbuf *cb, uint32_t words)
 {
 	if (cb->n + words > cb->cap) {
-		cb->err = 1;
+		cb->err = SG_ERR_FULL;
 		return 0;
 	}
 	return 1;
@@ -323,7 +323,7 @@ sg_use(struct sg_cmdbuf *cb, const struct sg_buffer *b, uint32_t how)
 		}
 	}
 	if (cb->nbos == SG_MAX_BOS) {
-		cb->err = 1;
+		cb->err = SG_ERR_BUFFERS;
 		return;
 	}
 	cb->bos[cb->nbos].flags = how;
@@ -542,10 +542,18 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 {
 	const struct sg_raster *ras = cb->ras;
 	cb->ras = 0;
-	if (!room(cb, 640 + nvec4 * 4 + cb->next) || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
+	int full = !room(cb, 640 + nvec4 * 4 + cb->next);
+	if (full || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
 	    (t->pitch & 63) || t->pitch < t->width * (t->fmt ? t->cpp : 4) || count == 0 || stride == 0 || nvec4 > 16 ||
 	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || (!cb->ext && vboffset + (uint64_t)stride * (first + count) > vb->size)) {
-		cb->err = 1;
+		if (!full && cb->err == 0) {
+			cb->err = SG_ERR_ARGS;
+		}
+		cb->ext = 0;            /* not for the next draw */
+		cb->next = 0;
+		cb->idx = 0;
+		cb->instances = 0;
+		cb->warm = 0;
 		return;
 	}
 	sg_use(cb, t->buf, SG_WRITE | t->how);

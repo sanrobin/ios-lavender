@@ -41,7 +41,7 @@ struct sg_kernel {
 	uint32_t fullregs;              /* highest full register used + 1 */
 };
 
-#define SG_MAX_BOS 256          /* HG_SUBMIT_BOS */
+#define SG_MAX_BOS 1024         /* HG_SUBMIT_BOS (kernel 0299; 256 before) */
 
 struct sg_submit_bo { uint32_t flags, handle; uint64_t presumed; };
 
@@ -67,7 +67,7 @@ struct sg_cmdbuf {
 	uint32_t fence;
 	uint32_t dispatches;
 	uint32_t draws;
-	int err;                        /* first error while filling; commit refuses */
+	int err;                        /* while filling; commit refuses. SG_ERR_* below */
 	struct sg_tex tex;               /* sg_texture: for SG_TEXTURE draws */
 	const struct sg_buffer *border;  /* zeroed: TPL1 border colours */
 	uint32_t blend;                  /* RB_MRT_BLEND_CONTROL[0] for the next draws, 0: no blending (sg_blend_control) */
@@ -87,6 +87,9 @@ struct sg_cmdbuf {
  * first bytes were written (sg_use_first).
  */
 enum { SG_READ = 1, SG_WRITE = 2, SG_UNCHANGED = 0x10000000, SG_FIRST = 0x20000000 };
+
+/* sg_cmdbuf.err: a draw or copy with impossible values, not in the stream (the rest is good); the stream is full; too many buffers */
+enum { SG_ERR_ARGS = 1, SG_ERR_FULL = 2, SG_ERR_BUFFERS = 3 };
 
 int  sg_open(struct sg_device *d);
 void sg_close(struct sg_device *d);

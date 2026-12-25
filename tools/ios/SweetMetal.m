@@ -145,7 +145,9 @@ say(const char *t)
 }
 
 /* what the window server's first full-screen frames, and a few later ones, are made of: a line a draw, pixels read back when done */
-static int tracing(uint32_t frame) { return frame == 2 || frame % 1000 == 0; }
+/* these frames' draws go to the log; and the next 3 when /private/var/sweet-trace appears (taken away: once) */
+static int trace_left;
+static int tracing(uint32_t frame) { return frame == 2 || frame % 1000 == 0 || trace_left > 0; }
 static uint32_t frames;
 /* where the window server's time goes, over 100 command buffers: encoding, the commit call, commit to done; ns */
 static uint64_t t_enc, t_commit, t_done;
@@ -167,8 +169,9 @@ extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
  * card: the boot it was written in, whether Metal lasted HEALTHY_NS there,
  * and how many boots in a row before did not.
  *   first start in a boot: Metal
- *   another start in the same boot: the one before died, so the CPU until
- *     the next boot
+ *   another start in the same boot: the one before died. Metal again if it
+ *     had lasted HEALTHY_NS, twice a boot at most, else the CPU until the
+ *     next boot (it cannot draw blurs: black backgrounds)
  *   MAX_BAD boots in a row that did not last: the CPU until "bb"
  *   the record cannot be read or written: the CPU
  * The one-time flag of go file "bb" starts afresh.
@@ -176,7 +179,8 @@ extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 #define WS_STATE "/private/var/sweet-shaders/window-server"
 #define HEALTHY_NS 60000000000ll
 #define MAX_BAD 2
-struct ws_state { char magic[8], session[40]; uint32_t healthy, bad, pad[2]; };
+#define MAX_AGAIN 2
+struct ws_state { char magic[8], session[40]; uint32_t healthy, bad, again, pad; };
 static struct ws_state ws;
 static void ws_lasted(void *);
 static uint32_t ws_fails;       /* command buffers in a row that the GPU did not do */
@@ -222,8 +226,9 @@ ws_allowed(void)
 	if (rename(BB_FLAG, BB_FLAG ".used") == 0) {
 		why = "asked for";
 	} else if (strncmp(old.session, ws.session, sizeof(ws.session)) == 0) {
-		why = "it ended in this boot already";
-		yes = 0;
+		ws.again = old.again + 1;
+		yes = old.healthy && ws.again <= MAX_AGAIN;
+		why = yes ? "it ended in this boot, but had lasted" : "it ended in this boot already";
 	} else if (old.session[0]) {
 		ws.bad = old.healthy ? 0 : old.bad + 1;
 		if (ws.bad >= MAX_BAD) {
@@ -772,6 +777,19 @@ surf_unref(uint32_t h)
 - (uint64_t)arrayLength { return 1; }
 - (uint64_t)storageMode { return 0; }
 - (uint64_t)usage { return 7; }
+- (void)getBytes:(void *)out bytesPerRow:(uint64_t)bpr bytesPerImage:(uint64_t)bpi fromRegion:(MTLRegion)r mipmapLevel:(uint64_t)l
+    slice:(uint64_t)sl
+{
+	if (l || sl) {
+		return;
+	}
+	uint32_t b0 = base;
+	for (uint64_t z = 0; z < r.size.depth && r.origin.z + z < (depth ? depth : 1); z++) {
+		base = b0 + (uint32_t)(r.origin.z + z) * layer;
+		[self getBytes:(char *)out + z * bpi bytesPerRow:bpr fromRegion:r mipmapLevel:l];
+	}
+	base = b0;
+}
 - (void)getBytes:(void *)out bytesPerRow:(uint64_t)bpr fromRegion:(MTLRegion)r mipmapLevel:(uint64_t)l
 {
 	(void)l;
@@ -1046,8 +1064,12 @@ make(Class c)
 	}
 	uint64_t now = sg_now_ns();
 	sg_use_first(&cb, &upload, used);
+	if (lenient && cb.err == SG_ERR_ARGS) {
+		say("SweetMetal: a draw with impossible values left out of the frame");
+		cb.err = 0;
+	}
 	int r = ok ? sg_commit(&cb) : -1;
-	refused = ok && r;      /* by the kernel, not by the encoder */
+	refused = ok && r && !cb.err;   /* by the kernel, not by the encoder: only that speaks against the GPU (boot 391) */
 	if (lenient) {
 		t1 = sg_now_ns();
 		t_enc += now - t0;
@@ -1059,7 +1081,8 @@ make(Class c)
 	status = r == 0 ? 2 : 5;
 	if (r) {
 		char t[120];
-		snprintf(t, sizeof(t), "SweetMetal: commit %#x (encoding error %d)", r, cb.err);
+		snprintf(t, sizeof(t), "SweetMetal: commit %#x (encoding error %d): %u draws, %u of %u dwords, %u buffers", r, cb.err, cb.draws,
+		    cb.n, cb.cap, cb.nbos);
 		say(t);
 	}
 	os_unfair_lock_lock(&pool_lock);
@@ -1408,6 +1431,11 @@ ours(id t)
 	}
 	if (lenient && tex->width == 1125 && tex->height == 2436 && !cb->frame) {
 		cb->frame = ++frames;
+		if (trace_left > 0) {
+			trace_left--;
+		} else if (rename("/private/var/sweet-trace", "/private/var/sweet-shaders/trace.used") == 0) {
+			trace_left = 3;
+		}
 		cb->shown = tracing(cb->frame) ? tex : 0;
 	}
 	if (cb->shown || (lenient && tracing(frames + 1))) {

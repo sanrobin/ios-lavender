@@ -1358,6 +1358,25 @@ metal_blit(struct sg_device *d, id dev)
 		}
 		blit_end(d, ff[i].what, cb, e);
 	}
+	/* more buffers than 256 in one command buffer (kernel 0299): each copies its own byte */
+	static id many[400];
+	e = blit_begin(q, &cb);
+	for (uint32_t i = 0; i < 400; i++) {
+		many[i] = newbuf(dev, SEL_("newBufferWithLength:options:"), 64, 0);
+		volatile uint8_t *p = many[i] ? ((volatile uint8_t *(*)(id, SEL))objc_msgSend)(many[i], SEL_("contents")) : 0;
+		if (!p) {
+			sg_log(d, "mtldev: copy 400 buffers: no buffer: FAIL");
+			break;
+		}
+		p[0] = (uint8_t)(i * 3 + 1);
+		((void (*)(id, SEL, id, uint64_t, id, uint64_t, uint64_t))objc_msgSend)(e,
+		    SEL_("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), many[i], 0, o, i * 5, 1);
+		blit_want[i * 5] = (uint8_t)(i * 3 + 1);
+	}
+	blit_end(d, "400 buffers", cb, e);
+	for (uint32_t i = 0; i < 400 && many[i]; i++) {
+		((void (*)(id, SEL))objc_msgSend)(many[i], SEL_("release"));
+	}
 	/*
 	 * buffer -> texture A (rows of BPR) -> texture B, moved -> buffer, all in
 	 * one encoder, so that each step reads what the one before wrote. BGRA8
