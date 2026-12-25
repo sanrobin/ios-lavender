@@ -1,0 +1,86 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0284: any finger path over USB; edge touches log how they start
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -468,6 +468,26 @@ screen_swipe(const char *a, char *out, size_t n)
+ 	snprintf(out, n, "swipe: %u,%u -> %u,%u done", v[0], v[1], v[2], v[3]);
+ }
+ 
++/* 0284: "gpu path X Y X Y ...": one finger through these points (frame pixels), 10 ms each, then up */
++static void
++screen_path(const char *a, char *out, size_t n)
++{
++	uint32_t x = 0, y = 0, k = 0;
++	while (*a >= '0' && *a <= '9' && k < 200) {
++		a = parse_u(a, &x, 10);
++		a = parse_u(a, &y, 10);
++		x = x > 1124 ? 1124 : x;
++		y = y > 2435 ? 2435 : y;
++		sweet_hid_touch_frame(9, 1, (int)x, (int)y);
++		IOSleep(10);
++		k++;
++	}
++	if (k) {
++		sweet_hid_touch_frame(9, 0, (int)x, (int)y);
++	}
++	snprintf(out, n, "path: %u points, up at %u,%u", k, x, y);
++}
++
+ int
+ sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len)
+ {
+@@ -2172,6 +2192,10 @@ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ 		screen_snapread(c + 13, out, n);
+ 		return;
+ 	}
++	if (strncmp(c, "gpu path ", 9) == 0) {
++		screen_path(c + 9, out, n);
++		return;
++	}
+ 	if (strncmp(c, "gpu swipe ", 10) == 0) {
+ 		screen_swipe(c + 10, out, n);
+ 		return;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -373,6 +373,9 @@ private:
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+ 	IOFixed fY[SWEET_TOUCH_FINGERS];
++	/* 0284: the start of the last touch from an edge, logged when it lifts */
++	int fPathFinger, fPathCount;
++	struct { int x, y; uint64_t t; } fPath[24];
+ };
+ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
+@@ -544,6 +547,28 @@ SweetHIDTouch::touchFrame(int finger, bool down, int x, int y)
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
+ 	IOLockUnlock(fLock);
+ 
++	if (!was && down && fEdge[finger]) {
++		fPathFinger = finger;
++		fPathCount = 0;
++	}
++	if (down && fEdge[finger] && fPathFinger == finger && fPathCount < 24) {
++		fPath[fPathCount].x = x;
++		fPath[fPathCount].y = y;
++		fPath[fPathCount++].t = now;
++	}
++	if (was && !down && fEdge[finger] && fPathFinger == finger && fPathCount) {
++		char s[400];
++		int k = 0;
++		for (int i = 0; i < fPathCount && k < (int)sizeof(s) - 40; i++) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(fPath[i].t - fPath[0].t, &ns);
++			k += snprintf(s + k, sizeof(s) - (size_t)k, " %d,%d@%d", fPath[i].x, fPath[i].y, (int)(ns / 1000000));
++		}
++		uint64_t ns;
++		absolutetime_to_nanoseconds(now - fPath[0].t, &ns);
++		IOLog("SWEET HID: edge path%s, up@%d\n", s, (int)(ns / 1000000));
++		fPathCount = 0;
++	}
+ 	if (was != down) {
+ 		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+ 		    fEdge[finger] ? " edge" : "");
