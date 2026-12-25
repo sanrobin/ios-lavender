@@ -1,0 +1,205 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0289: surfaces and GPU buffers from one contiguous range taken early (sweetsurf_pool=MB)
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -225,13 +225,17 @@
+ 		IOLockUnlock(fLock);
+ 		return kIOReturnNoResources;
+ 	}
+-	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0x0000000ffffff000ull);
++	IOMemoryDescriptor *md = sweet_pool_alloc(size, NULL);  /* 0289: zeroed */
+ 	if (md == NULL) {
+-		IOLockUnlock(fLock);
+-		return kIOReturnNoMemory;
+-	}
+-	bzero(md->getBytesNoCopy(), (size_t)size);
++		IOBufferMemoryDescriptor *own = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0x0000000ffffff000ull);
++		if (own == NULL) {
++			IOLockUnlock(fLock);
++			return kIOReturnNoMemory;
++		}
++		bzero(own->getBytesNoCopy(), (size_t)size);
++		md = own;
++	}
+ 	uint64_t pa = md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+ 	flush_dcache64((addr64_t)pa, (unsigned)size, TRUE);
+ 	fBos[i].md = md;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -38,6 +38,8 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/system.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOSubMemoryDescriptor.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -96,6 +98,119 @@
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++/*
++ * 0289: one physically contiguous range taken when the first surface is made
++ * (boot-arg sweetsurf_pool=MB), before memory is in pieces: frame buffers,
++ * surfaces and GPU buffers are cut from it, so that the GPU (no MMU) reaches
++ * them however long the phone has been up. A piece goes back when its
++ * descriptor does: a surface's views hold the surface, so none is left mapped.
++ */
++class SweetPoolMemory : public IOSubMemoryDescriptor {
++	OSDeclareDefaultStructors(SweetPoolMemory);
++public:
++	uint8_t *cpu;
++	void free() APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetPoolMemory, IOSubMemoryDescriptor);
++
++#define SWEET_POOL_MAX_MB       1024
++static IOLock  *sweet_pool_lock;
++static IOBufferMemoryDescriptor *sweet_pool;
++static uint8_t *sweet_pool_used;                /* a byte a page */
++static uint32_t sweet_pool_pages, sweet_pool_taken, sweet_pool_missed;
++
++static void
++sweet_pool_start(void)                          /* under sweet_pool_lock */
++{
++	static bool tried;
++	if (tried) {
++		return;
++	}
++	tried = true;
++	int mb = 0;
++	(void)PE_parse_boot_argn("sweetsurf_pool", &mb, sizeof(mb));
++	if (mb > SWEET_POOL_MAX_MB) {
++		mb = SWEET_POOL_MAX_MB;
++	}
++	for (; mb >= 48 && sweet_pool == NULL; mb = mb * 3 / 4) {
++		uint64_t size = (uint64_t)mb << 20;
++		sweet_pool = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++		    size, 0x0000000ffffff000ull);
++		if (sweet_pool != NULL) {
++			sweet_pool_pages = (uint32_t)(size >> PAGE_SHIFT);
++			sweet_pool_used = (uint8_t *)IOMallocZeroData(sweet_pool_pages);
++			IOLog("SWEET SURF: pool of %d MB at %#llx\n", mb,
++			    sweet_pool->getPhysicalSegment(0, NULL, kIOMemoryMapperNone));
++			if (sweet_pool_used == NULL) {
++				sweet_pool_pages = 0;
++			}
++		}
++	}
++}
++
++/* A zeroed, contiguous, page-aligned piece; NULL: no pool, or full. */
++IOMemoryDescriptor *
++sweet_pool_alloc(uint64_t size, void **cpu)
++{
++	uint32_t n = (uint32_t)((size + PAGE_MASK) >> PAGE_SHIFT), run = 0, at = 0;
++	if (sweet_pool_lock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_pool_lock)) {
++			IOLockFree(lock);
++		}
++	}
++	if (size == 0 || size > ((uint64_t)SWEET_POOL_MAX_MB << 20)) {
++		return NULL;
++	}
++	IOLockLock(sweet_pool_lock);
++	sweet_pool_start();
++	/* large pieces from the bottom, small ones from the top: the middle stays whole */
++	bool top = size < (1u << 20);
++	for (uint32_t i = 0; i < sweet_pool_pages && run < n; i++) {
++		uint32_t p = top ? sweet_pool_pages - 1 - i : i;
++		run = sweet_pool_used[p] ? 0 : run + 1;
++		at = top ? p : p + 1 - run;
++	}
++	bool ok = sweet_pool_pages != 0 && run == n;
++	if (ok) {
++		memset(sweet_pool_used + at, 1, n);
++		sweet_pool_taken += n;
++	} else if (sweet_pool_pages != 0 && (sweet_pool_missed++ & 63) == 0) {
++		IOLog("SWEET SURF: pool: no %llu bytes (%u of %u pages taken, %u missed)\n", size,
++		    sweet_pool_taken, sweet_pool_pages, sweet_pool_missed);
++	}
++	IOLockUnlock(sweet_pool_lock);
++	if (!ok) {
++		return NULL;
++	}
++	SweetPoolMemory *m = OSTypeAlloc(SweetPoolMemory);
++	if (m == NULL || !m->initSubRange(sweet_pool, (IOByteCount)at << PAGE_SHIFT, (IOByteCount)n << PAGE_SHIFT, kIODirectionInOut)) {
++		OSSafeReleaseNULL(m);                   /* the pages stay marked: out of memory anyway */
++		return NULL;
++	}
++	m->cpu = (uint8_t *)sweet_pool->getBytesNoCopy() + ((uint64_t)at << PAGE_SHIFT);
++	bzero(m->cpu, (size_t)n << PAGE_SHIFT);
++	if (cpu != NULL) {
++		*cpu = m->cpu;
++	}
++	return m;
++}
++
++void
++SweetPoolMemory::free()
++{
++	if (cpu != NULL) {
++		uint32_t at = (uint32_t)(_start >> PAGE_SHIFT), n = (uint32_t)(_length >> PAGE_SHIFT);
++		IOLockLock(sweet_pool_lock);
++		memset(sweet_pool_used + at, 0, n);
++		sweet_pool_taken -= n;
++		IOLockUnlock(sweet_pool_lock);
++		cpu = NULL;
++	}
++	IOSubMemoryDescriptor::free();
++}
++
+ /* topaz scanout: at most 6 contiguous 16 MiB surfaces */
+ #define SWEET_SCANOUT_SLOT      (16u << 20)
+ #define SWEET_SCANOUT_SLOTS     6
+@@ -194,6 +309,10 @@
+ 	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+ 	if (buffer != NULL) {
+ 		return (uintptr_t)buffer->getBytesNoCopy();
++	}
++	SweetPoolMemory *piece = OSDynamicCast(SweetPoolMemory, memory);
++	if (piece != NULL) {
++		return (uintptr_t)piece->cpu;
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+@@ -833,6 +952,18 @@
+ 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
+ 		}
+ 	}
++	if (ret == kIOReturnSuccess && s->memory == NULL) {
++		s->memory = sweet_pool_alloc(s->allocSize, NULL);
++		if (s->memory != NULL) {
++			if (sweet_scanout_high && sweet_scanout_eligible(s)) {
++				s->scanoutPhys = s->memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++			}
++			s->mapCache = kIOMapDefaultCache;
++			if (!sweet_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
++	}
+ 	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
+ 		int slot = sweet_scanout_alloc_slot();
+ 		if (slot >= 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -71,6 +71,9 @@
+  */
+ void sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2);
+ 
++/* 0289: a zeroed, physically contiguous piece of the pool (boot-arg sweetsurf_pool), or NULL. */
++IOMemoryDescriptor *sweet_pool_alloc(uint64_t size, void **cpu);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
