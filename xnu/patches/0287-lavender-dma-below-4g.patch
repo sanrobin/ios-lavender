@@ -1,0 +1,93 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0287: device memory below 4 GiB (XNU gets the RAM above it too)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -39,6 +39,8 @@ static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
+ static LCK_MTX_DECLARE(sweet_gpu_mtx, &sweet_gpu_grp);
+ static void gpu_cmd_locked(const char *c, char *out, size_t n);
+ 
++/* 0287: XNU also has the RAM above 4 GiB now; memory given to devices stays below */
++#define SWEET_DMA_MAX_PN        ((ppnum_t)(0xffffffffull >> PAGE_SHIFT))
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern int vnode_size(vnode_t vp, off_t *sizep, vfs_context_t ctx);     /* 0271: bsd/vfs/vfs_subr.c, not in sys/vnode.h */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);     /* 0242: not declared for bsd/ */
+@@ -221,7 +223,7 @@ galloc(vm_offset_t *va, uint64_t *pa, vm_size_t size)
+ 	if (*va) {
+ 		return 0;
+ 	}
+-	if (kmem_alloc_contig(kernel_map, va, size, PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, va, size, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		*va = 0;
+ 		return ENOMEM;
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -116,6 +116,8 @@
+ #include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++/* 0287: XNU also has the RAM above 4 GiB now; memory given to devices stays below */
++#define SWEET_DMA_MAX_PN        ((ppnum_t)(0xffffffffull >> PAGE_SHIFT))
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ /* ADMA2, 64-bit, SDHCI 3.0 12-byte descriptors (host control DMA select 3) */
+@@ -892,7 +894,7 @@ sweet_sdhc_test(void)
+ 	uint8_t *buf = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
+ 	vm_offset_t dma = 0;
+ 	uint64_t dma_pa = 0;
+-	if (kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+ 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma);
+ 		dma_pa = pn ? ptoa_64(pn) : 0;
+@@ -1171,7 +1173,7 @@ sdp_init(void)
+ 
+ 	PE_parse_boot_argn("sdroot", want, sizeof(want));
+ 	sdp.bounce = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
+-	if (!sdp.bounce || kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	if (!sdp.bounce || kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		return ENOMEM;
+ 	}
+@@ -2408,7 +2410,7 @@ emr_init(void)
+ 	}
+ 	emr.tried = true;
+ 	emr.bounce = kalloc_data(MAX_BLOCKS * BLK, Z_WAITOK | Z_ZERO);
+-	if (!emr.bounce || kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	if (!emr.bounce || kmem_alloc_contig(kernel_map, &dma, round_page(DMA_SIZE), PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		return ENOMEM;
+ 	}
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -49,6 +49,8 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+ #endif
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
++/* 0287: XNU also has the RAM above 4 GiB now; memory given to devices stays below */
++#define SWEET_DMA_MAX_PN        ((ppnum_t)(0xffffffffull >> PAGE_SHIFT))
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ #define GCC_PA                  0x00100000
+@@ -1048,7 +1050,7 @@ adsp_setup(void)
+ {
+ 	if (adsp.mdt == 0) {
+ 		adsp_step("allocating metadata buffer");
+-		if (kmem_alloc_contig(kernel_map, &adsp.mdt, ADSP_MDT_MAX, PAGE_MASK, 0, 0,
++		if (kmem_alloc_contig(kernel_map, &adsp.mdt, ADSP_MDT_MAX, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+ 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 			adsp.mdt = 0;
+ 			return ENOMEM;
+@@ -3267,7 +3269,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	PE_parse_boot_argn("sweetusbncm", &ncm, sizeof(ncm));
+ 	ud_ncm = ncm != 0;
+ 	printf("SWEET USB: function %s\n", ud_ncm ? "CDC-NCM" : "CDC-ECM");
+-	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SWEET USB: no DMA memory\n");
+ 		return;
