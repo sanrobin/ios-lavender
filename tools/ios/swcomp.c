@@ -19,6 +19,11 @@
 #include "ir3/ir3_shader.h"
 #include "common/freedreno_dev_info.h"
 #include "util/ralloc.h"
+#include "util/blob.h"
+#include "util/mesa-sha1.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static struct ir3_compiler *compilers[2];
 static unsigned compiler_gpu[2];
@@ -252,6 +257,7 @@ struct swc_shader {
 	uint32_t texs, samps;                   /* the slots the optimised shader reads */
 	uint32_t inlines;                       /* samplers the shader declares itself (constexpr): their state */
 	struct swc_sampler inline_samp[SWC_SAMPS];
+	int cached;                             /* came from the card, not from the compiler */
 	int null_tex;                           /* the slot of air.get_null_texture_*; -1: none */
 	uint8_t dim[SWC_TEXS];                  /* enum glsl_sampler_dim */
 };
@@ -456,6 +462,127 @@ unserved(nir_shader *nir, struct swc_shader *s, char *err, size_t errlen)
 	return 0;
 }
 
+/*
+ * Compiled shaders are kept in files, one a shader: compiling one takes the
+ * phone a large part of a second. The name is a hash of the function's
+ * bitcode, its constants and this build of the compiler; the body ends in a
+ * hash of itself, so a torn or damaged file is only a miss. SWC_CACHE names
+ * another directory (the PC test), an empty one turns the cache off.
+ */
+#define CACHE_DIR "/private/var/sweet-shaders"
+struct cache_head {
+	uint32_t magic, size;                   /* bytes after the head */
+	uint8_t sum[20];
+};
+#define CACHE_MAGIC 0x31637773u
+
+static void
+cache_path(char *out, size_t n, const void *bitcode, size_t size, const struct air_constant_value *cv, unsigned ncv, unsigned gpu_id)
+{
+	const char *dir = getenv("SWC_CACHE");
+	dir = dir ? dir : CACHE_DIR;
+	out[0] = 0;
+	if (!dir[0]) {
+		return;
+	}
+	static const char build[] = __DATE__ " " __TIME__;
+	struct mesa_sha1 ctx;
+	uint8_t sum[20];
+	char hex[41];
+	_mesa_sha1_init(&ctx);
+	_mesa_sha1_update(&ctx, build, sizeof(build));
+	_mesa_sha1_update(&ctx, &gpu_id, sizeof(gpu_id));
+	_mesa_sha1_update(&ctx, bitcode, size);
+	for (unsigned i = 0; i < ncv; i++) {
+		const uint32_t head[2] = { cv[i].index, cv[i].supplied };
+		_mesa_sha1_update(&ctx, head, sizeof(head));
+		if (cv[i].supplied) {
+			_mesa_sha1_update(&ctx, &cv[i].bits, sizeof(cv[i].bits));
+			_mesa_sha1_update(&ctx, cv[i].more, sizeof(cv[i].more));
+		}
+	}
+	_mesa_sha1_final(&ctx, sum);
+	_mesa_sha1_format(hex, sum);
+	snprintf(out, n, "%s/%s", dir, hex);
+}
+
+static struct swc_shader *
+cache_load(void *mem, const char *path, struct ir3_compiler *compiler)
+{
+	int fd = path[0] ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+	struct cache_head h;
+	uint8_t sum[20], *b = NULL;
+	if (fd < 0) {
+		return NULL;
+	}
+	if (read(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && h.magic == CACHE_MAGIC && h.size > sizeof(struct swc_shader) &&
+	    h.size < (4u << 20) && (b = ralloc_size(mem, h.size)) != NULL && read(fd, b, h.size) != (ssize_t)h.size) {
+		b = NULL;
+	}
+	close(fd);
+	if (!b) {
+		return NULL;
+	}
+	_mesa_sha1_compute(b, h.size, sum);
+	if (memcmp(sum, h.sum, sizeof(sum)) != 0) {
+		return NULL;
+	}
+	struct swc_shader *s = rzalloc_size(mem, sizeof(*s));
+	memcpy(s, b, sizeof(*s));
+	struct blob_reader r;
+	blob_reader_init(&r, b + sizeof(*s), h.size - sizeof(*s));
+	s->v = ir3_retrieve_variant(&r, compiler, mem);
+	if (r.overrun || s->v->info.size != s->ndwords * 4) {
+		return NULL;
+	}
+	s->mem = mem;
+	s->shader = NULL;
+	s->code = s->v->bin;
+	s->cached = 1;
+	return s;
+}
+
+static void
+cache_store(const char *path, const struct swc_shader *s)
+{
+	char tmp[240];
+	if (!path[0] || s->v->bin == NULL) {
+		return;
+	}
+	struct swc_shader c = *s;
+	c.mem = NULL;
+	c.shader = NULL;
+	c.v = NULL;
+	c.code = NULL;
+	struct blob b;
+	blob_init(&b);
+	blob_write_bytes(&b, &c, sizeof(c));
+	struct ir3_shader_variant v = *s->v;
+	v.binning = &v;                         /* ir3_store_variant wants one for a vertex shader; none is made, none is used */
+	ir3_store_variant(&b, &v);
+	struct cache_head h = { .magic = CACHE_MAGIC, .size = (uint32_t)b.size };
+	_mesa_sha1_compute(b.data, b.size, h.sum);
+	snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+	int fd = b.out_of_memory ? -1 : open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		char dir[200];
+		snprintf(dir, sizeof(dir), "%s", path);
+		*strrchr(dir, '/') = 0;
+		if (!b.out_of_memory && mkdir(dir, 0777) == 0) {
+			chmod(dir, 0777);               /* the window server and the apps run as mobile */
+			fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		}
+	}
+	if (fd >= 0) {
+		int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, b.data, b.size) == (ssize_t)b.size;
+		close(fd);
+		if (!ok || rename(tmp, path) != 0) {
+			unlink(tmp);
+		}
+	}
+	blob_finish(&b);
+}
+
 struct swc_shader *
 swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc_constant *fc, unsigned nfc,
     unsigned gpu_id, char *err, size_t errlen)
@@ -483,6 +610,12 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 				cv[i].supplied = true;
 			}
 		}
+	}
+	char path[200];
+	cache_path(path, sizeof(path), bitcode, bitcode_size, cv, ncv, gpu_id);
+	struct swc_shader *hit = cache_load(mem, path, compiler);
+	if (hit) {
+		return hit;
 	}
 	const struct air_to_nir_options options = { .constants = cv, .num_constants = ncv };
 	struct air_shader_info info;
@@ -565,6 +698,7 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 		return NULL;
 	}
 	uint32_t *bin = ir3_shader_assemble(v);
+	v->bin = bin;                           /* ir3_store_variant reads it here */
 	struct swc_shader *s = bin ? rzalloc_size(mem, sizeof(*s)) : NULL;
 	if (!s) {
 		snprintf(err, errlen, "ir3 assemble failed");
@@ -581,6 +715,7 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	s->code = bin;
 	s->ndwords = v->info.size / 4;
 	s->stage = stage == MESA_SHADER_VERTEX ? 0 : stage == MESA_SHADER_FRAGMENT ? 1 : stage == MESA_SHADER_COMPUTE ? 2 : -1;
+	cache_store(path, s);
 	return s;
 }
 
@@ -609,8 +744,8 @@ uint32_t
 swc_shader_info(const struct swc_shader *s, char *t, size_t n)
 {
 	const struct ir3_shader_variant *v = s->v;
-	return (uint32_t)snprintf(t, n, "stage %d, %u instrs, instrlen %u, regs %d/%d, constlen %u, in %u out %u, tex %x samp %x",
-	    s->stage, v->info.instrs_count, v->instrlen, v->info.max_reg + 1, v->info.max_half_reg + 1, v->constlen,
+	return (uint32_t)snprintf(t, n, "%sstage %d, %u instrs, instrlen %u, regs %d/%d, constlen %u, in %u out %u, tex %x samp %x",
+	    s->cached ? "(cache) " : "", s->stage, v->info.instrs_count, v->instrlen, v->info.max_reg + 1, v->info.max_half_reg + 1, v->constlen,
 	    v->inputs_count, v->outputs_count, s->texs, s->samps);
 }
 
