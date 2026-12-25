@@ -1,0 +1,500 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0302: GPU work confined to the program's own memory
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -48,6 +48,12 @@
+ void sweet_gpu_cmd(const char *c, char *out, size_t n);
+ int sweet_gpu_submit(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence);   /* 0269 */
+ int sweet_gpu_wait(uint32_t f, uint64_t timeout_us);
++struct sweet_gpu_as;                                    /* 0302: the memory one program's GPU work may reach */
++struct sweet_gpu_as *sweet_gpu_as_new(void);
++void sweet_gpu_as_free(struct sweet_gpu_as *as);
++int sweet_gpu_as_map(struct sweet_gpu_as *as, uint64_t pa, uint64_t len);
++void sweet_gpu_as_unmap(struct sweet_gpu_as *as, uint64_t pa, uint64_t len);
++int sweet_gpu_submit_as(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence);
+ uint32_t sweet_gpu_fence_done(void);
+ uint32_t sweet_gpu_fence_last(void);
+ int sweet_gpu_usable(void);
+@@ -1697,6 +1703,332 @@
+ 	return e;
+ }
+ 
++/*
++ * 0302: GPU work confined to one program's own memory. A table of its own
++ * (4 KiB granule, 39 bits, GPU address = physical address) holds its buffers,
++ * one page for the end-of-work marks, and, read-only, the ring and the CP's
++ * microcode, which the CP goes on fetching through it. Around the program's
++ * command buffers the ring
++ *   - waits for idle, loads the table through CB0's window (0299), turns
++ *     translation on, drops all cached translations and cached data;
++ *   - turns the CP's register protection on (Linux a5xx_hw_init's list: the
++ *     SMMU window, the CP's own registers...), so the program's commands
++ *     cannot change any of this;
++ *   - afterwards flushes the caches while the table still applies and waits
++ *     for that, then goes back.
++ * CP_WAIT_FOR_ME at each change: the prefetcher reads ahead and must not get
++ * one program's commands through another's table.
++ * A write outside the table is dropped, a read gives 0, the GPU goes on
++ * (SCTLR.CFRE = 0); the fault is logged.
++ * The window server and the kernel's own copies stay on physical addresses.
++ */
++#define AS_TABLES       1024
++#define AS_RW           ((1ull << 10) | (1ull << 6) | 3ull)     /* AF, read/write, page */
++#define AS_RO           ((1ull << 10) | (3ull << 6) | 3ull)     /* AF, read-only, page */
++struct sweet_gpu_as {
++	uint32_t    ntables, npages, seq;
++	uint64_t    pa[AS_TABLES];              /* [0]: level 1 */
++	vm_offset_t va[AS_TABLES];
++	vm_offset_t page[AS_TABLES];            /* what the tables were cut from */
++	vm_offset_t mark;
++	uint64_t    mark_pa;
++};
++static uint32_t as_faults;
++static int as_ready;
++
++static int
++as_page(vm_offset_t *va)
++{
++	*va = 0;
++	return kmem_alloc_contig(kernel_map, va, PAGE_SIZE, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
++	           KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS ? 0 : ENOMEM;
++}
++
++static int
++as_table(struct sweet_gpu_as *as, uint32_t *at)
++{
++	uint32_t per = (uint32_t)(PAGE_SIZE / 4096);
++	if (as->ntables == AS_TABLES) {
++		return ENOMEM;
++	}
++	if (as->ntables % per == 0) {
++		if (as_page(&as->page[as->npages])) {
++			return ENOMEM;
++		}
++		flush_dcache64((addr64_t)kpa(as->page[as->npages]), (unsigned)PAGE_SIZE, TRUE);
++		as->npages++;
++	}
++	*at = as->ntables++;
++	as->va[*at] = as->page[as->npages - 1] + (*at % per) * 4096;
++	as->pa[*at] = kpa(as->va[*at]);
++	return 0;
++}
++
++/* the level 3 entry of address A; NULL: no table (and none made, or no memory) */
++static volatile uint64_t *
++as_entry(struct sweet_gpu_as *as, uint64_t a, int make)
++{
++	uint32_t t = 0;
++	for (int shift = 30; shift > 12; shift -= 9) {
++		volatile uint64_t *e = (volatile uint64_t *)as->va[t] + ((a >> shift) & 511);
++		if (!(*e & 1)) {
++			uint32_t child;
++			if (!make || as_table(as, &child)) {
++				return NULL;
++			}
++			*e = as->pa[child] | 3;
++			flush_dcache64((addr64_t)(as->pa[t] + ((a >> shift) & 511) * 8), 8, TRUE);
++			t = child;
++		} else {
++			uint64_t want = *e & 0x0000fffffffff000ull;
++			for (t = as->ntables - 1; t > 0 && as->pa[t] != want; t--) {
++			}
++			if (t == 0) {
++				return NULL;
++			}
++		}
++	}
++	return (volatile uint64_t *)as->va[t] + ((a >> 12) & 511);
++}
++
++static int
++as_set(struct sweet_gpu_as *as, uint64_t pa, uint64_t len, uint64_t attr)
++{
++	uint64_t a = pa & ~4095ull, end = (pa + len + 4095) & ~4095ull;
++	if (len == 0 || end > (1ull << 36) || end < a) {
++		return EINVAL;
++	}
++	while (a < end) {
++		volatile uint64_t *e = as_entry(as, a, attr != 0);
++		uint64_t stop = (a | 0x1fffffull) + 1;          /* this level 3 table's end */
++		if (stop > end) {
++			stop = end;
++		}
++		if (e == NULL) {
++			if (attr != 0) {
++				return ENOMEM;
++			}
++			a = stop;
++			continue;
++		}
++		uint64_t first = kpa((vm_offset_t)e);
++		uint32_t n = (uint32_t)((stop - a) >> 12);
++		for (uint32_t i = 0; i < n; i++, a += 4096) {
++			e[i] = attr ? (a | attr) : 0;
++		}
++		flush_dcache64((addr64_t)first, n * 8, TRUE);
++	}
++	return 0;
++}
++
++int
++sweet_gpu_as_map(struct sweet_gpu_as *as, uint64_t pa, uint64_t len)
++{
++	return as_set(as, pa, len, AS_RW);
++}
++
++/* the caller waits for the program's submissions so far before the memory goes to anyone else */
++void
++sweet_gpu_as_unmap(struct sweet_gpu_as *as, uint64_t pa, uint64_t len)
++{
++	(void)as_set(as, pa, len, 0);
++}
++
++void
++sweet_gpu_as_free(struct sweet_gpu_as *as)
++{
++	for (uint32_t i = 0; i < as->npages; i++) {
++		kmem_free(kernel_map, as->page[i], PAGE_SIZE);
++	}
++	if (as->mark) {
++		kmem_free(kernel_map, as->mark, PAGE_SIZE);
++	}
++	kmem_free(kernel_map, (vm_offset_t)as, round_page(sizeof(*as)));
++}
++
++struct sweet_gpu_as *
++sweet_gpu_as_new(void)
++{
++	vm_offset_t va = 0;
++	uint32_t root;
++	if (!g.started || kmem_alloc(kernel_map, &va, round_page(sizeof(struct sweet_gpu_as)),
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return NULL;
++	}
++	struct sweet_gpu_as *as = (struct sweet_gpu_as *)va;
++	if (as_table(as, &root) || as_page(&as->mark)) {
++		sweet_gpu_as_free(as);
++		return NULL;
++	}
++	as->mark_pa = kpa(as->mark);
++	flush_dcache64((addr64_t)as->mark_pa, (unsigned)PAGE_SIZE, TRUE);
++	if (as_set(as, as->mark_pa, PAGE_SIZE, AS_RW) || as_set(as, g.ring_pa, PAGE_SIZE, AS_RO) ||
++	    as_set(as, g.fw_pa[0], FW_MAX, AS_RO) || as_set(as, g.fw_pa[1], FW_MAX, AS_RO)) {
++		sweet_gpu_as_free(as);
++		return NULL;
++	}
++	return as;
++}
++
++static void
++as_mode(uint32_t protect)
++{
++	pkt7(0x5f, 1);                          /* CP_SET_PROTECTED_MODE */
++	ring_put(protect);
++}
++
++static void
++as_barrier(void)
++{
++	pkt7(0x26, 0);                          /* CP_WAIT_FOR_IDLE */
++	pkt7(0x13, 0);                          /* CP_WAIT_FOR_ME */
++}
++
++/* once, before the first confined submission, with the GPU idle. sweet_gpu_mtx held. */
++static int
++as_prepare(void)
++{
++#define PROT(reg, log2len)  ((1u << 30) | (1u << 29) | ((uint32_t)(log2len) << 24) | (((uint32_t)(reg) << 2) & 0xfffffu))
++	static const uint32_t prot[18] = {
++		PROT(0x04, 2), PROT(0x08, 3), PROT(0x10, 4), PROT(0x20, 5), PROT(0x40, 6), PROT(0x80, 6),
++		PROT(0xf800, 4), PROT(0xf400, 1),
++		PROT(0x800, 6), PROT(0x840, 3), PROT(0x880, 5), PROT(0xaa0, 0),
++		PROT(0xcc0, 0), PROT(0xcf0, 1),
++		PROT(0xe68, 3), PROT(0xe70, 4), PROT(0xe80, 4),
++		PROT(0x10000, 15),                      /* the SMMU window */
++	};
++	if (as_ready) {
++		return 0;
++	}
++	as_barrier();
++	as_mode(0);                             /* the kernel's own commands: unprotected from here on */
++	as_barrier();
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	int i;
++	for (i = 0; i < 1000 && (gr(0x806) != (g.wptr & 1023) || (gr(0x4f5) & ~1u) != 0); i++) {
++		IODelay(500);
++	}
++	if (i == 1000) {
++		printf("SWEET GPU: confined work: the GPU does not get idle (status %08x)\n", gr(0x4f5));
++		return EBUSY;
++	}
++	/* streams through bank 0, whose registers the CP sees; SCTLR.M = 0 so far: as before */
++	wr(smmu, 0x1800, 1);
++	wr(smmu, 0x1000, 1u << 16);
++	wr(smmu, 0xc00, 0);
++	wr(smmu, 0xc04, 0);
++	IODelay(10);
++	for (uint32_t r = 0; r < 18; r++) {
++		gw(0x880 + r, prot[r]);
++	}
++	gw(0x8a0, 7);                           /* CP_PROTECT_CNTL */
++	as_ready = 1;
++	printf("SWEET GPU: confined work ready: S2CR0 %08x PROTECT_CNTL %08x [17] %08x\n", rd(smmu, 0xc00), gr(0x8a0), gr(0x891));
++	return 0;
++}
++
++static void
++as_report(void)
++{
++	volatile uint32_t *r = (volatile uint32_t *)(g.res + 0x180);
++	flush_dcache64((addr64_t)(g.res_pa + 0x180), 64, TRUE);
++	if (r[0] & 0x1feu) {
++		if (as_faults++ < 40) {
++			printf("SWEET GPU: confined work reached outside its memory: FSR %08x address %08x%08x (submission %u)\n",
++			    r[0], r[2], r[1], r[3]);
++		}
++		r[0] = 0;
++		flush_dcache64((addr64_t)(g.res_pa + 0x180), 64, TRUE);
++	}
++}
++
++int
++sweet_gpu_submit_as(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
++{
++	int e = 0;
++	lck_mtx_lock(&sweet_gpu_mtx);
++	if (!g.started || gpu_hung) {
++		e = EIO;
++	} else if (n == 0 || n > 32) {
++		e = EINVAL;
++	} else if (ring_room(n * 4 + 200)) {
++		gpu_hung = 1;
++		gpu_present_on = 0;
++		printf("SWEET GPU: confined work: the ring did not drain (rptr %u wptr %u status %08x), GPU marked hung\n",
++		    gr(0x806), g.wptr & 1023, gr(0x4f5));
++		e = EIO;
++	} else {
++		e = as_prepare();
++	}
++	if (e) {
++		lck_mtx_unlock(&sweet_gpu_mtx);
++		return e;
++	}
++	as_report();
++	uint32_t mark = 0xa5000000u | (++as->seq & 0xffffffu);
++
++	as_barrier();
++	as_mode(0);
++	CBW(0x0, 0);
++	CBW(0x38, 0x44);                        /* MAIR0: normal, non-cacheable */
++	CBW(0x3c, 0);
++	CBW(0x10, 1u | (7u << 15));             /* TCR2: 36 bits, SEP upstream (0299) */
++	CBW(0x30, 25u | (1u << 23));            /* TCR: T0SZ 25, 4K, EPD1 */
++	CBW(0x20, (uint32_t)as->pa[0]);
++	CBW(0x24, (uint32_t)(as->pa[0] >> 32));
++	CBW(0x58, 0xffffffffu);                 /* FSR */
++	CBW(0x618, 0);                          /* TLBIALL, TLBSYNC */
++	CBW(0x7f0, 0);
++	CBW(0x0, 1u | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 8));   /* M, TRE, AFE, CFIE, HUPCF */
++	as_barrier();
++	ev(31, 0, 0);                           /* CACHE_INVALIDATE */
++	as_mode(1);
++	as_barrier();
++	for (uint32_t i = 0; i < n; i++) {
++		pkt7(0x3f, 3);                  /* CP_INDIRECT_BUFFER_PFE */
++		ring_put((uint32_t)ib[i]); ring_put((uint32_t)(ib[i] >> 32)); ring_put(dwords[i]);
++	}
++	as_barrier();
++	as_mode(0);
++	ev(29, as->mark_pa, 1);                 /* PC_CCU_FLUSH_COLOR_TS */
++	pkt7(0x46, 4);                          /* CACHE_FLUSH_TS, through the program's table */
++	ring_put(4);
++	ring_put((uint32_t)(as->mark_pa + 64)); ring_put((uint32_t)((as->mark_pa + 64) >> 32)); ring_put(mark);
++	pkt7(0x3c, 6);                          /* CP_WAIT_REG_MEM: until it is there */
++	ring_put(3u | (1u << 4));
++	ring_put((uint32_t)(as->mark_pa + 64)); ring_put((uint32_t)((as->mark_pa + 64) >> 32));
++	ring_put(mark); ring_put(0xffffffffu); ring_put(16);
++	as_barrier();
++	cb_to_scratch(0x58, 0xb7a);             /* FSR, FAR */
++	cb_to_scratch(0x60, 0xb7b);
++	cb_to_scratch(0x64, 0xb7c);
++	CBW(0x0, 0);
++	CBW(0x58, 0xffffffffu);
++	CBW(0x618, 0);
++	CBW(0x7f0, 0);
++	as_barrier();
++	ev(31, 0, 0);
++	uint32_t f = ++sub_seq;
++	for (uint32_t i = 0; i < 3; i++) {
++		uint64_t to = g.res_pa + 0x180 + 4 * i;
++		pkt7(62, 3);                    /* CP_REG_TO_MEM */
++		ring_put((0xb7au + i) | (1u << 18));
++		ring_put((uint32_t)to); ring_put((uint32_t)(to >> 32));
++	}
++	pkt7(61, 3);
++	ring_put((uint32_t)(g.res_pa + 0x18c)); ring_put((uint32_t)((g.res_pa + 0x18c) >> 32)); ring_put(f);
++	as_barrier();
++	pkt7(0x46, 4);                          /* the fence, as for everyone */
++	ring_put(4);
++	ring_put((uint32_t)(g.res_pa + SUB_FENCE_OFF)); ring_put((uint32_t)((g.res_pa + SUB_FENCE_OFF) >> 32)); ring_put(f);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	*fence = f;
++	lck_mtx_unlock(&sweet_gpu_mtx);
++	return 0;
++}
++
+ /* until fence F has passed: 0, ETIMEDOUT after TIMEOUT_US, EIO once the GPU is hung */
+ int
+ sweet_gpu_wait(uint32_t f, uint64_t timeout_us)
+@@ -2477,6 +2809,12 @@
+ 		return;
+ 	}
+ 	printf("SWEET GPU: command \"%s\"\n", c);
++	if (strcmp(c, "gpu as") == 0 && g.started) {            /* 0302 */
++		as_report();
++		snprintf(out, n, "as: ready %d faults %u, last confined %u, protect status %08x int %08x",
++		    as_ready, as_faults, ((volatile uint32_t *)(g.res + 0x180))[3], gr(0xb1c), gr(0xb1a));
++		return;
++	}
+ 	if (strcmp(c, "gpu status") == 0) {
+ 		if (!g.powered || !g.res) {
+ 			snprintf(out, n, "powered %d started %d pm4 %u pfp %u", g.powered, g.started, g.fw_len[0], g.fw_len[1]);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -31,6 +31,12 @@
+ extern "C" {
+ int sweet_gpu_submit(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence);
+ int sweet_gpu_wait(uint32_t f, uint64_t timeout_us);
++struct sweet_gpu_as;                                    /* 0302: the memory one program's GPU work may reach */
++struct sweet_gpu_as *sweet_gpu_as_new(void);
++void sweet_gpu_as_free(struct sweet_gpu_as *as);
++int sweet_gpu_as_map(struct sweet_gpu_as *as, uint64_t pa, uint64_t len);
++void sweet_gpu_as_unmap(struct sweet_gpu_as *as, uint64_t pa, uint64_t len);
++int sweet_gpu_submit_as(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence);
+ uint32_t sweet_gpu_fence_done(void);
+ int sweet_gpu_usable(void);
+ void flush_dcache64(addr64_t addr, unsigned count, int phys);
+@@ -111,6 +117,8 @@
+ 	IOLock   *fLock;
+ 	uint32_t  fQueues;
+ 	char      fName[32];
++	struct sweet_gpu_as *fSpace;            /* 0302: what its GPU work may reach; NULL: physical addresses (window server) */
++	uint32_t  fLast;                        /* its last submission */
+ 
+ 	Bo *bo(uint32_t handle);
+ 	IOReturn waitDeadline(uint32_t fence, const MsmTimespec &t);
+@@ -177,10 +185,27 @@
+ HakiosGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+ 	proc_selfname(fName, sizeof(fName));
+-	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
+-	    !hg_window_server(fName)) {
+-		IOLog("SWEET HGPU: %s is not root: refused (GPU addresses are physical)\n", fName);
++	/*
++	 * 0302: only the window server works on physical addresses. Everyone else
++	 * is confined to its own buffers; programs that are not root only with
++	 * boot-arg sweetgpuapps=1 (they can still keep the GPU busy for ever).
++	 * sweetgpuconfine=0: root as before, on physical addresses.
++	 */
++	bool window = hg_window_server(fName);
++	int apps = 0, confine = 1;
++	(void)PE_parse_boot_argn("sweetgpuapps", &apps, sizeof(apps));
++	(void)PE_parse_boot_argn("sweetgpuconfine", &confine, sizeof(confine));
++	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
++	if (!window && !root && (apps != 1 || confine != 1)) {
++		IOLog("SWEET HGPU: %s is not root: refused\n", fName);
+ 		return false;
++	}
++	if (!window && confine == 1) {
++		fSpace = sweet_gpu_as_new();
++		if (fSpace == NULL) {
++			IOLog("SWEET HGPU: %s: no GPU address space (GPU not started, or no memory): refused\n", fName);
++			return false;
++		}
+ 	}
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+ 		return false;
+@@ -191,7 +216,7 @@
+ 		return false;
+ 	}
+ 	bzero(fBos, sizeof(Bo) * HG_MAX_BOS);
+-	IOLog("SWEET HGPU: %s opens the GPU\n", fName);
++	IOLog("SWEET HGPU: %s opens the GPU%s\n", fName, fSpace ? ", confined to its own memory" : "");
+ 	return true;
+ }
+ 
+@@ -242,6 +267,12 @@
+ 	}
+ 	uint64_t pa = md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+ 	flush_dcache64((addr64_t)pa, (unsigned)size, TRUE);
++	if (fSpace != NULL && sweet_gpu_as_map(fSpace, pa, size) != 0) {
++		sweet_gpu_as_unmap(fSpace, pa, size);
++		IOLockUnlock(fLock);
++		md->release();                  /* no submission has run since it was mapped */
++		return kIOReturnNoMemory;
++	}
+ 	fBos[i].md = md;
+ 	fBos[i].pa = pa;
+ 	fBos[i].size = size;
+@@ -263,6 +294,15 @@
+ 	}
+ 	uint32_t f = b->lastFence;
+ 	IOMemoryDescriptor *md = b->md;
++	if (fSpace != NULL) {
++		/*
++		 * Out of its table first; then every submission of this program so
++		 * far, not only those that named the buffer, may still have the old
++		 * translation. Later ones drop it when they start.
++		 */
++		sweet_gpu_as_unmap(fSpace, b->pa, b->size);
++		f = fLast;
++	}
+ 	b->md = NULL;
+ 	b->surface = 0;
+ 	IOLockUnlock(fLock);
+@@ -315,6 +355,9 @@
+ 		if (i == HG_MAX_BOS) {
+ 			if (freeAt == HG_MAX_BOS) {
+ 				ret = kIOReturnNoResources;
++			} else if (fSpace != NULL && sweet_gpu_as_map(fSpace, pa, len) != 0) {
++				sweet_gpu_as_unmap(fSpace, pa, len);
++				ret = kIOReturnNoMemory;
+ 			} else {
+ 				i = freeAt;
+ 				md->retain();
+@@ -398,12 +441,14 @@
+ 			}
+ 		}
+ 		uint32_t f = 0;
+-		ret = hg_err(sweet_gpu_submit(ib, dw, a->nr_cmds, &f));
++		ret = hg_err(fSpace != NULL ? sweet_gpu_submit_as(fSpace, ib, dw, a->nr_cmds, &f) :
++		    sweet_gpu_submit(ib, dw, a->nr_cmds, &f));
+ 		if (ret == kIOReturnSuccess) {
+ 			for (uint32_t i = 0; i < a->nr_bos; i++) {
+ 				bo(bos[i].handle)->lastFence = f;
+ 			}
+ 			a->fence = f;
++			fLast = f;
+ 			a->fence_fd = -1;
+ 		}
+ 	}
+@@ -574,6 +619,14 @@
+ 		IOLockFree(fLock);
+ 		fLock = NULL;
+ 	}
++	if (fSpace != NULL) {
++		if (fLast == 0 || sweet_gpu_wait(fLast, 2000000) == 0) {
++			sweet_gpu_as_free(fSpace);
++		} else {
++			IOLog("SWEET HGPU: %s: its tables are kept, the GPU may still use them\n", fName);
++		}
++		fSpace = NULL;
++	}
+ 	IOUserClient::free();
+ }
+ 
