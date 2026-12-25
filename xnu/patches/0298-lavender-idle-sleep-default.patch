@@ -1,0 +1,43 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0298: idle cores sleep by default once the SD card runs
+
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -230,6 +230,7 @@
+ 	uint64_t dma_pa;
+ };
+ 
++extern uint32_t sweet_idle_mode;        /* 0297: osfmk/arm64/cpu.c */
+ static volatile uint32_t *sd_gcc;       /* 0297: GCC SDCC2 page, for the failure report */
+ static struct sdhc_host emmc_host = { .name = "eMMC" };
+ static struct sdhc_host sd_host = { .name = "SD", .is_sd = true };
+@@ -1258,6 +1259,16 @@
+ 	if (!error) {
+ 		sd_host.ready = true;
+ 		error = sdhc_gpt_find(sdp.bounce, want, &first, &last);
++	}
++	/*
++	 * 0298: idle cores sleep from here on (boots 384 and 386, asleep during
++	 * the card's start, lost the SD host). sweetidle=N in the boot-args,
++	 * 0 included, keeps that mode.
++	 */
++	uint32_t idle = 0;
++	if (!error && !PE_parse_boot_argn("sweetidle", &idle, sizeof(idle))) {
++		sweet_idle_mode = 1;
++		printf("SWEET SDHC: SD card up: idle cores sleep (WFI) from now on\n");
+ 	}
+ 	if (!error) {
+ 		uint64_t t0 = mach_absolute_time(), ns;
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -127,7 +127,7 @@
+  * not end a WFE). Boot-arg sweetidle, or "gpu idle MODE SECONDS CPUMASK" at
+  * run time; after sweet_idle_until the core falls back to 0.
+  */
+-TUNABLE_WRITEABLE(uint32_t, sweet_idle_mode, "sweetidle", 0);
++TUNABLE_WRITEABLE(uint32_t, sweet_idle_mode, "sweetidle", 0);        /* 0298: sweet_sdhc.c sets 1 once the SD card runs */
+ volatile uint32_t sweet_idle_cpus = 0xffu;
+ volatile uint64_t sweet_idle_until;     /* 0: no limit */
+ volatile uint64_t sweet_idle_n[8], sweet_idle_ticks[8];
