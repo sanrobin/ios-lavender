@@ -135,9 +135,14 @@ const char *loader_boot(uintptr_t dtb)
 	con_hex("VIRT", p->virt_base);
 	con_hex("ENTRY", p->entry_va);
 
-	/* The payload must not overlap where the kernel goes. */
-	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
-		return "ramdisk overlaps kernel memory";
+	/*
+	 * The payload must not overlap what is written below: kernel, ADT, boot_args
+	 * (up to topOfKernelData). Further up in the kernel's RAM is fine: ABL leaves
+	 * the ramdisk in the upper DDR bank, and nothing needs it after the jump.
+	 */
+	uint64_t used = p->kernel_end + pa_of_va_base + p->adt_size + 3 * PAGE_16K;
+	if (rd_end > p->phys_base && rd_start < used)
+		return "ramdisk overlaps the kernel";
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];

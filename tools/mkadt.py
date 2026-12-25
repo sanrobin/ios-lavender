@@ -44,9 +44,9 @@ QEMU_VTIMER_INTID = 27
 # --lavender: Redmi Note 7 (SDM660). Values from the lavender live.dts and the
 # Stage 0-3 hardware runs (docs/lavender/XNU_PATCH_TRIAGE.md section 3). RAM:
 # 0xa4000000 is above every fixed carve-out (ramoops ends 0xa0400000) and the
-# window stays below 4 GiB. Same gold MPIDRs (0x100-0x103) and vtimer PPI 3
+# window runs to the end of the second DDR bank (0x17e4c0000). Same gold MPIDRs (0x100-0x103) and vtimer PPI 3
 # (INTID 19, live.dts timer 3rd entry) as topaz. No UFS (lavender is eMMC).
-LAVENDER = dict(PHYS_BASE=0xa4000000, MEM_SIZE=0x5c000000,
+LAVENDER = dict(PHYS_BASE=0xa4000000, MEM_SIZE=0xda4c0000,
                 GICD=0x17a00000, GICR=0x17b00000,
                 FB=0x9d400000, FB_SIZE=0x2300000, FB_W=1080, FB_H=2340, FB_STRIDE=4320)
 lavender = False

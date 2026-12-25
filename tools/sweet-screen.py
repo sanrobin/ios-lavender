@@ -11,6 +11,7 @@ import socket, struct, sys, zlib
 
 PHONE = ('192.168.7.2', 5142)
 W, H = 270, 585
+LATE = ('ps', 'snap', 'snapread', 'swipe', 'path', 'sample')
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
 
@@ -21,8 +22,10 @@ def cmd(text, timeout=3, tries=4):
         try:
             while True:
                 d, _ = s.recvfrom(2048)
-                if d[:4] == b'SCMA':
-                    return d[4:].decode(errors='replace')
+                a = d[4:].decode(errors='replace')
+                # a repeated question gets two answers: skip a late one to another command
+                if d[:4] == b'SCMA' and not (a.split(':')[0] in LATE and a.split(':')[0] != text.split()[1]):
+                    return a
         except socket.timeout:
             continue
     sys.exit('no answer to "%s"' % text)
