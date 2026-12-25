@@ -1,0 +1,19 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0293: the GPU runs at 300 MHz from the start
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2011,7 +2011,11 @@
+ 	printf("SWEET GPU: auto start %s\n", ok ? "OK: commands run" : "FAILED");
+ 	if (ok) {
+ 		lck_mtx_lock(&sweet_gpu_mtx);
+-		gpu_clock(200, out, sizeof(out));
++		int mhz = 300;                  /* 0293: was 200; same or lower voltage level than CX has */
++		if (!PE_parse_boot_argn("sweetgpumhz", &mhz, sizeof(mhz)) || (mhz != 19 && mhz != 200)) {
++			mhz = 300;
++		}
++		gpu_clock((uint32_t)mhz, out, sizeof(out));
+ 		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		printf("SWEET GPU: auto %s\n", out);
+ 		int fb = 0;
