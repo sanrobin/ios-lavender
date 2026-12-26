@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>SweetAudio</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.sweet.SweetAudio</string>
+	<key>CFBundleName</key>
+	<string>SweetAudio</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array><string>iPhoneOS</string></array>
+	<key>MinimumOSVersion</key>
+	<string>16.0</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>7E1C2B60-3F0A-4D5B-9C71-5A0B5D3E6A01</key>
+		<string>SweetAudio_Create</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array><string>7E1C2B60-3F0A-4D5B-9C71-5A0B5D3E6A01</string></array>
+	</dict>
+	<key>AudioServerPlugIn_IOKitUserClients</key>
+	<array><string>SweetAudioUserClient</string></array>
+</dict>
+</plist>

@@ -1,0 +1,474 @@
+/*
+ * SweetAudio.driver: the phone's speaker for iOS's audio server (mediaserverd), an audio server
+ * plug-in in the public AudioServerPlugIn format: one output device with one stream, 48 kHz
+ * stereo. The server mixes in 32 bit float; the plug-in writes 16 bit into the ring the kernel
+ * shares (xnu iokit/Kernel/arm/SweetAudio.cpp, kernel 0317), and the kernel feeds the ADSP.
+ * Installed as /System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver by sweet-gputest ("aud").
+ */
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreAudioTypes/CoreAudioTypes.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+/* COM, as CFPlugInCOM.h has it on the Mac */
+typedef SInt32 HRESULT;
+typedef UInt32 ULONG;
+typedef void *LPVOID;
+typedef CFUUIDBytes REFIID;
+#define S_OK            ((HRESULT)0)
+#define E_NOINTERFACE   ((HRESULT)0x80000004)
+#define IUnknownUUID    CFUUIDGetConstantUUIDWithBytes(NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46)
+
+/* IOKit */
+typedef mach_port_t io_object_t;
+extern CFMutableDictionaryRef IOServiceMatching(const char *);
+extern io_object_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
+extern kern_return_t IOServiceOpen(io_object_t, task_port_t, uint32_t, io_object_t *);
+extern kern_return_t IOObjectRelease(io_object_t);
+extern kern_return_t IOConnectCallStructMethod(mach_port_t, uint32_t, const void *, size_t, void *, size_t *);
+extern kern_return_t IOConnectMapMemory64(mach_port_t, uint32_t, task_port_t, mach_vm_address_t *, mach_vm_size_t *, uint32_t);
+
+/* the plug-in interface (CoreAudio/AudioServerPlugIn.h, AudioHardwareBase.h) */
+typedef UInt32 ObjID;
+typedef struct { UInt32 sel, scope, elem; } Addr;
+typedef struct { AudioStreamBasicDescription fmt; AudioValueRange rates; } RangedDesc;
+typedef struct {
+	UInt64 counter;
+	UInt32 frames;
+	AudioTimeStamp now, in, out;
+	Float64 masterTicks, deviceTicks;
+} CycleInfo;
+typedef struct Host Host;
+struct Host {
+	OSStatus (*changed)(const Host *, ObjID, UInt32, const Addr *);
+	void *copyStorage, *writeStorage, *deleteStorage, *requestChange;
+};
+
+enum { kPlugIn = 1, kDevice = 2, kStream = 3 };
+#define RATE    48000.0
+#define RING    16384u                  /* frames; also the period of the zero time stamps */
+#define LATENCY 3072u                   /* kernel: a buffer of 512, 4 silent ones; the rest: ADSP (guess) */
+#define kBadObject      '!obj'
+#define kUnknown        'who?'
+#define kBadSize        '!siz'
+#define kIllegal        'nope'
+
+static const Host *gHost;
+static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static mach_port_t gConn;
+static int16_t *gRing;
+static UInt32 gRunning;
+static _Atomic UInt64 gZero, gSeed;
+static double gTicks;                   /* per frame */
+static _Atomic UInt32 gRefs = 1;
+
+static void
+say(const char *f, ...)
+{
+	char t[190];
+	va_list ap;
+	va_start(ap, f);
+	int n = vsnprintf(t, sizeof(t), f, ap);
+	va_end(ap);
+	if (gConn && n > 0) {
+		IOConnectCallStructMethod(gConn, 3, t, strlen(t), NULL, NULL);
+	}
+}
+
+/* with gLock held */
+static int
+connect_kernel(void)
+{
+	if (gRing) {
+		return 0;
+	}
+	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching("SweetAudio"));
+	if (!s) {
+		return -1;
+	}
+	kern_return_t r = gConn ? 0 : IOServiceOpen(s, mach_task_self(), 0, &gConn);
+	IOObjectRelease(s);
+	if (r) {
+		gConn = 0;
+		return r;
+	}
+	mach_vm_address_t a = 0;
+	mach_vm_size_t z = 0;
+	r = IOConnectMapMemory64(gConn, 0, mach_task_self(), &a, &z, 1 /* anywhere */);
+	if (r || z < RING * 4) {
+		say("ring not mapped: %#x, %llu bytes", r, z);
+		return r ? r : -1;
+	}
+	gRing = (int16_t *)a;
+	return 0;
+}
+
+/* ---- IUnknown ---- */
+static struct Driver gDriver;
+static struct Driver *gDriverPtr = &gDriver;
+
+static HRESULT
+query(void *self, REFIID iid, LPVOID *out)
+{
+	if (!out) {
+		return kIllegal;
+	}
+	CFUUIDRef u = CFUUIDCreateFromUUIDBytes(NULL, iid);
+	CFUUIDRef drv = CFUUIDGetConstantUUIDWithBytes(NULL, 0xEE, 0xA5, 0x77, 0x3D, 0xCC, 0x43, 0x49, 0xF1, 0x8E, 0x00, 0x8F,
+	    0x96, 0xE7, 0xD2, 0x3B, 0x17);
+	int ok = u && (CFEqual(u, IUnknownUUID) || CFEqual(u, drv));
+	if (u) {
+		CFRelease(u);
+	}
+	*out = ok ? self : NULL;
+	if (!ok) {
+		return E_NOINTERFACE;
+	}
+	gRefs++;
+	return S_OK;
+}
+static ULONG add_ref(void *self) { return ++gRefs; }
+static ULONG release(void *self) { return gRefs > 1 ? --gRefs : 1; }
+
+/* ---- basics ---- */
+static OSStatus
+initialize(void *self, const Host *host)
+{
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	gTicks = 1e9 / RATE * tb.denom / tb.numer;
+	gHost = host;
+	pthread_mutex_lock(&gLock);
+	int r = connect_kernel();
+	pthread_mutex_unlock(&gLock);
+	say("plug-in initialized (%#x), %d ticks per frame", r, (int)(gTicks + 0.5));
+	return 0;
+}
+static OSStatus create_device(void *s, CFDictionaryRef d, const void *c, ObjID *o) { return 'unop'; }
+static OSStatus destroy_device(void *s, ObjID o) { return 'unop'; }
+static OSStatus client(void *s, ObjID o, const void *c) { return o == kDevice ? 0 : kBadObject; }
+static OSStatus config_change(void *s, ObjID o, UInt64 a, void *i) { return o == kDevice ? 0 : kBadObject; }
+
+/* ---- properties: one function gives a property's value; the size alone with out NULL ---- */
+static AudioStreamBasicDescription
+format(void)
+{
+	AudioStreamBasicDescription f = { RATE, kAudioFormatLinearPCM,
+		kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked, 8, 1, 8, 2, 32, 0 };
+	return f;
+}
+
+#define PUT(type, ...) do { type v_ = __VA_ARGS__; *size = sizeof(v_); \
+	if (out) { if (room < sizeof(v_)) return kBadSize; memcpy(out, &v_, sizeof(v_)); } return 0; } while (0)
+#define PUTSTR(s) do { *size = sizeof(CFStringRef); \
+	if (out) { if (room < sizeof(CFStringRef)) return kBadSize; *(CFStringRef *)out = CFRetain(CFSTR(s)); } return 0; } while (0)
+
+/* a list: as much as there is room for */
+static OSStatus
+list(const void *v, UInt32 n, UInt32 each, UInt32 room, UInt32 *size, void *out)
+{
+	*size = n * each;
+	if (out) {
+		UInt32 k = room / each < n ? room / each : n;
+		memcpy(out, v, k * each);
+		*size = k * each;
+	}
+	return 0;
+}
+
+static OSStatus
+value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *size, void *out)
+{
+	static const ObjID dev = kDevice, str = kStream;
+	int input = a->scope == 'inpt';
+	if (o != kPlugIn && o != kDevice && o != kStream) {
+		return kBadObject;
+	}
+	switch (a->sel) {
+	case 'bcls':
+		PUT(UInt32, 'aobj');
+	case 'clas':
+		PUT(UInt32, o == kPlugIn ? 'aplg' : o == kDevice ? 'adev' : 'astr');
+	case 'stdv':
+		PUT(ObjID, o == kPlugIn ? 0 : o == kDevice ? kPlugIn : kDevice);
+	case 'lmak':
+		PUTSTR("Sweet");
+	}
+	if (o == kPlugIn) {
+		switch (a->sel) {
+		case 'ownd':
+		case 'dev#':
+			return list(&dev, 1, sizeof(dev), room, size, out);
+		case 'uidd': {
+			ObjID r = 0;
+			if (out && qsize == sizeof(CFStringRef) && q && CFEqual(*(CFStringRef *)q, CFSTR("Speaker"))) {
+				r = kDevice;
+			}
+			PUT(ObjID, r);
+		}
+		case 'rsrc':
+			PUTSTR("");
+		}
+		return kUnknown;
+	}
+	if (o == kDevice) {
+		switch (a->sel) {
+		case 'ownd':
+		case 'stm#':
+			return list(&str, input ? 0 : 1, sizeof(str), room, size, out);
+		case 'lnam':
+			PUTSTR("Speaker");
+		case 'uid ':
+			PUTSTR("Speaker");
+		case 'muid':
+			PUTSTR("SweetAudio Speaker");
+		case 'tran':
+			PUT(UInt32, 'bltn');
+		case 'akin':
+			return list(&dev, 1, sizeof(dev), room, size, out);
+		case 'clkd':
+			PUT(UInt32, 0);
+		case 'livn':
+			PUT(UInt32, 1);
+		case 'goin':
+			PUT(UInt32, gRunning != 0);
+		case 'dflt':
+		case 'sflt':
+			PUT(UInt32, !input);
+		case 'ltnc':
+			PUT(UInt32, input ? 0 : LATENCY);
+		case 'saft':
+			PUT(UInt32, input ? 0 : 256);
+		case 'ctrl':
+			return list(NULL, 0, sizeof(ObjID), room, size, out);
+		case 'nsrt':
+			PUT(Float64, RATE);
+		case 'nsr#': {
+			AudioValueRange r = { RATE, RATE };
+			return list(&r, 1, sizeof(r), room, size, out);
+		}
+		case 'hidn':
+			PUT(UInt32, 0);
+		case 'ring':
+			PUT(UInt32, RING);
+		case 'clok':
+			PUT(UInt32, 'raww');            /* the time stamps are exact */
+		case 'cstb':
+			PUT(UInt32, 1);
+		case 'dch2': {
+			UInt32 c[2] = { 1, 2 };
+			return list(c, 2, sizeof(UInt32), room, size, out);
+		}
+		case 'srnd': {
+			AudioChannelLayout l;
+			memset(&l, 0, sizeof(l));
+			l.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+			PUT(AudioChannelLayout, l);
+		}
+		}
+		return kUnknown;
+	}
+	switch (a->sel) {
+	case 'ownd':
+		return list(NULL, 0, sizeof(ObjID), room, size, out);
+	case 'lnam':
+		PUTSTR("Speaker Output");
+	case 'sact':
+		PUT(UInt32, 1);
+	case 'sdir':
+		PUT(UInt32, 0);
+	case 'term':
+		PUT(UInt32, 'spkr');
+	case 'schn':
+		PUT(UInt32, 1);
+	case 'ltnc':
+		PUT(UInt32, 0);
+	case 'sfmt':
+	case 'pft ':
+		PUT(AudioStreamBasicDescription, format());
+	case 'sfma':
+	case 'pfta': {
+		RangedDesc r = { format(), { RATE, RATE } };
+		return list(&r, 1, sizeof(r), room, size, out);
+	}
+	}
+	return kUnknown;
+}
+
+static Boolean
+has_property(void *s, ObjID o, pid_t p, const Addr *a)
+{
+	UInt32 n;
+	return a && value(o, a, 0, NULL, 0, &n, NULL) == 0;
+}
+
+static OSStatus
+is_settable(void *s, ObjID o, pid_t p, const Addr *a, Boolean *yes)
+{
+	UInt32 n;
+	if (!a || !yes) {
+		return kIllegal;
+	}
+	OSStatus r = value(o, a, 0, NULL, 0, &n, NULL);
+	*yes = r == 0 && ((o == kDevice && a->sel == 'nsrt') || (o == kStream && (a->sel == 'sfmt' || a->sel == 'pft ' || a->sel == 'sact')));
+	return r;
+}
+
+static OSStatus
+get_size(void *s, ObjID o, pid_t p, const Addr *a, UInt32 qs, const void *q, UInt32 *size)
+{
+	return a && size ? value(o, a, qs, q, 0, size, NULL) : kIllegal;
+}
+
+static OSStatus
+get_data(void *s, ObjID o, pid_t p, const Addr *a, UInt32 qs, const void *q, UInt32 room, UInt32 *size, void *out)
+{
+	return a && size && out ? value(o, a, qs, q, room, size, out) : kIllegal;
+}
+
+/* there is one rate and one format: setting them is allowed, to themselves */
+static OSStatus
+set_data(void *s, ObjID o, pid_t p, const Addr *a, UInt32 qs, const void *q, UInt32 n, const void *v)
+{
+	Boolean yes = 0;
+	OSStatus r = is_settable(s, o, p, a, &yes);
+	if (r || !yes || !v) {
+		return r ? r : kIllegal;
+	}
+	if (a->sel == 'nsrt') {
+		return n == sizeof(Float64) && *(const Float64 *)v == RATE ? 0 : kIllegal;
+	}
+	if (a->sel == 'sact') {
+		return 0;
+	}
+	const AudioStreamBasicDescription *f = v;
+	return n == sizeof(*f) && f->mSampleRate == RATE && f->mFormatID == kAudioFormatLinearPCM && f->mChannelsPerFrame == 2 &&
+	    f->mBitsPerChannel == 32 ? 0 : '!dat';
+}
+
+/* ---- playing ---- */
+static OSStatus
+start_io(void *s, ObjID o, UInt32 c)
+{
+	OSStatus r = 0;
+	if (o != kDevice) {
+		return kBadObject;
+	}
+	pthread_mutex_lock(&gLock);
+	if (gRunning == 0) {
+		UInt64 a[2] = { 0, 0 };
+		size_t n = sizeof(a);
+		if (connect_kernel() || IOConnectCallStructMethod(gConn, 0, NULL, 0, a, &n)) {
+			r = 'stop';
+		} else {
+			gZero = a[0];
+			gSeed++;
+			say("start");
+		}
+	}
+	if (r == 0) {
+		gRunning++;
+	}
+	pthread_mutex_unlock(&gLock);
+	return r;
+}
+
+static OSStatus
+stop_io(void *s, ObjID o, UInt32 c)
+{
+	if (o != kDevice) {
+		return kBadObject;
+	}
+	pthread_mutex_lock(&gLock);
+	if (gRunning > 0 && --gRunning == 0) {
+		IOConnectCallStructMethod(gConn, 1, NULL, 0, NULL, NULL);
+		say("stop");
+	}
+	pthread_mutex_unlock(&gLock);
+	return 0;
+}
+
+static OSStatus
+zero_time(void *s, ObjID o, UInt32 c, Float64 *sample, UInt64 *host, UInt64 *seed)
+{
+	if (o != kDevice) {
+		return kBadObject;
+	}
+	UInt64 z = gZero, now = mach_absolute_time();
+	UInt64 k = now > z ? (UInt64)((double)(now - z) / (gTicks * RING)) : 0;
+	*sample = (Float64)(k * RING);
+	*host = z + (UInt64)((double)(k * RING) * gTicks + 0.5);
+	*seed = gSeed;
+	return 0;
+}
+
+static OSStatus
+will_do(void *s, ObjID o, UInt32 c, UInt32 op, Boolean *will, Boolean *inplace)
+{
+	if (will) {
+		*will = op == 'rite';
+	}
+	if (inplace) {
+		*inplace = 1;
+	}
+	return o == kDevice ? 0 : kBadObject;
+}
+static OSStatus io_edge(void *s, ObjID o, UInt32 c, UInt32 op, UInt32 n, const CycleInfo *i) { return 0; }
+
+static OSStatus
+do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo *i, void *buf, void *buf2)
+{
+	if (op != 'rite' || !buf || !i || !gRing || i->out.mSampleTime < 0) {
+		return 0;
+	}
+	const float *f = buf;
+	UInt64 at = (UInt64)i->out.mSampleTime;
+	if (n > RING) {
+		n = RING;
+	}
+	for (UInt32 k = 0; k < n; k++) {
+		int16_t *p = gRing + 2 * ((at + k) % RING);
+		for (int ch = 0; ch < 2; ch++) {
+			float x = f[2 * k + (UInt32)ch] * 32767.0f;
+			p[ch] = x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : x == x ? (int16_t)x : 0;
+		}
+	}
+	return 0;
+}
+
+static struct Driver {
+	void *reserved;
+	HRESULT (*query)(void *, REFIID, LPVOID *);
+	ULONG (*add_ref)(void *), (*release)(void *);
+	OSStatus (*initialize)(void *, const Host *);
+	OSStatus (*create_device)(void *, CFDictionaryRef, const void *, ObjID *);
+	OSStatus (*destroy_device)(void *, ObjID);
+	OSStatus (*add_client)(void *, ObjID, const void *), (*remove_client)(void *, ObjID, const void *);
+	OSStatus (*perform_change)(void *, ObjID, UInt64, void *), (*abort_change)(void *, ObjID, UInt64, void *);
+	Boolean (*has)(void *, ObjID, pid_t, const Addr *);
+	OSStatus (*settable)(void *, ObjID, pid_t, const Addr *, Boolean *);
+	OSStatus (*size)(void *, ObjID, pid_t, const Addr *, UInt32, const void *, UInt32 *);
+	OSStatus (*get)(void *, ObjID, pid_t, const Addr *, UInt32, const void *, UInt32, UInt32 *, void *);
+	OSStatus (*set)(void *, ObjID, pid_t, const Addr *, UInt32, const void *, UInt32, const void *);
+	OSStatus (*start)(void *, ObjID, UInt32), (*stop)(void *, ObjID, UInt32);
+	OSStatus (*zero)(void *, ObjID, UInt32, Float64 *, UInt64 *, UInt64 *);
+	OSStatus (*will)(void *, ObjID, UInt32, UInt32, Boolean *, Boolean *);
+	OSStatus (*begin)(void *, ObjID, UInt32, UInt32, UInt32, const CycleInfo *);
+	OSStatus (*io)(void *, ObjID, ObjID, UInt32, UInt32, UInt32, const CycleInfo *, void *, void *);
+	OSStatus (*end)(void *, ObjID, UInt32, UInt32, UInt32, const CycleInfo *);
+} gDriver = {
+	NULL, query, add_ref, release, initialize, create_device, destroy_device, client, client, config_change, config_change,
+	has_property, is_settable, get_size, get_data, set_data, start_io, stop_io, zero_time, will_do, io_edge, do_io, io_edge,
+};
+
+__attribute__((visibility("default"))) void *
+SweetAudio_Create(CFAllocatorRef a, CFUUIDRef type)
+{
+	CFUUIDRef want = CFUUIDGetConstantUUIDWithBytes(NULL, 0x44, 0x3A, 0xBA, 0xB8, 0xE7, 0xB3, 0x49, 0x1A, 0xB9, 0x85, 0xBE,
+	    0xB9, 0x18, 0x70, 0x30, 0xDB);
+	return type && CFEqual(type, want) ? &gDriverPtr : NULL;
+}

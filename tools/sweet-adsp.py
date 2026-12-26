@@ -3,6 +3,7 @@
 
     python tools/sweet-adsp.py [FWDIR]          # default shim/out/fw/adsp
     python tools/sweet-adsp.py --cmd status|shutdown
+    python tools/sweet-adsp.py --card [FWDIR]   # put it on the card: kernel 0317 starts it at every boot
 
 FWDIR holds adsp.mdt and adsp.b00.. (from the phone's modem partition,
 /image; keep them out of git). Steps, as Linux PIL does them: metadata
@@ -56,6 +57,9 @@ def put(region, off, data):
 if len(sys.argv) == 3 and sys.argv[1] == '--cmd':
     cmd(sys.argv[2])
     sys.exit()
+card = '--card' in sys.argv
+if card:
+    sys.argv.remove('--card')
 d = sys.argv[1] if len(sys.argv) > 1 else os.path.join('shim', 'out', 'fw', 'adsp')
 mdt = open(os.path.join(d, 'adsp.mdt'), 'rb').read()
 assert mdt[:4] == b'\x7fELF' and mdt[4] == 1, 'adsp.mdt: not ELF32'
@@ -68,6 +72,30 @@ for i in range(phnum):
         assert BASE <= pa and pa + memsz <= BASE + SIZE, 'segment %d outside the region' % i
         segs.append((pa, i, filesz))
 print('metadata %d bytes, %d LOAD segments' % (len(mdt), len(segs)))
+if card:
+    # "SADP", files, image bytes, then records {region, offset, length} + data (kernel: adsp_card_thread)
+    pad = lambda b: b + b'\0' * (-len(b) & 7)
+    recs = [(1, 0, pad(mdt))]
+    for pa, i, filesz in sorted(segs):
+        data = open(os.path.join(d, 'adsp.b%02d' % i), 'rb').read()
+        assert len(data) == filesz, 'adsp.b%02d: size' % i
+        data = pad(data)
+        recs += [(0, pa - BASE + o, data[o:o + (1 << 20)]) for o in range(0, len(data), 1 << 20)]
+    files = [b'']
+    for rg, off, data in recs:
+        r = struct.pack('<3I', rg, off, len(data)) + data
+        if len(files[-1]) + len(r) > 7 << 20:
+            files.append(b'')
+        files[-1] += r
+    total = sum(len(x[2]) for x in recs if x[0] == 0)
+    import subprocess, tempfile
+    for n, f in enumerate(files):
+        with tempfile.TemporaryDirectory() as td:
+            t = os.path.join(td, 'f')
+            open(t, 'wb').write(b'SADP' + struct.pack('<2I', len(files), total) + f)
+            subprocess.check_call([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sweet-file.py'),
+                                   'put', t, '/private/var/sweet-adsp-%d.bin' % n, '600'])
+    sys.exit()
 if not cmd('setup').startswith('setup ok'):
     sys.exit(1)
 if not cmd('status').startswith('state 0'):

@@ -67,6 +67,7 @@ extern int posix_spawn(int *, const char *, const void *, const void *, char *co
 extern int waitpid(int, int *, int);
 extern void ls_register_posters(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
+extern void sound_test(struct sg_device *);          /* sndtest.c */
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -1965,6 +1966,27 @@ restart_window_server(struct sg_device *d, int how)
  */
 #define SELF "/private/var/sweet-gputest"
 
+#define AUDIO "/System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver"
+
+/* "aud": install the audio server's plug-in (SweetAudio.c) and restart the server, which launchd keeps alive */
+static void
+install_audio(struct sg_device *d)
+{
+	static int pids[2048];
+	char name[64], t[120];
+	int m = mkdir(AUDIO, 0755);
+	int c1 = copy("/private/var/sweet-SweetAudio", AUDIO "/SweetAudio", 0755);
+	int c2 = copy("/private/var/sweet-SweetAudio.plist", AUDIO "/Info.plist", 0644);
+	int n = proc_listallpids(pids, sizeof(pids)), k = -1;
+	for (int i = 0; c1 == 0 && c2 == 0 && i < n && i < 2048; i++) {
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "mediaserverd") == 0) {
+			k = kill(pids[i], 9);
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: SweetAudio.driver: folder %d, files %d %d; mediaserverd stopped: %d", m, c1, c2, k);
+	sg_log(d, t);
+}
+
 static void
 run_child(struct sg_device *d, char *text)
 {
@@ -2061,6 +2083,16 @@ main(int argc, char **argv)
 	if (gotext[0] == 'b' && (gotext[1] == 'b' || gotext[1] == 'k' || gotext[1] == 's')) {
 		(void)sg_open(&d);
 		restart_window_server(&d, gotext[1]);
+		return 0;
+	}
+	if (gotext[0] == 'a' && gotext[1] == 'u' && gotext[2] == 'd') {
+		(void)sg_open(&d);
+		install_audio(&d);
+		return 0;
+	}
+	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {
+		(void)sg_open(&d);
+		sound_test(&d);
 		return 0;
 	}
 	if (gotext[0] == 'l' && gotext[1] == 's') {
