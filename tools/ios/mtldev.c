@@ -432,6 +432,7 @@ library(id dev, const char *path)
 	    (id)CFStringCreateWithCString(0, path, 0x08000100), 0);
 }
 
+static id mips_of;                      /* generateMipmaps for this one first */
 static uint64_t render_level;           /* of with.render */
 /* what compiled_draw binds besides the vertices and the matrix (metal_textures); all zero: nothing */
 static struct {
@@ -489,6 +490,11 @@ compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
 	((void (*)(id, SEL, uint64_t))objc_msgSend)(a0, SEL_("setLoadAction:"), 2);
 	((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a0, SEL_("setClearColor:"), blue);
 	id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+	if (mips_of) {
+		id be = ((id (*)(id, SEL))objc_msgSend)(cb, SEL_("blitCommandEncoder"));
+		((void (*)(id, SEL, id))objc_msgSend)(be, SEL_("generateMipmapsForTexture:"), mips_of);
+		((void (*)(id, SEL))objc_msgSend)(be, SEL_("endEncoding"));
+	}
 	if (with.render) {
 		MTLClearColor red = { 1, 0, 0, 1 };
 		id rs = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
@@ -896,6 +902,22 @@ metal_textures(struct sg_device *d, id dev)
 		}
 		with.render = 0;
 		render_level = 0;
+		/* made from level 0: red and blue columns over a green half, so averages in the upper half and green below */
+		for (int i = 0; i < 48 * 40; i++) {
+			one[i] = i / 48 >= 20 ? lc[1] : i & 1 ? lc[0] : lc[2];
+		}
+		MTLRegion all = { 0, 0, 0, 48, 40, 1 };
+		((void (*)(id, SEL, MTLRegion, uint64_t, const void *, uint64_t))objc_msgSend)(mt,
+		    SEL_("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), all, 0, one, 48 * 4);
+		for (int l = 1; l < 3; l++) {
+			mips_of = l == 1 ? mt : 0;
+			quad(v, 0, 0, 256.0f * (1 << l) / 48, 256.0f * (1 << l) / 40);
+			for (int i = 0; i < 65536; i++) {
+				expect[i] = i / 256 % (40 >> l) < 20 >> l ? 0xff800080u : lc[1];
+			}
+			check_pixels(d, dev, l == 1 ? "texture, level 1 generated" : "texture, level 2 generated", vs, fs[0], 1);
+		}
+		mips_of = 0;
 		with.samp = nearest;
 	}
 

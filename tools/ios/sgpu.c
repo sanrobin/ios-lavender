@@ -437,6 +437,18 @@ ccu_flush(struct sg_cmdbuf *cb)
 	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
 }
 
+void
+sg_rendered(struct sg_cmdbuf *cb)
+{
+	if (!room(cb, 24)) {
+		return;
+	}
+	ccu_flush(cb);
+	/* UCHE_CACHE_INVALIDATE (Mesa fd5_cache_flush): with the CACHE_INVALIDATE event alone the next draw sampled the old texels (boot 408) */
+	pkt4(cb, 0x0e91, 5); put64(cb, 0); put64(cb, 0); put(cb, 0x12);
+	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
+}
+
 /*
  * One draw: gputest's prologue (bypass rendering), the state of
  * a5xx_draw_state, both programs from their buffers, the FS constants and
@@ -469,7 +481,7 @@ emit_texture(struct sg_cmdbuf *cb)
 	pkt7(cb, CP_LOAD_STATE4, 3 + 12);
 	put(cb, (SS4_DIRECT << 16) | (4u << 18) | (1u << 22));
 	put(cb, ST4_CONSTANTS); put(cb, 0);
-	put(cb, 0u << 4 | 1u << 7 | 2u << 10 | 3u << 13 | 48u << 22 | (t->bgra ? 1u : 0u) << 30);     /* TEX_CONST_0: XYZW, TFMT5_8_8_8_8_UNORM, swap WXYZ for BGRA */
+	put(cb, 0u << 4 | 1u << 7 | 2u << 10 | 3u << 13 | (t->fmt ? t->fmt : 48u) << 22 | (t->bgra ? 1u : 0u) << 30 | (t->srgb ? 4u : 0u));     /* TEX_CONST_0: XYZW, TFMT5_8_8_8_8_UNORM, swap WXYZ for BGRA */
 	put(cb, t->width | t->height << 15);                            /* TEX_CONST_1 */
 	put(cb, t->pitch << 7 | 1u << 29);                              /* TEX_CONST_2: pitch in bytes, A5XX_TEX_2D */
 	put(cb, 0);                                                     /* TEX_CONST_3 */

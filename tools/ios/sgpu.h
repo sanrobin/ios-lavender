@@ -50,6 +50,7 @@ struct sg_tex {
 	uint64_t offset;
 	uint32_t width, height, pitch, bgra;
 	uint32_t linear;                /* 1: bilinear, else nearest; clamped to the edge */
+	uint32_t fmt, srgb;             /* as sg_target's; fmt 0: 32-bit RGBA8/BGRA8 (bgra) */
 };
 /* viewport (Metal: origin top left, y down in the target), scissor, colour write mask and blend colour of a draw */
 struct sg_raster {
@@ -171,6 +172,7 @@ enum { SG_TEXTURE = 0x200 };
 /* an MTLPixelFormat as a render target: fills fmt, cpp, srgb, bgra; 0 if not served */
 int sg_target_format(uint32_t mtl, struct sg_target *t);
 void sg_texture(struct sg_cmdbuf *cb, const struct sg_tex *t);
+void sg_rendered(struct sg_cmdbuf *cb);                 /* what was drawn so far is in memory and can be sampled */
 /* Metal MTLBlendFactor / MTLBlendOperation values to cb->blend; 0 if unsupported */
 uint32_t sg_blend_control(uint32_t srgb, uint32_t drgb, uint32_t oprgb, uint32_t sa, uint32_t da, uint32_t opa);
 void sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel *vs, const struct sg_kernel *fs,

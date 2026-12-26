@@ -1690,12 +1690,37 @@ ours(id t)
 		n += m;
 	}
 }
-/* not made: the texture is sampled from its first level alone from here on */
+/*
+ * Every level drawn from the one above it, bilinear: with halved sizes a
+ * pixel's centre lies between four texels, so it is their average. 2D
+ * textures of the formats that can be drawn into; any other is sampled from
+ * its first level alone from here on.
+ */
 - (void)generateMipmapsForTexture:(id)t
 {
-	if (ours(t) && ((SweetMetalTexture *)t)->levels > 1) {
+	SweetMetalTexture *x = (SweetMetalTexture *)t;
+	struct sg_target f = { 0 };
+	if (ours(t) && x->levels > 1 && x->type == 2 && x->depth == 0 && sg_target_format(x->format, &f)) {
+		const uint32_t fmt = f.fmt == 2 ? 3 : f.fmt;            /* A8 as R8: its one byte is the first component on both sides */
+		for (uint32_t l = 1; l < x->levels; l++) {
+			struct sg_target g = target_of(x);
+			struct sg_tex s = { &x->b, x->base + level_at(x->pitch, x->height, l - 1), x->width >> (l - 1) ? x->width >> (l - 1) : 1,
+				x->height >> (l - 1) ? x->height >> (l - 1) : 1, ((x->pitch >> (l - 1)) + 63) & ~63u, f.bgra, 1, fmt, f.srgb };
+			g.offset = x->base + level_at(x->pitch, x->height, l);
+			g.width = x->width >> l ? x->width >> l : 1;
+			g.height = x->height >> l ? x->height >> l : 1;
+			g.pitch = ((x->pitch >> l) + 63) & ~63u;
+			g.fmt = fmt;
+			owner->cb.blend = 0;
+			sg_texture(&owner->cb, &s);
+			sg_draw(&owner->cb, &g, &kvs2, &kfstex, 0, 0, &fullscreen, 1024, 32, 0, 4, SG_TRISTRIP | SG_TEXTURE);
+			sg_rendered(&owner->cb);
+		}
+		return;
+	}
+	if (ours(t) && x->levels > 1) {
 		say("SweetMetal: generateMipmaps: not served, the first level is used for all");
-		((SweetMetalTexture *)t)->levels = 1;
+		x->levels = 1;
 	}
 }
 - (void)synchronizeResource:(id)r { (void)r; }          /* shared memory */
@@ -2365,6 +2390,16 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	} else {
 		for (int i = 0; i < 16; i++) {
 			fullscreen.cpu[i] = tri[i];
+		}
+		/* at 1024 the same strip with texture coordinates, the first row at the top (generateMipmaps) */
+		for (int i = 0; i < 4; i++) {
+			volatile uint32_t *q = fullscreen.cpu + 256 + i * 8;
+			for (int j = 0; j < 4; j++) {
+				q[j] = tri[i * 4 + j];
+			}
+			q[4] = i & 1 ? 0x3f800000 : 0;
+			q[5] = i & 2 ? 0 : 0x3f800000;
+			q[6] = q[7] = 0;
 		}
 	}
 	snprintf(t, sizeof(t), "SweetMetal: a device for accelerator port %u (%s), chip %#llx", port,
