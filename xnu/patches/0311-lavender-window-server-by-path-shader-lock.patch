@@ -31,7 +31,7 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +	static const char want[] = "/usr/libexec/backboardd";
 +	char path[64];
 +	int len = sizeof(path), ok = 0;
-+	if (p == PROC_NULL || !csproc_get_platform_binary(p)) {
++	if (p == NULL || !csproc_get_platform_binary(p)) {
 +		return 0;
 +	}
 +	vnode_t vp = proc_getexecutablevnode(p);
