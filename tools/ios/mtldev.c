@@ -2080,6 +2080,8 @@ supervise(int again)
 	}
 }
 
+void photo_add(struct sg_device *d);
+
 int
 main(int argc, char **argv)
 {
@@ -2152,6 +2154,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'm' && gotext[1] == 'i' && gotext[2] == 'c') {
 		(void)sg_open(&d);
 		mic_test(&d);
+		return 0;
+	}
+	if (gotext[0] == 'p' && gotext[1] == 'h' && gotext[2] == 'o') {
+		(void)sg_open(&d);
+		photo_add(&d);
 		return 0;
 	}
 	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {

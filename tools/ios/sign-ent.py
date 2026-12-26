@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""sign-ent.py MACHO KEY...: replaces a thin arm64 Mach-O's ad-hoc signature by one with boolean entitlements.
+"""sign-ent.py MACHO KEY...: replaces a thin arm64 Mach-O's ad-hoc signature by one with entitlements:
+KEY (true) or KEY=a,b (a list of strings).
 
 XML in slot 5 (what the kernel's sweet_amfi reads) and DER in slot 7."""
 import hashlib
@@ -30,8 +31,11 @@ def der(t, v):
     return bytes([t]) + (bytes([n]) if n < 128 else bytes([0x82]) + struct.pack('>H', n)) + v
 
 
-xml = plistlib.dumps({k: True for k in keys})
-d = der(0xb0, b''.join(der(0x30, der(0x0c, k.encode()) + der(1, b'\xff')) for k in sorted(keys)))
+vals = {k.split("=")[0]: k.split("=")[1].split(",") if "=" in k else True for k in keys}
+xml = plistlib.dumps(vals)
+d = der(0xb0, b''.join(der(0x30, der(0x0c, k.encode()) + (der(1, b'\xff') if v is True else
+                                                       der(0x30, b''.join(der(0x0c, x.encode()) for x in v))))
+                     for k, v in sorted(vals.items())))
 ents = [(5, struct.pack('>II', 0xfade7171, 8 + len(xml)) + xml),
         (7, struct.pack('>II', 0xfade7172, 8 + len(der(0x70, der(2, b'\1') + d))) + der(0x70, der(2, b'\1') + d))]
 req = struct.pack('>III', 0xfade0c01, 12, 0)
