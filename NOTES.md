@@ -45,6 +45,12 @@
 ### Next steps (end of session 2026-12-17)
 
 - **Audio status:** ADSP boots; AVCS, QRTR, PDR, SSCTL, RPM all work; the audio PD services (AFE 4, ASM 7, ADM 8) never answer. Ruled out (boots 66-76): timing, LPASS SMMU power, QRTR/IPCRTR, glink_ssr/apr_apps2 channels, PDR registration, SMP2P sleepstate, GLINK features/intent sizes, APR header fields, RPM proxy votes (XO, vdd_cx turbo), SSCTL events, fastrpc audiopd heap (not used on this ROM).
+- **NEXT for sound (2026-12-26, user: sound comes after the 0313 test): let the ADSP tell us where its audio part is stuck.** From the firmware (shim/out/fw/adsp, not encrypted, 30202 strings) and the public LineageOS diagfwd_socket.c; nothing tried on the phone yet:
+  - Its debug messages go out through DIAG over the IPC router (diagcomm_io_socket.c, AF_IPC_ROUTER), not over a GLINK channel (it opens none for DIAG: rcids seen are apr_audio_svc 2, apr_apps2 3, LOOPBACK_CTL_LPASS 5, IPCRTR 6).
+  - The apps side is the SERVER: QRTR service 0x1001, instance 64 (control) and 66 (data) for the LPASS; the ADSP connects to them. We never announced them. The ADSP serves the command port (instance 65).
+  - Plan: announce both (NEW_SERVER) after HELLO, print what comes, answer the control messages, then send a message mask that lets everything through; read what the audio PD prints.
+  - The audio PD is a process of its own: "Inside the audio Image Main function", "Calling AudioPD coremain", "enabling elite framework", "Core Init for audio image done"; fastrpc_dsp_process_static_pd.c with "/frpc/AudioPD". Which of these lines appear tells how far it gets.
+  - Second way, not checked: LPASS audio registers directly from the CPU, without the ADSP.
 - **Remaining audio ideas (weak):**
   - Diff the ADSP's SMEM/SMP2P state against Android (root shell can read /sys/kernel/debug/ipc_logging; SMEM items via a root dd of the SMEM region is not possible from Android userspace without /dev/mem).
   - Try AFE commands with APR dest domain/port variants (e.g. dest port 0 / src port per q6afe "apr_register" handle) and AFE_CMD_GET_PARAM / AFE_SERVICE version query (AVCS_CMD_GET_FWK_VERSION 0x1292C lists services and their versions: check whether AFE is listed as present).
