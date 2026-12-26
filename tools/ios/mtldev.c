@@ -154,6 +154,79 @@ wallpaper(struct sg_device *d)
 	}
 }
 
+/*
+ * Go file "kel": every network event of the kernel for 45 seconds, as configd gets them, and what
+ * en0's link state is at that moment (SIOCGIFXMEDIA, the question configd asks).
+ */
+extern int socket(int, int, int);
+extern int ioctl(int, unsigned long, ...);
+extern int fcntl(int, int, ...);
+extern int usleep(unsigned);
+static void
+kel(struct sg_device *d)
+{
+	static unsigned char b[2048];
+	const unsigned *w = (const unsigned *)(const void *)b;
+	unsigned f[3] = { 1, 1, 0 };
+	int s = socket(32 /* PF_SYSTEM */, 3 /* SOCK_RAW */, 1 /* SYSPROTO_EVENT */), u = socket(2, 2, 0);
+	int r = ioctl(s, 0x800c6502ul /* SIOCSKEVFILT */, f);
+	char t[300];
+	fcntl(s, 4 /* F_SETFL */, 4 /* O_NONBLOCK */);
+	snprintf(t, sizeof(t), "kel: socket %d, filter %d", s, r);
+	sg_log(d, t);
+	for (int i = 0; i < 900; i++) {
+		long n;
+		while ((n = read(s, b, sizeof(b))) >= 24) {
+			/* struct ifmediareq, 64 bit, pack 4: name[16], current, mask, status, active, count, list */
+			struct __attribute__((packed)) { char name[16]; int current, mask, status, active, count; unsigned long long list; } m = { "en0" };
+			int e = ioctl(u, 0xc02c6948ul /* SIOCGIFXMEDIA64 */, &m);
+			char nm[17] = { 0 };
+			for (int k = 0; k < 16 && 32 + k < n; k++) {
+				nm[k] = b[32 + k] >= 32 && b[32 + k] < 127 ? (char)b[32 + k] : 0;
+			}
+			snprintf(t, sizeof(t), "kel: +%d ms subclass %u code %u family %u unit %u %s; en0 media %d status %x active %x",
+			    i * 50, w[3], w[5], n >= 28 ? w[6] : 0, n >= 32 ? w[7] : 0, nm, e, (unsigned)m.status, (unsigned)m.active);
+			sg_log(d, t);
+		}
+		usleep(50000);
+	}
+	sg_log(d, "kel: end");
+}
+
+/* Go file "kev": the kernel event sockets (who listens, how much each has not read) and the kernel's counters */
+extern int sysctlbyname(const char *, void *, unsigned long *, void *, unsigned long);
+static void
+kev(struct sg_device *d)
+{
+	static unsigned b[16384];
+	unsigned long n = sizeof(b);
+	char t[400];
+	unsigned long long *q = (unsigned long long *)(void *)b;
+	int r = sysctlbyname("net.systm.kevt.stats", b, &n, 0, 0);
+	snprintf(t, sizeof(t), "kev: stats %d, %lu bytes: sockets %llu badvendor %llu toobig %llu nomem %llu fullsock %llu posted %llu",
+	    r, n, q[0], q[2], q[3], q[4], q[5], q[6]);
+	sg_log(d, t);
+	n = sizeof(b);
+	r = sysctlbyname("net.systm.kevt.pcblist", b, &n, 0, 0);
+	snprintf(t, sizeof(t), "kev: list %d, %lu bytes", r, n);
+	sg_log(d, t);
+	for (unsigned long o = b[0] / 4; r == 0 && o + 2 < n / 4 && b[o] >= 8;) {
+		const unsigned l = b[o] / 4, *w = b + o;
+		if (w[1] == 1) {
+			snprintf(t, sizeof(t), "kev: socket %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", w[2], w[4], w[5], w[6], w[7],
+			    w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17]);
+		} else if (w[1] == 2) {
+			snprintf(t, sizeof(t), "kev:   unread %u of %u, mb %u of %u, flags %x", w[2], w[3], w[4], w[5], w[7]);
+		} else if (w[1] == 0x100) {
+			snprintf(t, sizeof(t), "kev:   listens to vendor %u class %u subclass %u", w[4], w[5], w[6]);
+		}
+		if (w[1] == 1 || w[1] == 2 || w[1] == 0x100) {
+			sg_log(d, t);
+		}
+		o += (l + 1) & ~1u;
+	}
+}
+
 #define GO "/private/var/sweet-go-compute"
 
 typedef struct { uint64_t width, height, depth; } MTLSize;
@@ -2223,6 +2296,16 @@ main(int argc, char **argv)
 	if (gotext[0] == 'p' && gotext[1] == 'h' && gotext[2] == 'o') {
 		(void)sg_open(&d);
 		photo_add(&d);
+		return 0;
+	}
+	if (gotext[0] == 'k' && gotext[1] == 'e' && gotext[2] == 'l') {
+		(void)sg_open(&d);
+		kel(&d);
+		return 0;
+	}
+	if (gotext[0] == 'k' && gotext[1] == 'e' && gotext[2] == 'v') {
+		(void)sg_open(&d);
+		kev(&d);
 		return 0;
 	}
 	if (gotext[0] == 'w' && gotext[1] == 'p' && gotext[2] == 'r') {

@@ -5,5 +5,5 @@ install-name: '/usr/lib/libSystem.B.dylib'
 current-version: 1319
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ _seteuid, _printf, _snprintf, _mach_task_self_, _mach_continuous_time, _mach_absolute_time, _mach_timebase_info, _usleep, _access, _strncmp, _strstr, _strlen, _unlink, _getprogname, _getpid, _memorystatus_control, _strcmp, _open, _read, _write, _close, _mkdir, _dlopen, _dlerror, _dlsym, _proc_listallpids, _proc_name, _kill, _mkdir, _chmod, __NSConcreteGlobalBlock, _execv, _rename, _fsync, _sysctlbyname, _pwrite, _posix_spawn, _waitpid, dyld_stub_binder ]
+    symbols: [ _seteuid, _printf, _snprintf, _mach_task_self_, _mach_continuous_time, _mach_absolute_time, _mach_timebase_info, _usleep, _access, _socket, _ioctl, _fcntl, _strncmp, _strstr, _strlen, _unlink, _getprogname, _getpid, _memorystatus_control, _strcmp, _open, _read, _write, _close, _mkdir, _dlopen, _dlerror, _dlsym, _proc_listallpids, _proc_name, _kill, _mkdir, _chmod, __NSConcreteGlobalBlock, _execv, _rename, _fsync, _sysctlbyname, _pwrite, _posix_spawn, _waitpid, dyld_stub_binder ]
 ...
