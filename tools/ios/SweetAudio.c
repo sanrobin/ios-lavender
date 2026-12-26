@@ -54,7 +54,7 @@ struct Host {
 	void *copyStorage, *writeStorage, *deleteStorage, *requestChange;
 };
 
-enum { kPlugIn = 1, kDevice = 2, kStream = 3, kInput = 4, kMute = 5, kVolume = 6, kSource = 7, kClock = 8, kHawk = 9, kHawkIn = 10, kAmp = 11, kAmpIn = 12, kEarMute = 13, kEarVolume = 14 };   /* VirtualAudio wants the microphone on "Codec" too */
+enum { kPlugIn = 1, kDevice = 2, kStream = 3, kInput = 4, kMute = 5, kVolume = 6, kSource = 7, kClock = 8, kHawk = 9, kHawkIn = 10, kAmp = 11, kAmpIn = 12, kEarMute = 13, kEarVolume = 14, kHpMute = 15, kHpVolume = 16, kJack = 17 };   /* VirtualAudio wants the microphone on "Codec" too */
 #define UID     "Codec"                 /* the name VirtualAudio.plugin knows the built-in sound device by */
 #define RATE    48000.0
 #define RING    16384u                  /* frames; also the period of the zero time stamps */
@@ -88,13 +88,18 @@ static _Atomic UInt64 gZero, gSeed;
 /* the speaker's volume: done here, on the samples. VirtualAudio numbers a codec's outputs by element: 1 headphones, 3 receiver, 4 speaker */
 #define SPEAKER 4
 #define RECEIVER 3
-#define IS_MUTE(o) ((o) == kMute || (o) == kEarMute)
-#define IS_VOLUME(o) ((o) == kVolume || (o) == kEarVolume)
-#define EAR(o)     ((o) >= kEarMute)         /* index into gMute and gDb */
+#define HEADPHONES 1
+#define IS_MUTE(o) ((o) == kMute || (o) == kEarMute || (o) == kHpMute)
+#define IS_VOLUME(o) ((o) == kVolume || (o) == kEarVolume || (o) == kHpVolume)
+enum { oSpeaker, oEar, oHeadphones, OUTPUTS };          /* the kernel's numbers too */
+#define OUT(o)     ((o) >= kHpMute ? oHeadphones : (o) >= kEarMute ? oEar : oSpeaker)  /* index into gMute and gDb */
+static const UInt32 kElement[OUTPUTS] = { SPEAKER, RECEIVER, HEADPHONES };
+static const char *const kOutName[OUTPUTS] = { "speaker", "earpiece", "headphones" };
 #define DBMIN   -60.0f
-static _Atomic UInt32 gMute[2] = { 0, 1 };
-static _Atomic float gDb[2];
-static _Atomic UInt32 gEar;             /* the sound goes to the earpiece: iOS unmutes it for that, and leaves the speaker unmuted too */
+static _Atomic UInt32 gMute[OUTPUTS] = { 0, 1, 1 };
+static _Atomic float gDb[OUTPUTS];
+static _Atomic UInt32 gOut;             /* where the sound goes: iOS unmutes the earpiece or the headphones for that, and leaves the speaker unmuted too */
+static _Atomic UInt32 gJack;            /* a plug is in the headphone jack */
 static double gTicks;                   /* per frame */
 static _Atomic UInt32 gRefs = 1;
 
@@ -272,9 +277,40 @@ static ULONG add_ref(void *self) { return ++gRefs; }
 static ULONG release(void *self) { return gRefs > 1 ? --gRefs : 1; }
 
 /* ---- basics ---- */
+/* waits in the kernel for a plug to come or go, and tells iOS; an older kernel has no such client: no jack then */
+static void *
+jack_thread(void *arg)
+{
+	mach_port_t conn = 0;
+	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching("SweetAudio"));
+	kern_return_t r = s ? IOServiceOpen(s, mach_task_self(), 2, &conn) : -1;
+	if (s) {
+		IOObjectRelease(s);
+	}
+	while (r == 0) {
+		UInt32 was = gJack, in = was;
+		size_t n = sizeof(in);
+		r = IOConnectCallStructMethod(conn, 0, &was, sizeof(was), &in, &n);
+		if (r == 0 && in != was) {
+			Addr a = { 'bcvl', 'glob', 0 };
+			gJack = in;
+			fprintf(stderr, "SWEETJACK %s\n", in ? "plugged in" : "empty");
+			if (gHost && gHost->changed) {
+				gHost->changed(gHost, kJack, 1, &a);
+			}
+		}
+	}
+	fprintf(stderr, "SWEETJACK not watched: %#x\n", r);
+	if (conn) {
+		IOServiceClose(conn);
+	}
+	return NULL;
+}
+
 static OSStatus
 initialize(void *self, const Host *host)
 {
+	pthread_t t;
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
 	gTicks = 1e9 / RATE * tb.denom / tb.numer;
@@ -284,6 +320,9 @@ initialize(void *self, const Host *host)
 	say("plug-in initialized (%#x), %d ticks per frame", r, (int)(gTicks + 0.5));
 	disconnect_kernel();
 	pthread_mutex_unlock(&gLock);
+	if (pthread_create(&t, NULL, jack_thread, NULL) == 0) {
+		pthread_detach(t);
+	}
 	return 0;
 }
 static OSStatus create_device(void *s, CFDictionaryRef d, const void *c, ObjID *o) { return 'unop'; }
@@ -325,7 +364,7 @@ static float db_of(float x) { return x <= 0 ? DBMIN : x >= 1 ? 0 : DBMIN * (1 - 
 static int
 is_control(ObjID o)
 {
-	return (o >= kMute && o <= kClock) || o == kEarMute || o == kEarVolume;
+	return (o >= kMute && o <= kClock) || (o >= kEarMute && o <= kJack);
 }
 
 /* the controls: the HAL turns a device's "mute", "volm", "ssrc" and "csrc" into these */
@@ -335,9 +374,9 @@ control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32
 	UInt32 item = o == kSource ? 'imic' : 'i2sM';      /* the names VirtualAudio looks for */
 	switch (a->sel) {
 	case 'bcls':
-		PUT(UInt32, IS_MUTE(o) ? 'togl' : IS_VOLUME(o) ? 'levl' : 'slct');
+		PUT(UInt32, IS_MUTE(o) || o == kJack ? 'togl' : IS_VOLUME(o) ? 'levl' : 'slct');
 	case 'clas':
-		PUT(UInt32, IS_MUTE(o) ? 'mute' : IS_VOLUME(o) ? 'vlme' : o == kSource ? 'dsrc' : 'clck');
+		PUT(UInt32, o == kJack ? 'jack' : IS_MUTE(o) ? 'mute' : IS_VOLUME(o) ? 'vlme' : o == kSource ? 'dsrc' : 'clck');
 	case 'stdv':
 		PUT(ObjID, kDevice);
 	case 'ownd':
@@ -345,10 +384,13 @@ control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32
 	case 'cscp':
 		PUT(UInt32, o == kClock ? 'glob' : o == kSource ? 'inpt' : 'outp');
 	case 'celm':
-		PUT(UInt32, IS_MUTE(o) || IS_VOLUME(o) ? (EAR(o) ? RECEIVER : SPEAKER) : 0);
+		PUT(UInt32, IS_MUTE(o) || IS_VOLUME(o) ? kElement[OUT(o)] : 0);
+	}
+	if (o == kJack && a->sel == 'bcvl') {
+		PUT(UInt32, gJack);
 	}
 	if (IS_MUTE(o) && a->sel == 'bcvl') {
-		PUT(UInt32, gMute[EAR(o)]);
+		PUT(UInt32, gMute[OUT(o)]);
 	}
 	if (IS_VOLUME(o)) {
 		AudioValueRange r = { DBMIN, 0 };
@@ -361,9 +403,9 @@ control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32
 		}
 		switch (a->sel) {
 		case 'lcsv':
-			PUT(float, scalar_of(gDb[EAR(o)]));
+			PUT(float, scalar_of(gDb[OUT(o)]));
 		case 'lcdv':
-			PUT(float, gDb[EAR(o)]);
+			PUT(float, gDb[OUT(o)]);
 		case 'lcdr':
 			PUT(AudioValueRange, r);
 		case 'lcsd':
@@ -391,7 +433,7 @@ control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32
 static void
 send_output(void)
 {
-	UInt32 r = gEar;
+	UInt32 r = gOut;
 	if (gConn) {
 		kern_return_t e = IOConnectCallStructMethod(gConn, 4, &r, sizeof(r), NULL, NULL);
 		if (e) {
@@ -403,11 +445,11 @@ send_output(void)
 static void
 choose_output(void)
 {
-	UInt32 ear = !gMute[1];
-	if (ear != gEar) {
+	UInt32 to = !gMute[oHeadphones] ? oHeadphones : !gMute[oEar] ? oEar : oSpeaker;
+	if (to != gOut) {
 		pthread_mutex_lock(&gLock);
-		gEar = ear;
-		fprintf(stderr, "SWEETOUT %s\n", ear ? "earpiece" : "speaker");
+		gOut = to;
+		fprintf(stderr, "SWEETOUT %s\n", kOutName[to]);
 		send_output();
 		pthread_mutex_unlock(&gLock);
 	}
@@ -418,13 +460,13 @@ set_volume(ObjID o, float db, UInt32 mute)
 {
 	Addr a[2] = { { IS_MUTE(o) ? 'bcvl' : 'lcsv', 'glob', 0 }, { 'lcdv', 'glob', 0 } };
 	if (IS_MUTE(o)) {
-		gMute[EAR(o)] = mute != 0;
+		gMute[OUT(o)] = mute != 0;
 		choose_output();
 	} else {
-		gDb[EAR(o)] = db != db || db < DBMIN ? DBMIN : db > 0 ? 0 : db;
+		gDb[OUT(o)] = db != db || db < DBMIN ? DBMIN : db > 0 ? 0 : db;
 	}
-	float now = gDb[EAR(o)];
-	fprintf(stderr, "SWEETVOL %s: %d.%d dB, mute %u\n", EAR(o) ? "earpiece" : "speaker", (int)now, (int)(-now * 10) % 10, gMute[EAR(o)]);
+	float now = gDb[OUT(o)];
+	fprintf(stderr, "SWEETVOL %s: %d.%d dB, mute %u\n", kOutName[OUT(o)], (int)now, (int)(-now * 10) % 10, gMute[OUT(o)]);
 	if (gHost && gHost->changed) {
 		gHost->changed(gHost, o, IS_MUTE(o) ? 1 : 2, a);
 	}
@@ -474,13 +516,13 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		return kUnknown;
 	}
 	if (o == kDevice || IS_COMP(o)) {
-		static const ObjID own[] = { kInput, kSource, kStream, kMute, kVolume, kEarMute, kEarVolume, kClock };
+		static const ObjID own[] = { kInput, kSource, kStream, kMute, kVolume, kEarMute, kEarVolume, kHpMute, kHpVolume, kJack, kClock };
 		switch (a->sel) {
 		case 'ownd':
 			if (hawk) {
 				return list(&hstr[comp], a->scope != 'outp', sizeof(ObjID), room, size, out);
 			}
-			return list(own + (all || input ? 0 : 2), all ? 8 : input ? 2 : 5, sizeof(ObjID), room, size, out);
+			return list(own + (all || input ? 0 : 2), all ? 11 : input ? 2 : 8, sizeof(ObjID), room, size, out);
 		case 'stm#':
 			if (hawk) {
 				return list(&hstr[comp], a->scope != 'outp', sizeof(ObjID), room, size, out);
@@ -504,6 +546,22 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 			PUTSTR(UID);
 		case 'muid':
 			PUTSTR("SweetAudio Speaker");
+		case 'cust': {                          /* the system passes only declared ones on: selector, type, qualifier's type */
+			static const UInt32 head[3] = { 'head', 'plst', 0 };
+			return list(head, !hawk, sizeof(head), room, size, out);
+		}
+		case 'head':                            /* what is in the jack: no details, plain headphones; without it VirtualAudio refuses them */
+			if (hawk) {
+				break;
+			}
+			*size = sizeof(CFDictionaryRef);
+			if (out) {
+				if (room < sizeof(CFDictionaryRef)) {
+					return kBadSize;
+				}
+				*(CFDictionaryRef *)out = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			}
+			return 0;
 		case 'tran':
 			PUT(UInt32, 'bltn');
 		case 'akin':
@@ -526,8 +584,8 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 				return list(NULL, 0, sizeof(ObjID), room, size, out);
 			}
 {
-			static const ObjID c[] = { kMute, kVolume, kEarMute, kEarVolume, kSource, kClock };
-			return list(c, 6, sizeof(ObjID), room, size, out);
+			static const ObjID c[] = { kMute, kVolume, kEarMute, kEarVolume, kHpMute, kHpVolume, kJack, kSource, kClock };
+			return list(c, 9, sizeof(ObjID), room, size, out);
 		}
 		case 'nsrt':
 			PUT(Float64, RATE);
@@ -629,7 +687,7 @@ is_settable(void *s, ObjID o, pid_t p, const Addr *a, Boolean *yes)
 	if (r == kUnknown) {
 		missing("canset", o, a);
 	}
-	*yes = r == 0 && (is_control(o) ? a->sel == 'bcvl' || a->sel == 'lcsv' || a->sel == 'lcdv' || a->sel == 'scci' :
+	*yes = r == 0 && o != kJack && (is_control(o) ? a->sel == 'bcvl' || a->sel == 'lcsv' || a->sel == 'lcdv' || a->sel == 'scci' :
 	    ((o == kDevice || IS_COMP(o)) && a->sel == 'nsrt') || ((o == kStream || o == kInput || o == kHawkIn || o == kAmpIn) && (a->sel == 'sfmt' || a->sel == 'pft ' || a->sel == 'sact')));
 	return r;
 }
@@ -753,7 +811,7 @@ stop_io(void *s, ObjID o, UInt32 c)
 	if (gRunning > 0 && --gRunning == 0) {
 		gMicRun++;
 		IOConnectCallStructMethod(gConn, 1, NULL, 0, NULL, NULL);
-		say("stop: %u frames, loudest sample %u of 32767, %s, volume %.1f dB%s, heat guard %.2f", gFrames, gPeak, gEar ? "earpiece" : "speaker", gDb[gEar], gMute[gEar] ? ", muted" : "", (double)gGuard);
+		say("stop: %u frames, loudest sample %u of 32767, %s, volume %.1f dB%s, heat guard %.2f", gFrames, gPeak, kOutName[gOut], gDb[gOut], gMute[gOut] ? ", muted" : "", (double)gGuard);
 		disconnect_kernel();
 	}
 	pthread_mutex_unlock(&gLock);
@@ -808,7 +866,7 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 		return 0;
 	}
 	static float now = 1;                   /* the gain in use: moves to the wanted one without a click */
-	const float *f = buf, db = gDb[gEar], want = gMute[gEar] || db <= DBMIN ? 0 : powf(10, db / 20);
+	const float *f = buf, db = gDb[gOut], want = gMute[gOut] || db <= DBMIN ? 0 : powf(10, db / 20);
 	UInt64 at = (UInt64)i->out.mSampleTime;
 	if (n > RING) {
 		n = RING;
@@ -822,7 +880,8 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 	/* and against coil heat: the average power over about a second stays at or below -6 dB of full scale (RMS) */
 	static const float HEAT = 0.25f;
 	static float heat;
-	float guard = heat > HEAT ? sqrtf(HEAT / heat) : 1, sum = 0;
+	const int phones = gOut == oHeadphones; /* neither is for them: all the bass, and no coil to save */
+	float guard = !phones && heat > HEAT ? sqrtf(HEAT / heat) : 1, sum = 0;
 	int peak = 0;
 	for (UInt32 k = 0; k < n; k++) {
 		now += (want - now) * 0.005f;
@@ -833,7 +892,7 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 			x = B * in + z[ch][0];
 			z[ch][0] = -2 * B * in - A1 * x + z[ch][1];
 			z[ch][1] = B * in - A2 * x;
-			x *= now;
+			x = (phones ? in : x) * now;
 			sum += fminf(x * x, 1);
 			x *= guard * 32767.0f;
 			p[ch] = x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : x == x ? (int16_t)x : 0;
