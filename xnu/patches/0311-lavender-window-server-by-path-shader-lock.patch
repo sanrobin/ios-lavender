@@ -1,0 +1,176 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0311: the window server by its path; its shaders for itself alone
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -28,6 +28,8 @@
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+@@ -347,9 +349,131 @@
+ 	return EPERM;
+ }
+ 
++/*
++ * 0311: is this the window server? It works on physical GPU addresses and
++ * runs as mobile, like every app, so a name is not enough, and neither is
++ * "platform binary": every program on this disk is one, also a file called
++ * backboardd that an app wrote. Only the program at its own path counts,
++ * and that directory belongs to root.
++ */
++int sweet_is_window_server(struct proc *p);
++int
++sweet_is_window_server(struct proc *p)
++{
++	static const char want[] = "/usr/libexec/backboardd";
++	char path[64];
++	int len = sizeof(path), ok = 0;
++	if (p == PROC_NULL || !csproc_get_platform_binary(p)) {
++		return 0;
++	}
++	vnode_t vp = proc_getexecutablevnode(p);
++	if (vp != NULLVP) {
++		ok = vn_getpath(vp, path, &len) == 0 && strncmp(path, want, sizeof(want)) == 0;
++		vnode_put(vp);
++	}
++	return ok;
++}
++
++/*
++ * 0311: the window server runs the compiled shaders it finds in this
++ * directory. There is no Sandbox here and apps are the same user, so the
++ * directory is kept for root and the window server by these checks: nobody
++ * else opens a file in it for writing or makes, removes, renames, links or
++ * truncates one. sweetshaderlock=0: off.
++ */
++static TUNABLE(uint32_t, sweet_shader_lock, "sweetshaderlock", 1);
++static const char sweet_shader_dir[] = "/private/var/sweet-shaders";
++
++static int
++sweet_shader_check(vnode_t vp)
++{
++	char path[128], name[20];
++	int len = sizeof(path);
++	const size_t n = sizeof(sweet_shader_dir) - 1;
++	static uint32_t told;
++	if (vp == NULLVP || !sweet_shader_lock || kauth_cred_getuid(kauth_cred_get()) == 0) {
++		return 0;
++	}
++	/* a longer path does not fit and is not in there */
++	if (vn_getpath(vp, path, &len) != 0 || strncmp(path, sweet_shader_dir, n) != 0 || (path[n] != 0 && path[n] != '/')) {
++		return 0;
++	}
++	if (sweet_is_window_server(current_proc())) {
++		return 0;
++	}
++	if (told < 16) {
++		told++;
++		proc_selfname(name, sizeof(name));
++		printf("SWEET Sandbox: %s may not write in %s\n", name, sweet_shader_dir);
++	}
++	return EPERM;
++}
++
++static int
++sweet_sandbox_open(kauth_cred_t cred __unused, struct vnode *vp, struct label *label __unused, int acc_mode)
++{
++	return (acc_mode & (FWRITE | O_APPEND | O_TRUNC)) ? sweet_shader_check(vp) : 0;
++}
++static int
++sweet_sandbox_create(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused,
++    struct componentname *cnp __unused, struct vnode_attr *vap __unused)
++{
++	return sweet_shader_check(dvp);
++}
++static int
++sweet_sandbox_unlink(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused,
++    struct vnode *vp __unused, struct label *label __unused, struct componentname *cnp __unused)
++{
++	return sweet_shader_check(dvp);
++}
++static int
++sweet_sandbox_rename(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused,
++    struct vnode *vp, struct label *label __unused, struct componentname *cnp __unused,
++    struct vnode *tdvp, struct label *tdlabel __unused, struct vnode *tvp __unused, struct label *tlabel __unused,
++    struct componentname *tcnp __unused)
++{
++	int e = sweet_shader_check(dvp);
++	e = e ? e : sweet_shader_check(vp);
++	return e ? e : sweet_shader_check(tdvp);
++}
++static int
++sweet_sandbox_truncate(kauth_cred_t active_cred __unused, kauth_cred_t file_cred __unused, struct vnode *vp,
++    struct label *label __unused)
++{
++	return sweet_shader_check(vp);
++}
++static int
++sweet_sandbox_link(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused, struct vnode *vp,
++    struct label *label __unused, struct componentname *cnp __unused)
++{
++	int e = sweet_shader_check(dvp);
++	return e ? e : sweet_shader_check(vp);
++}
++static int
++sweet_sandbox_clone(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused,
++    struct vnode *vp __unused, struct label *label __unused, struct componentname *cnp __unused)
++{
++	return sweet_shader_check(dvp);
++}
++static int
++sweet_sandbox_exchangedata(kauth_cred_t cred __unused, struct vnode *v1, struct label *vl1 __unused,
++    struct vnode *v2, struct label *vl2 __unused)
++{
++	int e = sweet_shader_check(v1);
++	return e ? e : sweet_shader_check(v2);
++}
++
+ static const struct mac_policy_ops sweet_sandbox_mac_ops = {
+ 	.mpo_policy_syscall = sweet_sandbox_syscall,
+ 	.mpo_priv_grant = sweet_sandbox_priv_grant,
++	.mpo_vnode_check_open = sweet_sandbox_open,
++	.mpo_vnode_check_create = sweet_sandbox_create,
++	.mpo_vnode_check_unlink = sweet_sandbox_unlink,
++	.mpo_vnode_check_rename = sweet_sandbox_rename,
++	.mpo_vnode_check_truncate = sweet_sandbox_truncate,
++	.mpo_vnode_check_link = sweet_sandbox_link,
++	.mpo_vnode_check_clone = sweet_sandbox_clone,
++	.mpo_vnode_check_exchangedata = sweet_sandbox_exchangedata,
+ };
+ 
+ static struct mac_policy_conf sweet_sandbox_mac_conf = {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -168,9 +168,10 @@
+  * 0288: a GPU address is a physical address, so whoever submits work can
+  * reach all memory: root only. With boot-arg sweetgpuwin=1 also the window
+  * server, which runs as mobile: the program named backboardd, and only if it
+- * is a platform binary, so an application cannot get in by taking the name.
++ * is that program at its own path (0311), so an application cannot get in by
++ * taking the name.
+  */
+-extern "C" int csproc_get_platform_binary(struct proc *p);
++extern "C" int sweet_is_window_server(struct proc *p);     /* 0311: bsd/kern/sweet_amfi.c */
+ extern "C" struct proc *current_proc(void);
+ static bool
+ hg_window_server(const char *name)
+@@ -180,9 +181,9 @@
+ 	if (win != 1 || strncmp(name, "backboardd", 32) != 0) {
+ 		return false;
+ 	}
+-	int platform = csproc_get_platform_binary(current_proc());
+-	IOLog("SWEET HGPU: window server %s: platform binary %d\n", name, platform);
+-	return platform != 0;
++	int real = sweet_is_window_server(current_proc());
++	IOLog("SWEET HGPU: window server %s: %s\n", name, real ? "itself" : "NOT the system's program");
++	return real != 0;
+ }
+ 
+ bool
