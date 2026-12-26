@@ -1,0 +1,54 @@
+lavender: the sound plug-in can choose speaker or earpiece
+
+SweetAudio user client, selector 4.
+
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -3100,6 +3100,18 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* 0334: the plug-in says where iOS wants the sound; sa_tick() builds the path again if it changed */
++void sweet_audio_route(uint32_t earpiece);
++void
++sweet_audio_route(uint32_t earpiece)
++{
++	if (snd_route != earpiece) {
++		printf("SWEET SND: iOS wants the %s\n", earpiece ? "earpiece" : "speaker");
++		snd_route = earpiece;
++		thread_wakeup((event_t)&ud.sleep_chan);
++	}
++}
++
+ uint64_t
+ sweet_audio_start(void)
+ {
+--- a/iokit/Kernel/arm/SweetAudio.cpp
++++ b/iokit/Kernel/arm/SweetAudio.cpp
+@@ -20,6 +20,7 @@
+ uint64_t sweet_audio_start(void);
+ void sweet_audio_stop(void);
+ void sweet_audio_state(uint32_t *st, uint32_t n);
++void sweet_audio_route(uint32_t earpiece);     /* 0334 */
+ void proc_selfname(char *buf, int size);
+ void sweet_audio_publish(void);
+ int sweet_mic_attach(vm_offset_t va, uint64_t pa, uint32_t size);
+@@ -170,6 +171,18 @@
+ 		IOLog("SWEET SND: [%s] %s\n", fName, line);
+ 		return kIOReturnSuccess;
+ 	}
++	case 4: {                                       /* 0334: which output: 0 speaker, 1 earpiece */
++		uint32_t r;
++		if (fMic || args->structureInput == NULL || args->structureInputSize != sizeof(r)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(&r, args->structureInput, sizeof(r));
++		if (r > 1) {
++			return kIOReturnBadArgument;
++		}
++		sweet_audio_route(r);
++		return kIOReturnSuccess;
++	}
+ 	default:
+ 		return kIOReturnUnsupported;
+ 	}
