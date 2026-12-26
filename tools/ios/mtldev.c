@@ -155,6 +155,44 @@ wallpaper(struct sg_device *d)
 }
 
 /*
+ * Go file "tz" (tools/sweet-tz.py): the time zone named in /private/var/sweet-tz.txt, set the way
+ * Apple's tzlinkd does it: the link /var/db/timezone/localtime, then the notifications.
+ */
+extern int symlink(const char *, const char *);
+extern long readlink(const char *, char *, unsigned long);
+extern unsigned notify_post(const char *);
+static void
+timezone_set(struct sg_device *d)
+{
+	static const char link[] = "/var/db/timezone/localtime", tmp[] = "/var/db/timezone/localtime.sweet";
+	char b[64] = { 0 }, to[128], was[128] = { 0 }, t[400];
+	int f = open("/private/var/sweet-tz.txt", 0), k = 0, r;
+	long n = f < 0 ? 0 : read(f, b, sizeof(b) - 1);
+	if (f >= 0) {
+		close(f);
+	}
+	/* a name such as Europe/Paris or Etc/GMT+1; no dots, so no way out of the folder */
+	while (k < n && ((unsigned)((b[k] | 32) - 'a') < 26 || (unsigned)(b[k] - '0') < 10 || (k && (b[k] == '/' || b[k] == '_' || b[k] == '+' || b[k] == '-')))) {
+		k++;
+	}
+	b[k] = 0;
+	snprintf(to, sizeof(to), "/var/db/timezone/zoneinfo/%s", b);
+	if (k == 0 || b[k - 1] == '/' || access(to, 4) != 0) {
+		sg_log(d, "tz: no such time zone");
+		return;
+	}
+	(void)readlink(link, was, sizeof(was) - 1);
+	unlink(tmp);
+	r = symlink(to, tmp) ? -1 : rename(tmp, link) ? -2 : 0;
+	if (r == 0) {
+		notify_post("com.apple.system.timezone");
+		notify_post("SignificantTimeChangeNotification");
+	}
+	snprintf(t, sizeof(t), "tz: %d: %s -> %s", r, was, to);
+	sg_log(d, t);
+}
+
+/*
  * Go file "kel": every network event of the kernel for 45 seconds, as configd gets them, and what
  * en0's link state is at that moment (SIOCGIFXMEDIA, the question configd asks).
  */
@@ -2311,6 +2349,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'w' && gotext[1] == 'p' && gotext[2] == 'r') {
 		(void)sg_open(&d);
 		wallpaper(&d);
+		return 0;
+	}
+	if (gotext[0] == 't' && gotext[1] == 'z' && gotext[2] <= ' ') {
+		(void)sg_open(&d);
+		timezone_set(&d);
 		return 0;
 	}
 	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {

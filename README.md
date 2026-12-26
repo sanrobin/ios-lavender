@@ -13,16 +13,20 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Boot | Stock Xiaomi ABL → `fastboot boot` of our loader (boot image v0) → XNU. Android and its partitions are untouched |
 | CPU | The four Kryo 260 Gold cores (MPIDR `0x100`–`0x103`), clocked at 1747 MHz within the device tree's voltage limits. The Silver cores lack the 16K granule, so XNU can't run on them: the loader runs them as helpers (frame copies, a watchdog) outside XNU |
 | Storage | SD host driver for the microSD slot (SDCC2, 50 MHz high speed, ADMA2, read/write); the iOS root is a journaled HFS+ partition on the card |
-| GUI | Lock screen, home screen, Settings and other apps (CPU rendering, no GPU) |
+| GUI | Lock screen, home screen, Settings, Safari, Photos, Maps and other apps, drawn by the GPU |
 | Input | Touch and the power/volume keys |
-| Brightness | The Control Center slider sets the LCD backlight (PM660L WLED, `lavender-wifi` branch, boot-arg `sweetwled=1`), and the backlight turns off with the display. No auto-brightness yet (the light sensor is behind the ADSP) |
-| Battery | Real level, voltage, current, temperature and charging state from the PM660 fuel gauge |
+| Brightness | The Control Center slider sets the LCD backlight (PM660L WLED), and the backlight turns off with the display. No auto-brightness yet (the light sensor is behind the ADSP) |
+| Battery | Real level, voltage, current, temperature and charging state from the PM660 fuel gauge. A computer's USB port gives 500 mA, and iOS can use more than that |
 | USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands |
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
-| Audio | In progress: TrustZone loading of the ADSP firmware over USB |
+| GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation and Maps draw with it. Not everything in Metal works: Metal Performance Shaders, some Core Image effects and multisampling are missing |
+| Clock | Set at start from the PM660's battery-backed clock (boot-arg `rtcoff`) |
+| Audio | Speaker with volume keys and system sounds, and the main microphone (ADSP, MAX98937 amplifier, PM660L codec). Not yet: earpiece and headphone jack |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
-| Wi-Fi | In progress on the `lavender-wifi` branch: the modem boots under iOS, the WCN3990 firmware comes up and passive scans see nearby networks, and it joins a WPA2 network (network and passphrase as boot-args) and shows up in iOS as a built-in Ethernet interface (Apple's open-source IONetworkingFamily, built into the kernel). iOS names it `en0`, gets its own address over DHCP and uses the connection. Not done: WPA3-only networks, the real MAC address, and configuring Wi-Fi from iOS itself |
-| Not yet | Bluetooth, cellular, audio output, camera, sensors, GPU |
+| Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed and WPA2 networks can be joined. Not yet: joining by itself after a restart, WPA3-only networks, the real MAC address |
+| Not yet | Bluetooth, cellular, camera, flashlight button, motion and light sensors, fingerprint reader, GPS, being seen as an iPhone by a computer |
+
+The newest kernel patches are on the `lavender-wifi` branch.
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.
 
