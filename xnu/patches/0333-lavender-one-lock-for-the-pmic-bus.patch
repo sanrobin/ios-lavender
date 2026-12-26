@@ -1,0 +1,125 @@
+lavender: one lock for the PMIC bus
+
+Buttons, battery, clock, backlight and the sound codec each used the SPMI
+arbiter on their own, and got each other's answers now and then.
+
+--- a/bsd/dev/lavender_wled.c
++++ b/bsd/dev/lavender_wled.c
+@@ -45,6 +45,8 @@
+ };
+ 
+ static struct wl_chan wl_sink, wl_ctrl;
++extern void sweet_pmic_lock(void);     /* 0333: sweet_sdhc.c */
++extern void sweet_pmic_unlock(void);
+ static IOLock *wl_lock;
+ static bool wl_ready, wl_tried;
+ static uint32_t wl_level = ~0u, wl_sets;
+@@ -87,6 +89,7 @@
+ static int
+ wl_read(struct wl_chan *c, unsigned reg, uint8_t *out)
+ {
++	sweet_pmic_lock();
+ 	__asm__ volatile ("dmb oshst" ::: "memory");
+ 	*(volatile uint32_t *)(c->obs + 0x00) = (1u << 27) | ((reg & 0xffu) << 4);   /* EXT_READL, 1 byte */
+ 	__asm__ volatile ("dsb osh" ::: "memory");
+@@ -94,6 +97,7 @@
+ 	if (!e) {
+ 		*out = (uint8_t)*(volatile uint32_t *)(c->obs + 0x18);
+ 	}
++	sweet_pmic_unlock();
+ 	return e;
+ }
+ 
+@@ -116,11 +120,14 @@
+ static int
+ wl_write1(struct wl_chan *c, unsigned reg, uint8_t val)
+ {
++	sweet_pmic_lock();
+ 	*(volatile uint32_t *)(c->wr + 0x10) = val;                                  /* WDATA0 */
+ 	__asm__ volatile ("dmb oshst" ::: "memory");
+ 	*(volatile uint32_t *)(c->wr + 0x00) = (0u << 27) | ((reg & 0xffu) << 4);    /* EXT_WRITEL, 1 byte */
+ 	__asm__ volatile ("dsb osh" ::: "memory");
+-	return wl_wait(c->wr);
++	int e = wl_wait(c->wr);
++	sweet_pmic_unlock();
++	return e;
+ }
+ 
+ int
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -681,6 +681,28 @@
+ 
+ /* ---- microSD (0152) ---- */
+ 
++/*
++ * 0333: one transaction at a time on the PMIC bus, for everybody (buttons, battery, clock, backlight,
++ * sound codec). Without it an answer can land in another reader's result: the codec got the volume
++ * button's 0x81 in 1 of 100 to 650 reads. (Linux holds one lock for the whole arbiter too.)
++ */
++static LCK_GRP_DECLARE(sweet_pmic_grp, "sweet pmic bus");
++static LCK_SPIN_DECLARE(sweet_pmic_lck, &sweet_pmic_grp);
++void sweet_pmic_lock(void);
++void sweet_pmic_unlock(void);
++
++void
++sweet_pmic_lock(void)
++{
++	lck_spin_lock(&sweet_pmic_lck);
++}
++
++void
++sweet_pmic_unlock(void)
++{
++	lck_spin_unlock(&sweet_pmic_lck);
++}
++
+ static int
+ spmi_read(vm_offset_t core, uint32_t sid, uint32_t addr, uint32_t *val)
+ {
+@@ -700,16 +722,17 @@
+ 	if (!ch) {
+ 		return ENOMEM;
+ 	}
++	sweet_pmic_lock();
+ 	*(volatile uint32_t *)(ch + 0x00) = (1u << 27) | ((addr & 0xff) << 4);  /* EXT_READL, 1 byte */
+ 	uint64_t end = deadline_ms(2);
+ 	uint32_t st = 0;
+ 	while (!(st = *(volatile uint32_t *)(ch + 0x08)) && mach_absolute_time() < end) {
+ 	}
+-	if (st != 1) {
+-		return EIO;
+-	}
+-	*val = *(volatile uint32_t *)(ch + 0x18) & 0xff;
+-	return 0;
++	if (st == 1) {
++		*val = *(volatile uint32_t *)(ch + 0x18) & 0xff;
++	}
++	sweet_pmic_unlock();
++	return st == 1 ? 0 : EIO;
+ }
+ 
+ /* PM660L LDO2 (SD vdd-io) and LDO5 (SD vdd), SID 3: on and ready? */
+@@ -1809,16 +1832,17 @@
+ lk_read(struct lk_chan *c, uint32_t *val)
+ {
+ 	volatile uint32_t *r = (volatile uint32_t *)c->ch;
++	sweet_pmic_lock();
+ 	r[0] = (1u << 27) | ((c->addr & 0xff) << 4);   /* EXT_READL, 1 byte */
+ 	uint64_t end = deadline_ms(2);
+ 	uint32_t st;
+ 	while (!(st = r[2]) && mach_absolute_time() < end) {
+ 	}
+-	if (st != 1) {
+-		return EIO;
+-	}
+-	*val = r[6] & 0xff;
+-	return 0;
++	if (st == 1) {
++		*val = r[6] & 0xff;
++	}
++	sweet_pmic_unlock();
++	return st == 1 ? 0 : EIO;
+ }
+ 
+ static int lk_chan_sleep;
