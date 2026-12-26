@@ -667,12 +667,23 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 	if (n > RING) {
 		n = RING;
 	}
+	/*
+	 * No speaker protection runs on this phone (Android: Maxim DSM), so what this small speaker cannot play
+	 * anyway but would move its cone the most is taken out: 2nd order Butterworth high-pass, 200 Hz at 48 kHz.
+	 */
+	static const float B = 0.98165826f, A1 = -1.96298016f, A2 = 0.96365290f;
+	static float z[2][2];
 	int peak = 0;
 	for (UInt32 k = 0; k < n; k++) {
 		now += (want - now) * 0.005f;
 		int16_t *p = ring + 2 * ((at + k) % RING);
 		for (int ch = 0; ch < 2; ch++) {
-			float x = f[2 * k + (UInt32)ch] * now * 32767.0f;
+			float in = f[2 * k + (UInt32)ch], x;
+			in = in == in ? fminf(fmaxf(in, -4), 4) : 0;
+			x = B * in + z[ch][0];
+			z[ch][0] = -2 * B * in - A1 * x + z[ch][1];
+			z[ch][1] = B * in - A2 * x;
+			x *= now * 32767.0f;
 			p[ch] = x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : x == x ? (int16_t)x : 0;
 			peak = abs(p[ch]) > peak ? abs(p[ch]) : peak;
 		}

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Apply the SWEET bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
-  sudo sweet-root-tweaks.py MOUNTED_ROOT
+  sudo sweet-root-tweaks.py MOUNTED_ROOT [SWEETAUDIO]
+
+SWEETAUDIO is the binary from tools/ios/build-audio.sh, for phones whose kernel
+has the SweetAudio service (lavender 0317 and later).
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -16,7 +19,9 @@ screen (image versions v8-v14 in NOTES.md):
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
                   on every boot
-  audio           VirtualAudio HAL plug-in disabled (mediaserverd crash)
+  audio           without SWEETAUDIO: VirtualAudio HAL plug-in disabled (it crashes
+                  mediaserverd when there is no sound device); with it:
+                  SweetAudio.driver installed and VirtualAudio left on
   MediaToolbox    StartRecorderServer=false (camera filter prewarm calls a
                   NULL OpenGL function without a GPU -> mediaserverd crash loop)
   SpringBoard     BKNoWatchdogs (one slow CPU path, no scene-create watchdog
@@ -107,10 +112,29 @@ def activation(root):
     print('data ark', d)
 
 
-def audio(root):
+def sweet_audio(root, binary):
+    hal = os.path.join(root, 'Library/Audio/Plug-Ins/HAL')
+    off = os.path.join(root, 'Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin')
+    if os.path.exists(off):
+        shutil.move(off, hal)
+        print('VirtualAudio.plugin enabled')
+    d = os.path.join(root, 'System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver')
+    os.makedirs(d, exist_ok=True)
+    plist = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ios/SweetAudio.plist')
+    for src, name, mode in ((binary, 'SweetAudio', 0o755), (plist, 'Info.plist', 0o644)):
+        dst = os.path.join(d, name)
+        shutil.copyfile(src, dst)
+        os.chown(dst, 0, 0)
+        os.chmod(dst, mode)
+    print('SweetAudio.driver installed')
+
+
+def audio(root, binary=None):
     src = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin')
     dst_dir = os.path.join(root, 'Library/Audio/Plug-Ins/HAL.disabled')
-    if os.path.exists(src):
+    if binary:
+        sweet_audio(root, binary)
+    elif os.path.exists(src):
         os.makedirs(dst_dir, exist_ok=True)
         shutil.move(src, dst_dir)
         print('VirtualAudio.plugin disabled')
@@ -123,13 +147,16 @@ def audio(root):
 
 
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+    if len(sys.argv) not in (2, 3) or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = sys.argv[1]
+    binary = sys.argv[2] if len(sys.argv) == 3 else None
+    if binary and not os.path.isfile(binary):
+        sys.exit('no such file: ' + binary)
     launchd(root)
     containers(root)
     activation(root)
-    audio(root)
+    audio(root, binary)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
