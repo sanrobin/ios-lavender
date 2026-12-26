@@ -1,0 +1,269 @@
+lavender: programs' sound can go to the earpiece
+
+ADSP command "route 1" / "route 0": the player's stream to INT0_MI2S_RX (mono)
+with the earpiece's path held on, or to the speaker as before. Codec reads that
+fail are tried again.
+
+--- a/bsd/dev/lavender_wled.c
++++ b/bsd/dev/lavender_wled.c
+@@ -339,7 +339,15 @@
+ lavender_codec_read(unsigned addr, uint8_t *out)
+ {
+ 	unsigned p = (addr >> 8) - 0xf0;
+-	return !codec_ok || p > 1 ? -1 : wl_read(&wl_codec[p], addr, out);
++	if (!codec_ok || p > 1) {
++		return -1;
++	}
++	int e = wl_read(&wl_codec[p], addr, out);
++	for (unsigned t = 0; e == EIO && t < 3; t++) {          /* 0330: as for writes: one now and then fails */
++		delay(10);
++		e = wl_read(&wl_codec[p], addr, out);
++	}
++	return e;
+ }
+ 
+ /* mask 0xff: a plain write (the reset registers must directly follow their unlock) */
+@@ -352,7 +360,7 @@
+ 		return -1;
+ 	}
+ 	if (mask != 0xff) {
+-		int e = wl_read(&wl_codec[p], addr, &v);
++		int e = lavender_codec_read(addr, &v);
+ 		if (e) {
+ 			return e;
+ 		}
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1468,6 +1468,12 @@
+ static void ear_tick(void);
+ static bool ear_answer(uint32_t token, uint32_t status);
+ static uint32_t ear_step;       /* 0328 */
++/* 0330: programs' sound to the earpiece ("route 1") instead of the speaker */
++#define EAR_PORT        0x102Eu                 /* INT0_MI2S_RX */
++#define EAR_HOLD        20u                     /* the path is on, until ear_hold goes */
++static volatile uint32_t snd_route;
++static bool ear_hold, ear_good;
++static void ear_go(uint32_t step);
+ static bool snd_quiet;          /* no line per packet while playing */
+ static bool mic_quiet;          /* 0320: nor while recording */
+ static void sa_answer(uint32_t token, uint32_t status);
+@@ -3011,7 +3017,7 @@
+ 	volatile uint32_t want, gen;
+ 	volatile uint64_t t0;
+ 	uint32_t seen, step, fails, smmu, handle, copp, status;
+-	bool rsp, mapped, up, stream, dev;
++	bool rsp, mapped, up, stream, dev, ear, ear_asked;
+ 	uint64_t until, idle, base, next, tpb;  /* tpb: ticks per buffer */
+ 	uint32_t sent, done, bad, late, skipped;
+ } sa;
+@@ -3178,7 +3184,7 @@
+ static unsigned
+ sa_ms(unsigned t)
+ {
+-	if (ear_step != 0) {
++	if (ear_step != 0 && ear_step != EAR_HOLD) {
+ 		return 2;
+ 	}
+ 	if ((mic.step != 0 && mic.step != MIC_REC) || (mic.step == 0 && (mic.want || mic_cmd) && mic.fails == 0)) {
+@@ -3246,7 +3252,7 @@
+ static void
+ sa_go(uint32_t step)
+ {
+-	uint32_t port = AFE_PORT_PRI_MI2S_RX, token = 3000 + step;
++	uint32_t port = sa.ear ? EAR_PORT : AFE_PORT_PRI_MI2S_RX, token = 3000 + step;
+ 	sa.step = step;
+ 	sa.rsp = false;
+ 	sa.status = 0;
+@@ -3272,8 +3278,9 @@
+ 		break;
+ 	}
+ 	case 6: {       /* ADM_CMD_DEVICE_OPEN_V5: playback, port, null topology, stereo 16 bit 48 kHz */
+-		uint32_t m[7] = { 1u << 16, AFE_PORT_PRI_MI2S_RX | (0xffffu << 16), 0x00010312, 2 | (16u << 16), 48000, 0x0201, 0 };
+-		snd_cmd(8, 0x00010326u, AFE_PORT_PRI_MI2S_RX, AFE_PORT_PRI_MI2S_RX, token, m, sizeof(m));
++		uint32_t m[7] = { 1u << 16, port | (0xffffu << 16), 0x00010312, (sa.ear ? 1 : 2) | (16u << 16), 48000,
++			          sa.ear ? 3 : 0x0201, 0 };                     /* the earpiece: mono, front centre */
++		snd_cmd(8, 0x00010326u, (uint16_t)port, (uint16_t)port, token, m, sizeof(m));
+ 		break;
+ 	}
+ 	case 7: {       /* ADM_CMD_MATRIX_MAP_ROUTINGS_V5: session 1 -> this copp */
+@@ -3295,8 +3302,10 @@
+ 		sa.sent = sa.done = sa.bad = sa.late = sa.skipped = 0;
+ 		sa.seen = sa.gen - 1;
+ 		sa.idle = 0;
+-		amp_init();
+-		amp_enable(true);
++		if (!sa.ear) {
++			amp_init();
++			amp_enable(true);
++		}
+ 		snd_quiet = true;
+ 		break;
+ 	case 11:
+@@ -3312,7 +3321,7 @@
+ 		break;
+ 	case 12:
+ 		if (sa.dev) {
+-			snd_cmd(8, 0x00010327u, AFE_PORT_PRI_MI2S_RX, (uint16_t)sa.copp, token, NULL, 0);
++			snd_cmd(8, 0x00010327u, (uint16_t)port, (uint16_t)sa.copp, token, NULL, 0);
+ 		} else {
+ 			sa.rsp = true;
+ 		}
+@@ -3325,10 +3334,16 @@
+ 		}
+ 		break;
+ 	case 14:
+-		afe_clock(token, 0);
++		if (sa.ear) {
++			sa.rsp = true;
++		} else {
++			afe_clock(token, 0);
++		}
+ 		break;
+ 	default:
+ 		sa.step = 0;
++		sa.ear = false;
++		ear_hold = false;
+ 		break;
+ 	}
+ }
+@@ -3358,6 +3373,11 @@
+ 		                            "open device", "route", "format", "run", "play", "close stream", "close device",
+ 		                            "port stop", "clock off" };
+ 	if (sa.step == 0) {
++		if (ear_step == EAR_HOLD && (!sa.want || sa.fails >= 3 || snd_route == 0)) {
++			ear_hold = false;               /* 0330: on, but nobody needs it any more */
++			sa.ear_asked = false;
++			return;
++		}
+ 		if (!sa.want || !afe_go || sa.va == 0 || sa.fails >= 3) {
+ 			return;
+ 		}
+@@ -3365,13 +3385,35 @@
+ 			sa.fails = 3;
+ 			return;
+ 		}
++		if (snd_route != 0) {                   /* 0330: the earpiece's path first, then the stream */
++			if (ear_step == EAR_HOLD) {
++				sa.ear_asked = false;
++				sa.ear = true;
++				sa_go(sa.mapped ? 5 : 4);
++			} else if (ear_step == 0 && sa.ear_asked) {
++				printf("SWEET SND: the earpiece's path did not come up\n");
++				sa.ear_asked = false;
++				sa.fails = 3;
++			} else if (ear_step == 0 && mic.step == 0) {
++				sa.ear_asked = true;
++				ear_hold = true;
++				ear_good = true;
++				ear_go(1);
++			}
++			return;
++		}
++		sa.ear_asked = false;
+ 		sa_go(1);
+ 		return;
+ 	}
+ 	if (sa.step == SA_PLAY) {
+ 		sa_pump();
+-		if (amp_level != amp_level_set) {
++		if (!sa.ear && amp_level != amp_level_set) {
+ 			amp_apply_level();
++		}
++		if (sa.ear != (snd_route != 0)) {       /* 0330: the other output: build it all again */
++			sa_go(11);
++			return;
+ 		}
+ 		if (sa.want) {
+ 			sa.idle = 0;
+@@ -3410,8 +3452,10 @@
+ 		}
+ 		sa_go(s == 3 && sa.mapped ? 5 : s + 1);
+ 		if (sa.step == SA_PLAY) {
+-			printf("SWEET SND: playing\n");
+-			amp_log();
++			printf("SWEET SND: playing%s\n", sa.ear ? " (earpiece)" : "");
++			if (!sa.ear) {
++				amp_log();
++			}
+ 		}
+ 		return;
+ 	}
+@@ -3900,14 +3944,13 @@
+  * one of the two at a time. Amplifier gain: the lowest, +1.5 dB.
+  */
+ #define EAR_CMD         3200u
+-#define EAR_PORT        0x102Eu                 /* INT0_MI2S_RX */
+ #define EAR_IBIT        0x10Fu
+ #define EAR_OFF         10u
+ static struct {
+ 	volatile bool rsp;
+ 	volatile uint32_t status;
+ 	uint64_t until, wait;
+-	bool ibit, up, analog, ok;
++	bool ibit, up, analog;
+ } ear;
+ static volatile bool ear_cmd;
+ 
+@@ -4108,6 +4151,11 @@
+ 			ear.rsp = true;
+ 		}
+ 		break;
++	case EAR_HOLD:
++		mic_dig_bits(0x54, 1, 0);
++		ear_dump("on");
++		ear.rsp = true;
++		break;
+ 	default:
+ 		ear_step = 0;
+ 		break;
+@@ -4126,9 +4174,15 @@
+ 			return;
+ 		}
+ 		ear_cmd = false;
+-		ear.ok = sa_setup();
+-		if (ear.ok) {
++		ear_good = sa_setup();
++		if (ear_good) {
+ 			ear_go(1);
++		}
++		return;
++	}
++	if (s == EAR_HOLD) {
++		if (!ear_hold) {
++			ear_go(EAR_OFF);
+ 		}
+ 		return;
+ 	}
+@@ -4138,7 +4192,7 @@
+ 	bool ok = ear.rsp && ear.status == 0;
+ 	if (!ok) {
+ 		printf("SWEET EAR: %s: %s status 0x%x\n", what[s], ear.rsp ? "answered," : "NO ANSWER,", ear.status);
+-		ear.ok = false;
++		ear_good = false;
+ 	}
+ 	switch (s) {
+ 	case 1: mic.mclk = ok; break;
+@@ -4148,11 +4202,11 @@
+ 	case 13: ear.ibit = false; break;
+ 	case 15:
+ 		mic.mclk = false;
+-		printf("SWEET EAR: done, %s\n", ear.ok ? "every step ok" : "with errors");
++		printf("SWEET EAR: done, %s\n", ear_good ? "every step ok" : "with errors");
+ 		break;
+ 	default: break;
+ 	}
+-	ear_go(!ok && s < EAR_OFF ? EAR_OFF : s + 1);
++	ear_go(!ok && s < EAR_OFF ? EAR_OFF : s == 8 && ear_hold ? EAR_HOLD : s + 1);
+ }
+ 
+ static void
+@@ -4574,6 +4628,9 @@
+ 		mic.fails = 0;
+ 		mic_cmd = c[5] == 'n';
+ 		snprintf(out, n, "ok");
++	} else if (strcmp(c, "route 0") == 0 || strcmp(c, "route 1") == 0) {     /* 0330 */
++		snd_route = c[6] == '1';
++		snprintf(out, n, "programs' sound: %s", snd_route ? "earpiece" : "speaker");
+ 	} else if (strcmp(c, "ear") == 0) {             /* 0328: 2 s of tone from the earpiece */
+ 		if (ear_step != 0 || mic.step != 0) {
+ 			snprintf(out, n, "busy");
