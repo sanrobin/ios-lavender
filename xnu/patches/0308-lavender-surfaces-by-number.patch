@@ -1,0 +1,193 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0308: surfaces by number only for who has them
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -24,6 +24,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include "SweetSurface.h"     /* 0280: kHakiosSurface */
++bool sweet_surface_task_has(task_t task, uint32_t id);  /* 0308 */
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+@@ -118,6 +119,8 @@
+ 	IOLock   *fLock;
+ 	uint32_t  fQueues;
+ 	char      fName[32];
++	task_t   fTask;
++	bool     fRoot;                         /* 0308 */
+ 	struct sweet_gpu_as *fSpace;            /* 0302: what its GPU work may reach; NULL: physical addresses (window server) */
+ 	uint32_t  fLast;                        /* its last submission */
+ 
+@@ -212,6 +215,8 @@
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+ 		return false;
+ 	}
++	fTask = owningTask;
++	fRoot = root;
+ 	fBos = IONew(Bo, HG_MAX_BOS);
+ 	fLock = IOLockAlloc();
+ 	if (fBos == NULL || fLock == NULL) {
+@@ -330,6 +335,12 @@
+ 	SweetSurface *s = a->surface ? sweet_surface_copy(a->surface) : NULL;
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
++	}
++	if (fSpace != NULL && !fRoot && !sweet_surface_task_has(fTask, a->surface)) {
++		/* 0308: a number is not enough: made by this program, or sent to it */
++		IOLog("SWEET HGPU: %s asks for surface %u, not its own: refused\n", fName, a->surface);
++		s->release();
++		return kIOReturnNotPermitted;
+ 	}
+ 	IOMemoryDescriptor *md = s->memory;
+ 	uint64_t len = md ? md->getLength() : 0, pa = 0;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -666,7 +666,11 @@
+ 	IOLock  *fLock;
+ 	OSArray *fRefs;
+ 	OSArray *fZombies;      /* released views whose state page is still mapped, oldest first */
+-
++	IOSurfaceRootUserClient *fNext;         /* 0308: all clients, sweet_surf_clients */
++	bool     fListed;
++	bool     fRoot;
++
++	IOReturn mayUse(SweetSurface *s);
+ 	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index, bool detached = false);
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
+@@ -676,6 +680,7 @@
+ 	IOReturn bulkAttachments(IOExternalMethodArguments *args);
+ 
+ public:
++	static bool taskHas(task_t task, uint32_t id);
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -693,6 +698,11 @@
+ 
+ OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
+ 
++/* 0308: taken before a client's fLock, never after */
++static LCK_GRP_DECLARE(sweet_surf_clients_grp, "sweet_surf_clients");
++static LCK_MTX_DECLARE(sweet_surf_clients_mtx, &sweet_surf_clients_grp);
++static IOSurfaceRootUserClient *sweet_surf_clients;
++
+ static uint64_t sweet_surf_logged;      /* selectors / traps already logged (< 64) */
+ 
+ static void
+@@ -718,12 +728,86 @@
+ 	fLock = IOLockAlloc();
+ 	fRefs = OSArray::withCapacity(16);
+ 	fZombies = OSArray::withCapacity(16);
+-	return fLock != NULL && fRefs != NULL;
++	fRoot = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
++	if (fLock == NULL || fRefs == NULL) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_surf_clients_mtx);
++	fNext = sweet_surf_clients;
++	sweet_surf_clients = this;
++	fListed = true;
++	lck_mtx_unlock(&sweet_surf_clients_mtx);
++	return true;
++}
++
++/*
++ * 0308: has TASK a view of surface ID: made it, or was sent it (a port)?
++ * Surfaces are numbered from 1 up, so a number alone must not be enough.
++ */
++bool
++IOSurfaceRootUserClient::taskHas(task_t task, uint32_t id)
++{
++	bool has = false;
++	lck_mtx_lock(&sweet_surf_clients_mtx);
++	for (IOSurfaceRootUserClient *c = sweet_surf_clients; c != NULL && !has; c = c->fNext) {
++		if (c->fTask == task) {
++			IOLockLock(c->fLock);
++			has = c->findRef(id, NULL) != NULL || c->findRef(id, NULL, true) != NULL;
++			IOLockUnlock(c->fLock);
++		}
++	}
++	lck_mtx_unlock(&sweet_surf_clients_mtx);
++	return has;
++}
++
++bool
++sweet_surface_task_has(task_t task, uint32_t id)
++{
++	return IOSurfaceRootUserClient::taskHas(task, id);
++}
++
++/*
++ * A lookup by number, or a port made from one. Real iOS allows a foreign
++ * surface only when it was made global. For now only logged, to see who
++ * does it; boot-arg sweetsurfstrict=1 refuses it (not to root).
++ */
++IOReturn
++IOSurfaceRootUserClient::mayUse(SweetSurface *s)
++{
++	static int strict = -1;
++	static uint32_t logged;
++	if (fRoot || taskHas(fTask, s->id)) {
++		return kIOReturnSuccess;
++	}
++	if (strict < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("sweetsurfstrict", &v, sizeof(v));
++		strict = v == 1;
++	}
++	if (logged < 60) {
++		logged++;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET SURF: %s asks for surface %u (%ux%u) by number, never sent to it%s\n",
++		    name, s->id, s->width, s->height, strict ? ": refused" : "");
++	}
++	return strict ? kIOReturnNotPermitted : kIOReturnSuccess;
+ }
+ 
+ void
+ IOSurfaceRootUserClient::free()
+ {
++	if (fListed) {
++		lck_mtx_lock(&sweet_surf_clients_mtx);
++		for (IOSurfaceRootUserClient **p = &sweet_surf_clients; *p != NULL; p = &(*p)->fNext) {
++			if (*p == this) {
++				*p = fNext;
++				break;
++			}
++		}
++		lck_mtx_unlock(&sweet_surf_clients_mtx);
++		fListed = false;
++	}
+ 	OSSafeReleaseNULL(fRefs);
+ 	OSSafeReleaseNULL(fZombies);
+ 	if (fLock != NULL) {
+@@ -1487,7 +1571,10 @@
+ 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+ 		IOReturn ret = kIOReturnNotFound;
+ 		if (s != NULL) {
+-			ret = sweet_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
++			ret = mayUse(s);
++			if (ret == kIOReturnSuccess) {
++				ret = sweet_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
++			}
+ 			s->release();
+ 		}
+ 		sweet_surf_log_once("sel", selector);
+@@ -1509,6 +1596,11 @@
+ 		if (s == NULL || args->scalarOutputCount < 1) {
+ 			OSSafeReleaseNULL(s);
+ 			return kIOReturnNotFound;
++		}
++		IOReturn may = mayUse(s);
++		if (may != kIOReturnSuccess) {
++			s->release();
++			return may;
+ 		}
+ 		args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
+ 		args->scalarOutputCount = 1;
