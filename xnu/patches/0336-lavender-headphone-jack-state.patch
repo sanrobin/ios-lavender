@@ -1,0 +1,218 @@
+lavender: the headphone jack's state for the sound plug-in
+
+The plug is watched from the start (0xf159 bit 4); user client type 2 waits
+for a change.
+
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1475,7 +1475,8 @@
+ static bool ear_hold, ear_good;
+ static bool ear_hp;             /* 0335: the path goes to the headphone jack, not to the earpiece */
+ static volatile int hp_vol = -30;       /* dB, in the digital codec */
+-static volatile bool jack_on;
++static volatile bool jack_on = true;
++static volatile uint32_t jack_in;       /* 0336: 1 = a plug is in */
+ static void jack_tick(void);
+ /*
+  * 0331: the microphone and the earpiece at the same time. They share the codec's clock, bias and PDM
+@@ -4345,9 +4346,25 @@
+ 
+ /*
+  * 0335: is a plug in the jack? The codec's detector (MBHC) as wcd-mbhc-v2.c sets it up; both switches of
+- * this jack are normally open (DT). It reports the change it is set to look for (0xf147 bit 5: 1 plugged in,
+- * 0 pulled out) in bit 7 of its interrupt status; there is no interrupt here, the status is read instead.
++ * this jack are normally open (DT). 0336: bit 4 of 0xf159 is 1 while the jack is empty (the interrupt status
++ * stays 0 here). A change counts when it is read twice, 50 ms apart.
+  */
++uint32_t sweet_jack_wait(uint32_t last);
++static int jack_chan;
++
++/* for the plug-in: returns when the state is not "last" any more, or after half a minute */
++uint32_t
++sweet_jack_wait(uint32_t last)
++{
++	for (unsigned i = 0; i < 30 && jack_in == last; i++) {
++		int e = tsleep(&jack_chan, PZERO | PCATCH, "sweetjack", hz);
++		if (e != 0 && e != EWOULDBLOCK) {
++			break;
++		}
++	}
++	return jack_in;
++}
++
+ static void
+ jack_tick(void)
+ {
+@@ -4355,16 +4372,13 @@
+ 		{ 0xf046, 0x80, 0x80 }, { 0xf146, 0x30, 0x30 },
+ 		{ 0xf150, 0xf9, 0xf9 }, { 0xf152, 0xfc, 0x68 },
+ 		{ 0xf147, 0xa0, 0xa0 }, { 0xf04a, 0x08, 0x08 },
+-		{ 0xf111, 0x80, 0x80 }, { 0xf112, 0x80, 0x80 }, { 0xf114, 0xff, 0x80 }, { 0xf115, 0xff, 0x80 },
+ 	};
+-	static const uint16_t r[7] = { 0xf110, 0xf118, 0xf147, 0xf150, 0xf151, 0xf158, 0xf159 };
+-	static uint8_t was[7];
+-	static uint64_t next, settle;
+-	static uint32_t lines;
++	static uint64_t next;
+ 	static int up;
+-	uint8_t v[7] = { 0 };
++	static uint32_t seen;
++	uint8_t v = 0;
+ 	int e = 0;
+-	if (!jack_on || !mic_steady() || !ear_steady() || mach_absolute_time() < next) {
++	if (!jack_on || !afe_go || !mic_steady() || !ear_steady() || mach_absolute_time() < next) {
+ 		return;
+ 	}
+ 	next = sa_in_ms(50);
+@@ -4374,30 +4388,19 @@
+ 		e = e ? e : EAR_REGS(init);
+ 		up = e ? -1 : 1;
+ 		printf("SWEET JACK: detector set up (%d)\n", e);
+-		settle = sa_in_ms(300);
+-	}
+-	if (up < 0) {
+-		return;
+-	}
+-	for (unsigned i = 0; i < 7; i++) {
+-		e |= lavender_codec_read(r[i], &v[i]);
+-	}
+-	if (e) {
+-		return;
+-	}
+-	if (memcmp(v, was, sizeof(v)) != 0 && lines < 300) {
+-		lines++;
+-		printf("SWEET JACK: now %02x latched %02x det %02x %02x fsm %02x button %02x result %02x\n", v[0], v[1], v[2], v[3], v[4],
+-		    v[5], v[6]);
+-		memcpy(was, v, sizeof(v));
+-	}
+-	if ((v[1] & 0x80) != 0 && mach_absolute_time() >= settle) {
+-		bool in = (v[2] & 0x20) != 0;
++		next = sa_in_ms(300);
++		return;
++	}
++	if (up < 0 || lavender_codec_read(0xf159, &v) != 0) {
++		return;
++	}
++	uint32_t in = (v & 0x10) == 0;
++	if (in == seen && in != jack_in) {
++		jack_in = in;
+ 		printf("SWEET JACK: %s\n", in ? "plugged in" : "pulled out");
+-		(void)lavender_codec_bits(0xf147, 0x20, in ? 0 : 0x20);
+-		(void)lavender_codec_bits(0xf114, 0xff, 0x80);
+-		settle = sa_in_ms(300);
+-	}
++		wakeup(&jack_chan);
++	}
++	seen = in;
+ }
+ 
+ static void
+@@ -4823,8 +4826,7 @@
+ 		snd_route = (uint32_t)(c[6] - '0');
+ 		snprintf(out, n, "programs' sound: %s", snd_route == 2 ? "headphones" : snd_route ? "earpiece" : "speaker");
+ 	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
+-		jack_on = true;
+-		snprintf(out, n, "watching the headphone jack");
++		snprintf(out, n, "headphone jack: %s", jack_in ? "plugged in" : "empty");
+ 	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
+ 		hp_vol = -((c[6] - '0') * 10 + c[7] - '0');
+ 		snprintf(out, n, "headphones: %d dB from the next start on", hp_vol);
+--- a/iokit/Kernel/arm/SweetAudio.cpp
++++ b/iokit/Kernel/arm/SweetAudio.cpp
+@@ -5,6 +5,8 @@
+  * frames (48 kHz, 16 bit, stereo), see bsd/dev/sweet_usb.c. One client at a time.
+  * 0320: a client of type 1 is the microphone: 0 start -> {time of frame 0, ticks per second},
+  * 1 stop, memory 0 the ring of 16384 frames (48 kHz, 16 bit, mono), read only.
++ * 0336: type 2 is the headphone jack: 0 takes the state known (uint32, 1 = plugged in), returns when it
++ * has changed, or after half a minute, with the state now.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <IOKit/IOService.h>
+@@ -26,11 +28,12 @@
+ int sweet_mic_attach(vm_offset_t va, uint64_t pa, uint32_t size);
+ uint64_t sweet_mic_start(void);
+ void sweet_mic_stop(void);
++uint32_t sweet_jack_wait(uint32_t last);
+ }
+ 
+ static IOBufferMemoryDescriptor *saRing;
+ static IOBufferMemoryDescriptor *micRing;
+-static volatile SInt32 saClients[2];
++static volatile SInt32 saClients[3];
+ 
+ class SweetAudio : public IOService {
+ 	OSDeclareDefaultStructors(SweetAudio);
+@@ -42,7 +45,7 @@
+ 	char fName[32];
+ 	bool fCounted;
+ 	bool fRuns;
+-	UInt32 fMic;
++	UInt32 fMic, fKind;                     /* fKind: 0 output, 1 microphone, 2 jack */
+ 	void leave(void);
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -59,6 +62,7 @@
+ {
+ 	proc_selfname(fName, sizeof(fName));
+ 	fMic = type == 1;
++	fKind = type <= 2 ? type : 0;
+ 	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+ 	if (!root && strncmp(fName, "mediaserverd", sizeof(fName)) != 0) {
+ 		IOLog("SWEET SND: %s: refused\n", fName);
+@@ -67,13 +71,13 @@
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+ 		return false;
+ 	}
+-	if (OSIncrementAtomic(&saClients[fMic]) != 0) {
+-		OSDecrementAtomic(&saClients[fMic]);
+-		IOLog("SWEET SND: %s: refused, the %s is in use\n", fName, fMic ? "microphone" : "sound output");
++	if (OSIncrementAtomic(&saClients[fKind]) != 0) {
++		OSDecrementAtomic(&saClients[fKind]);
++		IOLog("SWEET SND: %s: refused, the %s is in use\n", fName, fKind == 2 ? "headphone jack" : fMic ? "microphone" : "sound output");
+ 		return false;
+ 	}
+ 	fCounted = true;
+-	IOLog("SWEET SND: %s opens the %s\n", fName, fMic ? "microphone" : "sound output");
++	IOLog("SWEET SND: %s opens the %s\n", fName, fKind == 2 ? "headphone jack" : fMic ? "microphone" : "sound output");
+ 	return true;
+ }
+ 
+@@ -86,8 +90,8 @@
+ 	}
+ 	if (fCounted) {
+ 		fCounted = false;
+-		OSDecrementAtomic(&saClients[fMic]);
+-		IOLog("SWEET SND: %s closes the %s\n", fName, fMic ? "microphone" : "sound output");
++		OSDecrementAtomic(&saClients[fKind]);
++		IOLog("SWEET SND: %s closes the %s\n", fName, fKind == 2 ? "headphone jack" : fMic ? "microphone" : "sound output");
+ 	}
+ }
+ 
+@@ -110,7 +114,7 @@
+ SweetAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+ {
+ 	IOBufferMemoryDescriptor *ring = fMic ? micRing : saRing;
+-	if (type != 0 || ring == NULL) {
++	if (type != 0 || ring == NULL || fKind == 2) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	ring->retain();
+@@ -123,6 +127,18 @@
+ SweetAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
+ {
++	if (fKind == 2) {
++		uint32_t st;
++		if (selector != 0 || args->structureInput == NULL || args->structureInputSize != sizeof(st) ||
++		    args->structureOutput == NULL || args->structureOutputSize < sizeof(st)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(&st, args->structureInput, sizeof(st));
++		st = sweet_jack_wait(st);
++		memcpy(args->structureOutput, &st, sizeof(st));
++		args->structureOutputSize = sizeof(st);
++		return kIOReturnSuccess;
++	}
+ 	switch (selector) {
+ 	case 0: {
+ 		if (args->structureOutput == NULL || args->structureOutputSize < 16) {
