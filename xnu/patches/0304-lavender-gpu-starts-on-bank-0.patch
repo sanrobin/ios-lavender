@@ -1,0 +1,39 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0304: the GPU starts on SMMU bank 0
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1932,12 +1932,17 @@
+ 		printf("SWEET GPU: confined work: step 1, idle\n");
+ 	}
+ 	if (as_step < 2 && upto >= 2) {
+-		/* streams through bank 0, whose registers the CP sees; SCTLR.M = 0 so far: as before */
+-		wr(smmu, 0x1800, 1);
+-		wr(smmu, 0x1000, 1u << 16);
+-		wr(smmu, 0xc00, 0);
+-		wr(smmu, 0xc04, 0);
+-		IODelay(10);
++		/*
++		 * Streams through bank 0, whose registers the CP sees. 0304: only
++		 * checked here. Moving them from bank 4 with the GPU in use stopped
++		 * the phone (boot 399, "gpu as 2"), so gpu_autostart() routes them
++		 * to bank 0 before the GPU runs anything (SCTLR.M = 0: addresses
++		 * pass through, as with bank 4).
++		 */
++		if (rd(smmu, 0xc00) != 0 || rd(smmu, 0xc04) != 0) {
++			printf("SWEET GPU: confined work: not on bank 0 (S2CR0 %08x S2CR1 %08x)\n", rd(smmu, 0xc00), rd(smmu, 0xc04));
++			return ENXIO;
++		}
+ 		as_step = 2;
+ 		printf("SWEET GPU: confined work: step 2, bank 0: S2CR0 %08x\n", rd(smmu, 0xc00));
+ 	}
+@@ -2373,7 +2378,7 @@
+ static void
+ gpu_autostart(void)
+ {
+-	static const char *const steps[] = { "gpu alloc", "gpu viacb 4", "gpu hw", "gpu cp", "gpu zap", "gpu unsecure", "gpu scratch" };
++	static const char *const steps[] = { "gpu alloc", "gpu viacb 0", "gpu hw", "gpu cp", "gpu zap", "gpu unsecure", "gpu scratch" };
+ 	char out[300];
+ 	for (int i = 0; i < 4; i++) {
+ 		int e = gpu_fw_file(i, 0);
