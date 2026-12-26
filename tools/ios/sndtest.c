@@ -2,7 +2,8 @@
  * sweet-gputest's sound commands. "aud": install SweetAudio.driver from /private/var/sweet-SweetAudio
  * and its .plist, restart mediaserverd. "hal": this process loads the plug-ins itself and plays a
  * melody of 4 s on the default output, without the audio server. "snd": the same through an
- * AudioQueue, as any program plays sound.
+ * AudioQueue, as any program plays sound. "mic": the kernel's microphone ring records that melody
+ * from the speaker; its notes must be in the recording. Only levels are logged, nothing is kept.
  */
 #include "sgpu.h"
 extern void *dlopen(const char *, int);
@@ -153,4 +154,106 @@ sound_test(struct sg_device *d)
 	snprintf(t, sizeof(t), "mtldev: sound: %u buffers filled in 5.5 s (56 or so expected): %s", calls, calls > 45 ? "PASS" : "FAIL");
 	sg_log(d, t);
 	dispose(q, 1);
+}
+
+/* ---- the microphone, straight from the kernel (mediaserverd must not be recording) ---- */
+extern uint32_t mach_task_self_;
+extern void *IOServiceMatching(const char *);
+extern uint32_t IOServiceGetMatchingService(uint32_t, void *);
+extern int IOServiceOpen(uint32_t, uint32_t, uint32_t, uint32_t *);
+extern int IOServiceClose(uint32_t);
+extern int IOConnectCallStructMethod(uint32_t, uint32_t, const void *, unsigned long, void *, unsigned long *);
+extern int IOConnectMapMemory64(uint32_t, uint32_t, uint32_t, uint64_t *, uint64_t *, uint32_t);
+extern uint64_t mach_absolute_time(void);
+
+#define SEG 12000u                      /* 0.25 s */
+#define SEGS 24u
+static int16_t rec[SEG * SEGS];
+
+/* how much of the segment's power is at the note with 2 cos(w) = c, in percent */
+static uint32_t
+share(const int16_t *p, double c)
+{
+	double a = 0, b = 0, e = 0;
+	for (uint32_t i = 0; i < SEG; i++) {
+		double x = p[i], t = x + c * a - b;
+		b = a;
+		a = t;
+		e += x * x;
+	}
+	double w = (a * a + b * b - c * a * b) * 2 / SEG;
+	return e > 0 ? (uint32_t)(100 * w / e) : 0;
+}
+
+void
+mic_test(struct sg_device *d)
+{
+	static const double note[3] = { 1.99531050643175, 1.98947754395941, 1.98674553120079 };
+	char t[200];
+	uint32_t s = IOServiceGetMatchingService(0, IOServiceMatching("SweetAudio")), c = 0;
+	uint64_t a = 0, z = 0, st[2] = { 0, 0 };
+	unsigned long n = sizeof(st);
+	int r = s ? IOServiceOpen(s, mach_task_self_, 1, &c) : -1;
+	r = r ? r : IOConnectMapMemory64(c, 0, mach_task_self_, &a, &z, 1);
+	int r2 = r ? r : IOConnectCallStructMethod(c, 0, 0, 0, st, &n);
+	snprintf(t, sizeof(t), "mtldev: mic: open %#x, start %#x, ring %u bytes", r, r2, (uint32_t)z);
+	sg_log(d, t);
+	if (r2 || z < 32768) {
+		sg_log(d, "mtldev: mic: FAIL");
+		return;
+	}
+	const int16_t *ring = (const int16_t *)a;
+	void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 2);
+	int (*newq)(const Fmt *, void *, void *, void *, void *, uint32_t, void **) = at ? dlsym(at, "AudioQueueNewOutput") : 0;
+	int (*alloc)(void *, uint32_t, QBuf **) = at ? dlsym(at, "AudioQueueAllocateBuffer") : 0;
+	int (*start)(void *, const void *) = at ? dlsym(at, "AudioQueueStart") : 0;
+	int (*dispose)(void *, uint8_t) = at ? dlsym(at, "AudioQueueDispose") : 0;
+	enqueue = at ? dlsym(at, "AudioQueueEnqueueBuffer") : 0;
+	Fmt f = { 48000, 'lpcm', 4 | 8, 4, 1, 4, 2, 16, 0 };
+	void *q = 0;
+	r = newq ? newq(&f, fill, 0, 0, 0, 0, &q) : -1;
+	for (int i = 0; i < 3 && r == 0; i++) {
+		QBuf *b = 0;
+		if ((r = alloc(q, 19200, &b)) == 0) {
+			fill(0, q, b);
+		}
+	}
+	uint64_t f0 = (mach_absolute_time() - st[0]) * 48000 / st[1];
+	r = r ? r : start(q, 0);
+	uint32_t got = 0;
+	while (got < SEG * SEGS) {
+		usleep(50000);
+		uint64_t have = (mach_absolute_time() - st[0]) * 48000 / st[1] - 1536;
+		for (; got < SEG * SEGS && f0 + got < have; got++) {
+			rec[got] = ring[(f0 + got) % 16384];
+		}
+	}
+	if (q) {
+		dispose(q, 1);
+	}
+	IOConnectCallStructMethod(c, 1, 0, 0, 0, 0);
+	IOServiceClose(c);
+	uint32_t heard[3] = { 0, 0, 0 };
+	for (uint32_t g = 0; g < SEGS; g++) {
+		const int16_t *p = rec + g * SEG;
+		int lo = 0, hi = 0, dc = 0;
+		uint64_t e = 0;
+		for (uint32_t i = 0; i < SEG; i++) {
+			lo = p[i] < lo ? p[i] : lo;
+			hi = p[i] > hi ? p[i] : hi;
+			dc += p[i];
+			e += (uint64_t)((int64_t)p[i] * p[i]);
+		}
+		uint32_t w[3];
+		for (int k = 0; k < 3; k++) {
+			w[k] = share(p, note[k]);
+			heard[k] += w[k] >= 30;
+		}
+		snprintf(t, sizeof(t), "mtldev: mic: %u.%02u s: %d to %d, mean %d, power %llu; 523 Hz %u%%, 784 Hz %u%%, 880 Hz %u%%", g / 4,
+		    g % 4 * 25, lo, hi, dc / (int)SEG, (unsigned long long)(e / SEG), w[0], w[1], w[2]);
+		sg_log(d, t);
+	}
+	snprintf(t, sizeof(t), "mtldev: mic: play %d; quarter seconds with each note: %u %u %u (up to 4, 8, 4): %s", r, heard[0], heard[1],
+	    heard[2], heard[0] >= 2 && heard[1] >= 4 && heard[2] >= 2 ? "PASS" : "FAIL");
+	sg_log(d, t);
 }

@@ -67,7 +67,7 @@ extern int posix_spawn(int *, const char *, const void *, const void *, char *co
 extern int waitpid(int, int *, int);
 extern void ls_register_posters(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
-extern void sound_test(struct sg_device *), hal_test(struct sg_device *);          /* sndtest.c */
+extern void sound_test(struct sg_device *), hal_test(struct sg_device *), mic_test(struct sg_device *);          /* sndtest.c */
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -2147,6 +2147,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'h' && gotext[1] == 'a' && gotext[2] == 'l') {
 		(void)sg_open(&d);
 		hal_test(&d);
+		return 0;
+	}
+	if (gotext[0] == 'm' && gotext[1] == 'i' && gotext[2] == 'c') {
+		(void)sg_open(&d);
+		mic_test(&d);
 		return 0;
 	}
 	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {

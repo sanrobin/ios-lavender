@@ -3,6 +3,8 @@
  * plug-in in the public AudioServerPlugIn format: one output device with one stream, 48 kHz
  * stereo. The server mixes in 32 bit float; the plug-in writes 16 bit into the ring the kernel
  * shares (xnu iokit/Kernel/arm/SweetAudio.cpp, kernel 0317), and the kernel feeds the ADSP.
+ * The microphone (kernel 0320) is a second, mono ring: opened when somebody reads the device's input
+ * stream, closed a second after the last read or when the device stops.
  * Installed as /System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver by sweet-gputest ("aud").
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -52,11 +54,13 @@ struct Host {
 	void *copyStorage, *writeStorage, *deleteStorage, *requestChange;
 };
 
-enum { kPlugIn = 1, kDevice = 2, kStream = 3, kInput = 4, kMute = 5, kVolume = 6, kSource = 7, kClock = 8, kHawk = 9, kHawkIn = 10, kAmp = 11, kAmpIn = 12 };   /* kInput: silence; VirtualAudio wants a microphone on "Codec" */
+enum { kPlugIn = 1, kDevice = 2, kStream = 3, kInput = 4, kMute = 5, kVolume = 6, kSource = 7, kClock = 8, kHawk = 9, kHawkIn = 10, kAmp = 11, kAmpIn = 12 };   /* VirtualAudio wants the microphone on "Codec" too */
 #define UID     "Codec"                 /* the name VirtualAudio.plugin knows the built-in sound device by */
 #define RATE    48000.0
 #define RING    16384u                  /* frames; also the period of the zero time stamps */
 #define LATENCY 3072u                   /* kernel: a buffer of 512, 4 silent ones; the rest: ADSP (guess) */
+#define MIC_RING 16384u                 /* frames */
+#define MIC_BACK 1536u                  /* read this far behind: a buffer of 512, the kernel's polling, the ADSP (guess) */
 #define kBadObject      '!obj'
 #define kUnknown        'who?'
 #define kBadSize        '!siz'
@@ -67,6 +71,11 @@ static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static mach_port_t gConn;
 static int16_t *_Atomic gRing;
 static _Atomic int gWriting;
+static pthread_mutex_t gMicLock = PTHREAD_MUTEX_INITIALIZER;
+static const int16_t *_Atomic gMic;
+static _Atomic int gMicReading, gMicRun;
+static _Atomic UInt64 gMicZero, gReadAt;        /* when frame 0 was recorded; the last read */
+static _Atomic UInt32 gMicPeak, gMicFrames, gMicEarly;
 static UInt32 gRunning, gHawkRunning[2];
 static _Atomic UInt64 gHawkZero[2];
 static _Atomic UInt32 gPeak, gFrames;   /* since the start: the loudest sample passed on, and how many */
@@ -141,6 +150,93 @@ disconnect_kernel(void)
 		IOServiceClose(gConn);
 		gConn = 0;
 	}
+}
+
+/* one per run of the device: the microphone is on while its input is being read */
+static void *
+mic_thread(void *arg)
+{
+	int run = (int)(intptr_t)arg;
+	mach_port_t conn = 0;
+	mach_vm_address_t a = 0;
+	UInt64 second = (UInt64)(gTicks * RATE), retry = 0;
+	pthread_mutex_lock(&gMicLock);          /* the previous run's thread is done */
+	while (1) {
+		UInt64 now = mach_absolute_time(), at = gReadAt;
+		int want = gMicRun == run && at && (now < at || now - at < second);
+		if (want && !conn && now >= retry) {
+			UInt64 t[2] = { 0, 0 };
+			size_t n = sizeof(t);
+			mach_vm_size_t z = 0;
+			io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching("SweetAudio"));
+			kern_return_t r = s ? IOServiceOpen(s, mach_task_self(), 1, &conn) : -1;
+			if (s) {
+				IOObjectRelease(s);
+			}
+			if (r) {
+				conn = 0;
+			}
+			r = r ? r : IOConnectMapMemory64(conn, 0, mach_task_self(), &a, &z, 1);
+			r = r ? r : z < MIC_RING * 2 ? -1 : IOConnectCallStructMethod(conn, 0, NULL, 0, t, &n);
+			fprintf(stderr, "SWEETMIC on: %#x\n", r);
+			if (r == 0) {
+				gMicZero = t[0];
+				gMicPeak = gMicFrames = gMicEarly = 0;
+				gMic = (const int16_t *)a;
+			} else {
+				retry = mach_absolute_time() + 2 * second;
+				want = 0;
+			}
+		}
+		if (!want && conn) {
+			gMic = NULL;
+			while (gMicReading) {
+				usleep(100);
+			}
+			if (a) {
+				IOConnectUnmapMemory64(conn, 0, mach_task_self(), a);
+				a = 0;
+			}
+			IOServiceClose(conn);
+			conn = 0;
+			fprintf(stderr, "SWEETMIC off: %u frames read, loudest %u, %u too early\n", (unsigned)gMicFrames, (unsigned)gMicPeak,
+			    (unsigned)gMicEarly);
+		}
+		if (gMicRun != run && !conn) {
+			break;
+		}
+		usleep(10000);
+	}
+	pthread_mutex_unlock(&gMicLock);
+	return NULL;
+}
+
+/* the server's input buffer for the device time "at": the one microphone on both channels */
+static void
+mic_read(float *out, UInt32 n, Float64 at)
+{
+	gReadAt = mach_absolute_time();
+	gMicReading++;
+	const int16_t *ring = gMic;
+	double f = ((double)gZero - (double)gMicZero) / gTicks + at - MIC_BACK;
+	double have = ((double)gReadAt - (double)gMicZero) / gTicks - 512;
+	if (ring && n <= MIC_RING / 4 && f >= 0) {
+		UInt64 k0 = (UInt64)(f + 0.5);
+		int peak = 0;
+		gMicEarly += f + n > have;
+		for (UInt32 k = 0; k < n; k++) {
+			int v = ring[(k0 + k) % MIC_RING];
+			out[2 * k] = out[2 * k + 1] = (float)v / 32768.0f;
+			peak = abs(v) > peak ? abs(v) : peak;
+		}
+		gMicFrames += n;
+		if ((UInt32)peak > gMicPeak) {
+			gMicPeak = (UInt32)peak;
+		}
+	} else {
+		memset(out, 0, n * 8);
+	}
+	gMicReading--;
 }
 
 /* ---- IUnknown ---- */
@@ -388,7 +484,7 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		case 'sflt':
 			PUT(UInt32, !hawk);
 		case 'ltnc':
-			PUT(UInt32, input ? 0 : LATENCY);
+			PUT(UInt32, hawk ? 0 : input ? MIC_BACK : LATENCY);
 		case 'saft':
 			PUT(UInt32, input ? 0 : 256);
 		case 'ctrl':
@@ -589,6 +685,11 @@ start_io(void *s, ObjID o, UInt32 c)
 			gPeak = gFrames = 0;
 			gGuard = 1;
 			say("start");
+			pthread_t t;
+			gReadAt = 0;
+			if (pthread_create(&t, NULL, mic_thread, (void *)(intptr_t)++gMicRun) == 0) {
+				pthread_detach(t);
+			}
 		}
 	}
 	if (r == 0) {
@@ -612,6 +713,7 @@ stop_io(void *s, ObjID o, UInt32 c)
 	}
 	pthread_mutex_lock(&gLock);
 	if (gRunning > 0 && --gRunning == 0) {
+		gMicRun++;
 		IOConnectCallStructMethod(gConn, 1, NULL, 0, NULL, NULL);
 		say("stop: %u frames, loudest sample %u of 32767, volume %.1f dB%s, heat guard %.2f", gFrames, gPeak, gDb, gMute ? ", muted" : "", (double)gGuard);
 		disconnect_kernel();
@@ -651,7 +753,11 @@ static OSStatus
 do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo *i, void *buf, void *buf2)
 {
 	if (op == 'read' && buf) {
-		memset(buf, 0, n * 8);
+		if (o == kDevice && i) {
+			mic_read(buf, n, i->in.mSampleTime);
+		} else {
+			memset(buf, 0, n * 8);
+		}
 		return 0;
 	}
 	if (op != 'rite' || !buf || !i || i->out.mSampleTime < 0) {
