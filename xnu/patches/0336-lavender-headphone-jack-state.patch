@@ -15,7 +15,7 @@ for a change.
  static void jack_tick(void);
  /*
   * 0331: the microphone and the earpiece at the same time. They share the codec's clock, bias and PDM
-@@ -4345,9 +4346,25 @@
+@@ -4345,9 +4346,26 @@
  
  /*
   * 0335: is a plug in the jack? The codec's detector (MBHC) as wcd-mbhc-v2.c sets it up; both switches of
@@ -24,6 +24,7 @@ for a change.
 + * this jack are normally open (DT). 0336: bit 4 of 0xf159 is 1 while the jack is empty (the interrupt status
 + * stays 0 here). A change counts when it is read twice, 50 ms apart.
   */
++extern int hz;          /* sys/kernel.h */
 +uint32_t sweet_jack_wait(uint32_t last);
 +static int jack_chan;
 +
@@ -43,7 +44,7 @@ for a change.
  static void
  jack_tick(void)
  {
-@@ -4355,16 +4372,13 @@
+@@ -4355,16 +4373,13 @@
  		{ 0xf046, 0x80, 0x80 }, { 0xf146, 0x30, 0x30 },
  		{ 0xf150, 0xf9, 0xf9 }, { 0xf152, 0xfc, 0x68 },
  		{ 0xf147, 0xa0, 0xa0 }, { 0xf04a, 0x08, 0x08 },
@@ -64,7 +65,7 @@ for a change.
  		return;
  	}
  	next = sa_in_ms(50);
-@@ -4374,30 +4388,19 @@
+@@ -4374,30 +4389,19 @@
  		e = e ? e : EAR_REGS(init);
  		up = e ? -1 : 1;
  		printf("SWEET JACK: detector set up (%d)\n", e);
@@ -107,7 +108,7 @@ for a change.
  }
  
  static void
-@@ -4823,8 +4826,7 @@
+@@ -4823,8 +4827,7 @@
  		snd_route = (uint32_t)(c[6] - '0');
  		snprintf(out, n, "programs' sound: %s", snd_route == 2 ? "headphones" : snd_route ? "earpiece" : "speaker");
  	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
