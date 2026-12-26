@@ -67,7 +67,7 @@ extern int posix_spawn(int *, const char *, const void *, const void *, char *co
 extern int waitpid(int, int *, int);
 extern void ls_register_posters(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
-extern void sound_test(struct sg_device *);          /* sndtest.c */
+extern void sound_test(struct sg_device *), hal_test(struct sg_device *);          /* sndtest.c */
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -1987,6 +1987,24 @@ install_audio(struct sg_device *d)
 	sg_log(d, t);
 }
 
+/* "va1", "va0": Apple's VirtualAudio.plugin (routing, volume, the device programs play on) back in place or away again */
+static void
+virtual_audio(struct sg_device *d, int on)
+{
+	static int pids[2048];
+	char name[64], t[120];
+	const char *in = "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin", *off = "/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin";
+	int r = rename(on ? off : in, on ? in : off), k = -1;
+	int n = proc_listallpids(pids, sizeof(pids));
+	for (int i = 0; r == 0 && i < n && i < 2048; i++) {
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "mediaserverd") == 0) {
+			k = kill(pids[i], 9);
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: VirtualAudio.plugin %s: %d; mediaserverd stopped: %d", on ? "on" : "off", r, k);
+	sg_log(d, t);
+}
+
 static void
 run_child(struct sg_device *d, char *text)
 {
@@ -2088,6 +2106,16 @@ main(int argc, char **argv)
 	if (gotext[0] == 'a' && gotext[1] == 'u' && gotext[2] == 'd') {
 		(void)sg_open(&d);
 		install_audio(&d);
+		return 0;
+	}
+	if (gotext[0] == 'v' && gotext[1] == 'a') {
+		(void)sg_open(&d);
+		virtual_audio(&d, gotext[2] == '1');
+		return 0;
+	}
+	if (gotext[0] == 'h' && gotext[1] == 'a' && gotext[2] == 'l') {
+		(void)sg_open(&d);
+		hal_test(&d);
 		return 0;
 	}
 	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {

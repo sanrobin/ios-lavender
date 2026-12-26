@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 /* COM, as CFPlugInCOM.h has it on the Mac */
 typedef SInt32 HRESULT;
@@ -29,6 +30,8 @@ extern CFMutableDictionaryRef IOServiceMatching(const char *);
 extern io_object_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
 extern kern_return_t IOServiceOpen(io_object_t, task_port_t, uint32_t, io_object_t *);
 extern kern_return_t IOObjectRelease(io_object_t);
+extern kern_return_t IOServiceClose(io_object_t);
+extern kern_return_t IOConnectUnmapMemory64(mach_port_t, uint32_t, task_port_t, mach_vm_address_t);
 extern kern_return_t IOConnectCallStructMethod(mach_port_t, uint32_t, const void *, size_t, void *, size_t *);
 extern kern_return_t IOConnectMapMemory64(mach_port_t, uint32_t, task_port_t, mach_vm_address_t *, mach_vm_size_t *, uint32_t);
 
@@ -49,6 +52,7 @@ struct Host {
 };
 
 enum { kPlugIn = 1, kDevice = 2, kStream = 3 };
+#define UID     "Codec"                 /* the name VirtualAudio.plugin knows the built-in sound device by */
 #define RATE    48000.0
 #define RING    16384u                  /* frames; also the period of the zero time stamps */
 #define LATENCY 3072u                   /* kernel: a buffer of 512, 4 silent ones; the rest: ADSP (guess) */
@@ -60,7 +64,8 @@ enum { kPlugIn = 1, kDevice = 2, kStream = 3 };
 static const Host *gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static mach_port_t gConn;
-static int16_t *gRing;
+static int16_t *_Atomic gRing;
+static _Atomic int gWriting;
 static UInt32 gRunning;
 static _Atomic UInt64 gZero, gSeed;
 static double gTicks;                   /* per frame */
@@ -107,6 +112,24 @@ connect_kernel(void)
 	return 0;
 }
 
+/* with gLock held; the kernel takes one client at a time, so the connection stays open only while playing */
+static void
+disconnect_kernel(void)
+{
+	int16_t *r = gRing;
+	gRing = NULL;
+	if (r) {
+		while (gWriting) {              /* a buffer is being written */
+			usleep(100);
+		}
+		IOConnectUnmapMemory64(gConn, 0, mach_task_self(), (mach_vm_address_t)r);
+	}
+	if (gConn) {
+		IOServiceClose(gConn);
+		gConn = 0;
+	}
+}
+
 /* ---- IUnknown ---- */
 static struct Driver gDriver;
 static struct Driver *gDriverPtr = &gDriver;
@@ -144,8 +167,9 @@ initialize(void *self, const Host *host)
 	gHost = host;
 	pthread_mutex_lock(&gLock);
 	int r = connect_kernel();
-	pthread_mutex_unlock(&gLock);
 	say("plug-in initialized (%#x), %d ticks per frame", r, (int)(gTicks + 0.5));
+	disconnect_kernel();
+	pthread_mutex_unlock(&gLock);
 	return 0;
 }
 static OSStatus create_device(void *s, CFDictionaryRef d, const void *c, ObjID *o) { return 'unop'; }
@@ -205,7 +229,7 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 			return list(&dev, 1, sizeof(dev), room, size, out);
 		case 'uidd': {
 			ObjID r = 0;
-			if (out && qsize == sizeof(CFStringRef) && q && CFEqual(*(CFStringRef *)q, CFSTR("Speaker"))) {
+			if (out && qsize == sizeof(CFStringRef) && q && CFEqual(*(CFStringRef *)q, CFSTR(UID))) {
 				r = kDevice;
 			}
 			PUT(ObjID, r);
@@ -223,7 +247,7 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		case 'lnam':
 			PUTSTR("Speaker");
 		case 'uid ':
-			PUTSTR("Speaker");
+			PUTSTR(UID);
 		case 'muid':
 			PUTSTR("SweetAudio Speaker");
 		case 'tran':
@@ -364,6 +388,7 @@ start_io(void *s, ObjID o, UInt32 c)
 		size_t n = sizeof(a);
 		if (connect_kernel() || IOConnectCallStructMethod(gConn, 0, NULL, 0, a, &n)) {
 			r = 'stop';
+			disconnect_kernel();
 		} else {
 			gZero = a[0];
 			gSeed++;
@@ -387,6 +412,7 @@ stop_io(void *s, ObjID o, UInt32 c)
 	if (gRunning > 0 && --gRunning == 0) {
 		IOConnectCallStructMethod(gConn, 1, NULL, 0, NULL, NULL);
 		say("stop");
+		disconnect_kernel();
 	}
 	pthread_mutex_unlock(&gLock);
 	return 0;
@@ -422,7 +448,13 @@ static OSStatus io_edge(void *s, ObjID o, UInt32 c, UInt32 op, UInt32 n, const C
 static OSStatus
 do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo *i, void *buf, void *buf2)
 {
-	if (op != 'rite' || !buf || !i || !gRing || i->out.mSampleTime < 0) {
+	if (op != 'rite' || !buf || !i || i->out.mSampleTime < 0) {
+		return 0;
+	}
+	gWriting++;
+	int16_t *ring = gRing;
+	if (!ring) {
+		gWriting--;
 		return 0;
 	}
 	const float *f = buf;
@@ -431,12 +463,13 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 		n = RING;
 	}
 	for (UInt32 k = 0; k < n; k++) {
-		int16_t *p = gRing + 2 * ((at + k) % RING);
+		int16_t *p = ring + 2 * ((at + k) % RING);
 		for (int ch = 0; ch < 2; ch++) {
 			float x = f[2 * k + (UInt32)ch] * 32767.0f;
 			p[ch] = x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : x == x ? (int16_t)x : 0;
 		}
 	}
+	gWriting--;
 	return 0;
 }
 
