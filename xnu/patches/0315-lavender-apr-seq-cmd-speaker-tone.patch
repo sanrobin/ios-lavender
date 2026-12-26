@@ -1,0 +1,194 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0315: APR commands are commands, a test tone on the speaker
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2458,7 +2458,12 @@
+ 	m.g[1] = rid;
+ 	m.g[2] = len;                           /* chunk */
+ 	m.g[3] = 0;                             /* left */
+-	m.hdr_field = (1u << 8) | ((20u >> 2) << 4);    /* SEQ_CMD, 20-byte header, version 0 */
++	/*
++	 * 0315: message type 2 = SEQ_CMD. It was 1 = CMD_RSP, a response: the audio services did
++	 * what we asked (seen in their DIAG messages) but never answered, because the firmware's
++	 * end-of-command function replies only when bit 1 of the type is set. AVCS always replies.
++	 */
++	m.hdr_field = (2u << 8) | ((20u >> 2) << 4);    /* SEQ_CMD, 20-byte header, version 0 */
+ 	m.pkt_size = (uint16_t)len;
+ 	m.src_svc = svc;
+ 	m.src_domain = APR_DOMAIN_APPS;
+@@ -2628,6 +2633,85 @@
+ 	return amp_xfer(t, 5, v, 1);
+ }
+ 
++/* 16-bit register write: START w, reg hi, reg lo, value + STOP */
++static int
++amp_write(uint16_t reg, uint8_t v)
++{
++	uint16_t t[4] = { 0x100 | (AMP_I2C_ADDR << 1), 0x200 | (reg >> 8), 0x200 | (reg & 0xff), 0x300 | v };
++	return amp_xfer(t, 4, NULL, 0);
++}
++
++static int
++amp_update(uint16_t reg, uint8_t mask, uint8_t v)
++{
++	uint8_t o = 0;
++	int e = amp_read(reg, &o);
++	return e ? e : amp_write(reg, (uint8_t)((o & ~mask) | (v & mask)));
++}
++
++/*
++ * 0315: MAX98937 as lavender's driver sets it up (max98937_reg_channel_map[0] = mono from both
++ * channels, then max98937_reg_common_map), I2S slave, 16 bit, 48 kHz, 32 bit clocks a frame;
++ * but quieter: digital volume 0x20 (-8 dB, Android 0x38) and speaker gain 1 (Android 5).
++ */
++static void
++amp_init(void)
++{
++	static const uint16_t tab[][2] = {
++		{ 0x0040, 0x01 }, { 0x001e, 0x01 }, { 0x0018, 0x03 }, { 0x001a, 0x03 }, { 0x001c, 0xfc },
++		{ 0x0028, 0x80 }, { 0x0029, 0x01 }, { 0x0011, 0x03 }, { 0x0053, 0x00 }, { 0x0055, 0x00 },
++		{ 0x005e, 0x16 }, { 0x005f, 0x00 }, { 0x0060, 0x0c }, { 0x0061, 0x0c }, { 0x0062, 0x12 },
++		{ 0x0063, 0x00 }, { 0x0064, 0x0c }, { 0x0065, 0x0c }, { 0x0066, 0x0e }, { 0x0067, 0x03 },
++		{ 0x0068, 0x18 }, { 0x0069, 0x18 }, { 0x006a, 0x0a }, { 0x006b, 0x00 }, { 0x006c, 0x80 },
++		{ 0x006d, 0x00 }, { 0x005a, 0x00 }, { 0x005b, 0x00 }, { 0x005c, 0x1f }, { 0x005d, 0x00 },
++		{ 0x0042, 0x07 }, { 0x0014, 0x75 }, { 0x0015, 0x8c }, { 0x0017, 0x55 }, { 0x003e, 0xf7 },
++		{ 0x0023, 0x40 }, { 0x003a, 0x00 }, { 0x001b, 0x00 }, { 0x0019, 0x00 }, { 0x001f, 0x03 },
++		{ 0x001d, 0xff }, { 0x003d, 0x03 }, { 0x0035, 0x00 }, { 0x0036, 0x20 }, { 0x0037, 0x0f },
++		{ 0x003b, 0x11 }, { 0x003c, 0x85 }, { 0x003f, 0x1c }, { 0x0041, 0x40 }, { 0x0043, 0x00 },
++		{ 0x0044, 0xff }, { 0x0016, 0x08 }, { 0x0073, 0x0f }, { 0x0077, 0x01 }, { 0x0052, 0x02 },
++		{ 0x0020, 0x00 }, { 0x0021, 0x00 }, { 0x0022, 0x00 }, { 0x004e, 0x10 }, { 0x0079, 0x45 },
++		{ 0x007a, 0x2b }, { 0x007b, 0x04 },
++	};
++	int bad = 0;
++	for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
++		bad += amp_write(tab[i][0], (uint8_t)tab[i][1]) != 0;
++	}
++	bad += amp_update(0x24, 0x03, 0x00) != 0;     /* master mode: slave */
++	bad += amp_update(0x23, 0xfc, 0x40) != 0;     /* I2S, 16 bit, normal clock edge */
++	bad += amp_update(0x25, 0x0f, 0x02) != 0;     /* 32 bit clocks a frame */
++	bad += amp_update(0x26, 0x0f, 0x08) != 0;     /* 48 kHz */
++	bad += amp_update(0x27, 0xff, 0x88) != 0;     /* speaker and IV ADC 48 kHz */
++	uint8_t vol = 0xff, gain = 0xff;
++	(void)amp_read(0x36, &vol);
++	(void)amp_read(0x3b, &gain);
++	printf("SWEET AMP: set up, %d errors; volume 0x%02x speaker gain 0x%02x\n", bad, vol, gain);
++}
++
++static void
++amp_enable(bool on)
++{
++	int e;
++	if (on) {
++		e = amp_update(0x39, 1, 1);
++		e |= amp_update(0x500, 1, 1);
++	} else {
++		e = amp_update(0x500, 1, 0);
++		e |= amp_update(0x39, 1, 0);
++	}
++	printf("SWEET AMP: %s: %d\n", on ? "on" : "off", e);
++}
++
++static void
++amp_log(void)
++{
++	uint8_t v[12] = { 0 };
++	for (unsigned i = 0; i < 12; i++) {
++		(void)amp_read((uint16_t)(i + 1), &v[i]);
++	}
++	printf("SWEET AMP: regs 1..12: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", v[0], v[1], v[2],
++	    v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
++}
++
+ static void
+ amp_probe(void)
+ {
+@@ -2778,7 +2862,7 @@
+ 	static const char *const what[] = { "", "clock on", "i2s config", "device start", "running",
+ 		                            "device stop", "clock off" };
+ 	uint32_t port = AFE_PORT_PRI_MI2S_RX;
+-	if (!afe_go || afe_step >= 13) {
++	if (!afe_go || afe_step >= 7) {
+ 		return;
+ 	}
+ 	if (afe_step == 0) {
+@@ -2793,6 +2877,9 @@
+ 		return;
+ 	}
+ 	afe_wait++;
++	if (afe_step == 4 && (afe_wait == 10 || afe_wait == 100 || afe_wait == 300)) {
++		amp_log();
++	}
+ 	if (afe_step == 4 ? afe_wait < 500 : afe_step >= 7 ? afe_wait < 200 : (!afe_rsp && afe_wait < 100)) {
+ 		return;
+ 	}
+@@ -2812,50 +2899,34 @@
+ 	case 4:
+ 		printf("SWEET AFE: port 0x1000 started (status 0x%x 0x%x 0x%x): holding 5 s\n", afe_status[0], afe_status[1],
+ 		    afe_status[2]);
++		if (afe_status[0] || afe_status[1] || afe_status[2]) {
++			break;
++		}
++		amp_init();
++		amp_enable(true);
++		amp_log();
++		{
++			/*
++			 * AFE_PORTS_CMD_DTMF_CTL: the AFE's own tone generator, no stream needed:
++			 * 2000 ms, 1336 + 770 Hz (key 5), gain 0x1000, one port.
++			 */
++			uint32_t d[5] = { 2000, 0, 1336 | (770u << 16), 0x1000 | (1u << 16), AFE_PORT_PRI_MI2S_RX };
++			printf("SWEET AFE: tone: 2 s, 1336 + 770 Hz\n");
++			apr_send_svc(APR_SVC_AFE, 0x00010102u, 2004, d, sizeof(d));
++		}
+ 		break;
+ 	case 5:
++		amp_enable(false);
+ 		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, 2005, &port, 4);
+ 		break;
+ 	case 6:
+ 		afe_clock(2006, 0);
+ 		break;
+ 	case 7:
+-		printf("SWEET AFE: done: clock on 0x%x, i2s 0x%x, start 0x%x, stop 0x%x, clock off 0x%x\n", afe_status[0],
+-		    afe_status[1], afe_status[2], afe_status[4], afe_status[5]);
+-		printf("SWEET AFE: glink_ssr open %u acked %u intents %u rx %u; apr_apps2 open %u acked %u intents %u rx %u\n",
+-		    xch[0].ropen, xch[0].acked, xch[0].ri_n, xch[0].rx, xch[1].ropen, xch[1].acked, xch[1].ri_n, xch[1].rx);
+-		apr_route = 1;
+-		afe_clock(2201, 1);             /* over apr_apps2 */
+-		apr_route = -1;
+-		break;
+-	case 8:
+-		apr_route = 1;
+-		apr_send(AVCS_GET_STATE, 2202, NULL, 0);
+-		apr_route = -1;
+-		break;
+-	case 9:
+-		apr_route = 1;
+-		afe_clock(2209, 0);
+-		apr_route = -1;
+-		break;
+-	case 10:
+-		printf("SWEET AFE: apr_apps2 test done (apr_apps2 rx %u); ASM close session 1 stream 1\n", xch[1].rx);
+-		apr_sport = apr_dport = 0x0101;
+-		apr_send_svc(7, 0x00010BCDu, 2301, NULL, 0);
+-		apr_sport = apr_dport = 0;
+-		break;
+-	case 11:
+-		apr_send_svc(8, 0x00010327u, 2302, NULL, 0);    /* ADM_CMD_DEVICE_CLOSE_V5, copp 0 */
+-		break;
+-	case 12:
+-		apr_sport = apr_dport = 0x0101;                 /* ASM close again over apr_apps2 */
+-		apr_route = 1;
+-		apr_send_svc(7, 0x00010BCDu, 2303, NULL, 0);
+-		apr_route = -1;
+-		apr_sport = apr_dport = 0;
++		printf("SWEET AFE: done: clock on 0x%x, i2s 0x%x, start 0x%x, tone 0x%x, stop 0x%x, clock off 0x%x\n", afe_status[0],
++		    afe_status[1], afe_status[2], afe_status[3], afe_status[4], afe_status[5]);
+ 		break;
+ 	default:
+-		printf("SWEET AFE: ASM/ADM close test done\n");
+ 		break;
+ 	}
+ }
