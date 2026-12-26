@@ -70,6 +70,7 @@ static _Atomic int gWriting;
 static UInt32 gRunning, gHawkRunning[2];
 static _Atomic UInt64 gHawkZero[2];
 static _Atomic UInt32 gPeak, gFrames;   /* since the start: the loudest sample passed on, and how many */
+static _Atomic float gGuard;            /* the lowest gain the heat guard used */
 /* Silent companions VirtualAudio looks for on iPhone10,3: "Hawking", a microphone needed beside every speaker route,
  * and "Speaker", the amplifier; without feedback inputs there, speaker protection runs open loop. */
 #define IS_COMP(o) ((o) == kHawk || (o) == kAmp)
@@ -586,6 +587,7 @@ start_io(void *s, ObjID o, UInt32 c)
 			gZero = a[0];
 			gSeed++;
 			gPeak = gFrames = 0;
+			gGuard = 1;
 			say("start");
 		}
 	}
@@ -611,7 +613,7 @@ stop_io(void *s, ObjID o, UInt32 c)
 	pthread_mutex_lock(&gLock);
 	if (gRunning > 0 && --gRunning == 0) {
 		IOConnectCallStructMethod(gConn, 1, NULL, 0, NULL, NULL);
-		say("stop: %u frames, loudest sample %u of 32767, volume %.1f dB%s", gFrames, gPeak, gDb, gMute ? ", muted" : "");
+		say("stop: %u frames, loudest sample %u of 32767, volume %.1f dB%s, heat guard %.2f", gFrames, gPeak, gDb, gMute ? ", muted" : "", (double)gGuard);
 		disconnect_kernel();
 	}
 	pthread_mutex_unlock(&gLock);
@@ -673,6 +675,10 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 	 */
 	static const float B = 0.98165826f, A1 = -1.96298016f, A2 = 0.96365290f;
 	static float z[2][2];
+	/* and against coil heat: the average power over about a second stays at or below -6 dB of full scale (RMS) */
+	static const float HEAT = 0.25f;
+	static float heat;
+	float guard = heat > HEAT ? sqrtf(HEAT / heat) : 1, sum = 0;
 	int peak = 0;
 	for (UInt32 k = 0; k < n; k++) {
 		now += (want - now) * 0.005f;
@@ -683,9 +689,18 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 			x = B * in + z[ch][0];
 			z[ch][0] = -2 * B * in - A1 * x + z[ch][1];
 			z[ch][1] = B * in - A2 * x;
-			x *= now * 32767.0f;
+			x *= now;
+			sum += fminf(x * x, 1);
+			x *= guard * 32767.0f;
 			p[ch] = x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : x == x ? (int16_t)x : 0;
 			peak = abs(p[ch]) > peak ? abs(p[ch]) : peak;
+		}
+	}
+	if (n) {
+		float a = fminf(n / (float)RATE, 1);
+		heat += (sum / (2 * n) - heat) * a;
+		if (guard < gGuard) {
+			gGuard = guard;
 		}
 	}
 	gFrames += n;
