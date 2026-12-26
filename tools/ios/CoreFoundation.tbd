@@ -5,5 +5,5 @@ install-name: '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundatio
 current-version: 1
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ _CFStringCreateWithCString, _CFStringGetCString ]
+    symbols: [ _CFStringCreateWithCString, _CFStringGetCString, _CFNumberCreate, _CFPreferencesSetValue, _CFPreferencesSynchronize, _kCFPreferencesCurrentUser, _kCFPreferencesAnyUser, _kCFPreferencesAnyHost ]
 ...

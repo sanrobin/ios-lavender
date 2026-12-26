@@ -1987,6 +1987,32 @@ install_audio(struct sg_device *d)
 	sg_log(d, t);
 }
 
+/* "vt1", "vt0": VirtualAudio's own trace messages about routing on or off (value + 3 is its log level); needs a server restart */
+extern void *CFNumberCreate(void *, long, const void *);
+extern void CFPreferencesSetValue(const void *, const void *, const void *, const void *, const void *);
+extern unsigned char CFPreferencesSynchronize(const void *, const void *, const void *);
+extern const void *const kCFPreferencesCurrentUser, *const kCFPreferencesAnyUser, *const kCFPreferencesAnyHost;
+
+static void
+va_trace(struct sg_device *d, int on)
+{
+	static const char *keys[] = { "traceroutingmanager", "traceroutingutilities", "traceroutinghandler" };
+	const uint32_t utf8 = 0x08000100;
+	const void *dom = CFStringCreateWithCString(0, "com.apple.coreaudio", utf8);
+	const void *users[3] = { CFStringCreateWithCString(0, "mobile", utf8), kCFPreferencesCurrentUser, kCFPreferencesAnyUser };
+	int v = 6, ok[3];
+	char t[120];
+	const void *n = CFNumberCreate(0, 9 /* int */, &v);
+	for (int u = 0; u < 3; u++) {
+		for (int k = 0; k < 3; k++) {
+			CFPreferencesSetValue(CFStringCreateWithCString(0, keys[k], utf8), on ? n : 0, dom, users[u], kCFPreferencesAnyHost);
+		}
+		ok[u] = CFPreferencesSynchronize(dom, users[u], kCFPreferencesAnyHost);
+	}
+	snprintf(t, sizeof(t), "mtldev: routing trace %s: saved %d %d %d", on ? "on" : "off", ok[0], ok[1], ok[2]);
+	sg_log(d, t);
+}
+
 /* "va1", "va0": Apple's VirtualAudio.plugin (routing, volume, the device programs play on) back in place or away again */
 static void
 virtual_audio(struct sg_device *d, int on)
@@ -2106,6 +2132,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'a' && gotext[1] == 'u' && gotext[2] == 'd') {
 		(void)sg_open(&d);
 		install_audio(&d);
+		return 0;
+	}
+	if (gotext[0] == 'v' && gotext[1] == 't') {
+		(void)sg_open(&d);
+		va_trace(&d, gotext[2] == '1');
 		return 0;
 	}
 	if (gotext[0] == 'v' && gotext[1] == 'a') {
