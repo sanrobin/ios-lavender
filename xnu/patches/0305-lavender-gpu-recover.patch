@@ -1,0 +1,137 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0305: a stopped GPU made to run again
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -220,6 +220,7 @@
+ } g;
+ #define FLIP_STRIDE     0xa00000u               /* 0294: three frames fit in the splash region (0x9d400000 + 0x2300000) */
+ static volatile uint32_t flip_front;            /* the frame the panel shows (or gets at its next refresh) */
++static int present_wanted;               /* 0305: what the start chose */
+ static volatile int gpu_present_on;      /* 0255: boot-arg sweetgpufb=1 after a good start */
+ 
+ static uint64_t
+@@ -1742,6 +1743,7 @@
+  * ("gpu confine 1" or boot-arg sweetgpuconfine=1); without it only root and
+  * the window server may open the GPU, on physical addresses as up to 0301.
+  */
++static uint32_t as_prot_cntl = 7;               /* 0305: Linux's value; "gpu protcntl N" */
+ static int as_step;                             /* 1: idle, 2: bank 0, 3: register protection */
+ extern int sweet_gpu_confine;                   /* also SweetGPU.cpp */
+ int sweet_gpu_confine;
+@@ -1950,7 +1952,7 @@
+ 		for (uint32_t r = 0; r < 18; r++) {
+ 			gw(0x880 + r, prot[r]);
+ 		}
+-		gw(0x8a0, 7);                   /* CP_PROTECT_CNTL */
++		gw(0x8a0, as_prot_cntl);        /* CP_PROTECT_CNTL */
+ 		as_step = 3;
+ 		printf("SWEET GPU: confined work: step 3, protection %08x [17] %08x\n", gr(0x8a0), gr(0x891));
+ 	}
+@@ -2409,6 +2411,7 @@
+ 		int fb = 0;
+ 		PE_parse_boot_argn("sweetgpufb", &fb, sizeof(fb));
+ 		gpu_present_on = fb != 0;
++		present_wanted = fb != 0;
+ 		printf("SWEET GPU: screen copies on the GPU: %s\n", gpu_present_on ? "yes" : "no (boot-arg sweetgpufb=1)");
+ 		int flip = 1;                   /* 0295: three frame buffers, unless sweetflip=0 */
+ 		(void)PE_parse_boot_argn("sweetflip", &flip, sizeof(flip));
+@@ -2834,6 +2837,80 @@
+ }
+ 
+ /*
++ * 0305: a stopped GPU made to run again. Boot 400: a confined program that
++ * wrote the SMMU window was caught by the register protection, and the CP
++ * stopped there, for everybody. As Linux's a5xx_recover and a5xx_hw_init:
++ * soft reset, registers, CP, the zap shader resumed (the secure world still
++ * has it), secure mode off. The stopped program's table may still be in
++ * bank 0: it maps the ring and the microcode, and a hung program's tables
++ * are never freed, so the CP can run until its first command turns
++ * translation off. sweet_gpu_mtx held.
++ */
++static void
++gpu_recover(char *out, size_t n)
++{
++	char t[240];
++	uint64_t r1 = 0, rc;
++	int present = gpu_present_on, i;
++	uint64_t t0 = mach_absolute_time();
++	gpu_hung = 1;                           /* nobody submits meanwhile */
++	gpu_present_on = 0;
++	printf("SWEET GPU: recover: status %08x cp err %08x protect %08x rptr %u wptr %u; reset\n",
++	    gr(0x4f5), gr(0xb1a), gr(0xb1c), gr(0x806), g.wptr & 1023);
++	gw(0x45, 1);                            /* RBBM_SW_RESET_CMD */
++	(void)gr(0x45);
++	gw(0x45, 0);
++	IODelay(100);
++	as_step = 0;                            /* the protection registers are gone too */
++	printf("SWEET GPU: recover: after reset: status %08x cp err %08x rptr %u wptr %u me %08x trust %u\n",
++	    gr(0x4f5), gr(0xb1a), gr(0x806), gr(0x807), gr(0x832), gr(0xf400));
++	gpu_hw(t, sizeof(t));
++	printf("SWEET GPU: recover: %s\n", t);
++	gpu_cp(t, sizeof(t));
++	printf("SWEET GPU: recover: cp: %s\n", t);
++	if (gr(0x806) != (g.wptr & 1023)) {
++		snprintf(out, n, "recover: the CP does not start: %s", t);
++		return;
++	}
++	as_mode(0);
++	CBW(0x0, 0);                            /* translation off */
++	CBW(0x58, 0xffffffffu);
++	CBW(0x618, 0);
++	CBW(0x7f0, 0);
++	as_barrier();
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	IOSleep(2);
++	if (gr(0xf400) != 0) {
++		rc = gpu_scm(GPU_SCM_FNID(1, 0xa), 2, 0, ZAP_PAS, 0, &r1);      /* set remote state: zap resume */
++		printf("SWEET GPU: recover: zap resume -> %llu r1 %llu\n", rc, r1);
++		pkt7(0x66, 1);                  /* CP_SET_SECURE_MODE 0 */
++		ring_put(0);
++	}
++	static uint32_t mark = 0x5ecc0000u;
++	reg1(0xb79, ++mark);
++	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	gw(0x807, g.wptr & 1023);
++	for (i = 0; i < 200 && gr(0xb79) != mark; i++) {
++		IOSleep(1);
++	}
++	if (i == 200 || gr(0xf400) != 0) {
++		gpu_report(t, sizeof(t));
++		snprintf(out, n, "recover: commands do not run: %s", t);
++		return;
++	}
++	/* what was in the ring is lost: its waiters may go on */
++	((volatile uint32_t *)(g.res + SUB_FENCE_OFF))[0] = sub_seq;
++	flush_dcache64((addr64_t)(g.res_pa + SUB_FENCE_OFF), 64, TRUE);
++	gw(0xb79, 0x1234abcdu);
++	gpu_hung = 0;
++	gpu_present_on = present || present_wanted;
++	snprintf(out, n, "recover: THE GPU RUNS AGAIN after %llu us, zap r1 %llu, status %08x rptr %u wptr %u",
++	    us_since(t0), r1, gr(0x4f5), gr(0x806), g.wptr & 1023);
++	printf("SWEET GPU: %s\n", out);
++}
++
++/*
+  * 0303: "gpu as N": 1-3 the preparation up to step N; 4 there and back with
+  * no commands; 5 a write to a page of its own; 6 one to a page that is not
+  * in the table: must change nothing and be reported.
+@@ -2921,6 +2998,16 @@
+ 	}
+ 	if (strncmp(c, "gpu as ", 7) == 0 && c[7] >= '1' && c[7] <= '6' && g.started && !gpu_hung) {   /* 0303 */
+ 		gpu_as_test(c[7] - '0', out, n);
++		return;
++	}
++	if (strcmp(c, "gpu recover") == 0 && g.started) {       /* 0305 */
++		gpu_recover(out, n);
++		return;
++	}
++	if (strncmp(c, "gpu protcntl ", 13) == 0 && c[13] >= '1' && c[13] <= '7') {
++		as_prot_cntl = (uint32_t)(c[13] - '0');         /* 0305: used from the next preparation on */
++		as_step = as_step > 2 ? 2 : as_step;
++		snprintf(out, n, "protcntl: %u", as_prot_cntl);
+ 		return;
+ 	}
+ 	if (strncmp(c, "gpu confine ", 12) == 0) {              /* 0303: for programs that open the GPU from now on */
