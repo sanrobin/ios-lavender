@@ -1,0 +1,86 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -3015,13 +3015,13 @@
+ /*
+  * 0320: the main microphone, as on Android (mixer path handset-mic): PM660L codec ADC1, the digital
+  * codec's decimator 1 (0x152c0000 in the LPASS), AFE port INT3_MI2S_TX, mono 48 kHz 16 bit. The ADSP
+- * fills a ring of 32 buffers of 512 frames; the oldest 16 stay valid while the next ones are filled.
++ * fills a ring of 32 buffers of 512 frames; the oldest 24 stay valid while the next ones are filled.
+  */
+ #define MIC_N           32u
+ #define MIC_FRAMES      512u
+ #define MIC_SZ          (MIC_FRAMES * 2)
+ #define MIC_RING        (MIC_N * MIC_SZ)
+-#define MIC_AHEAD       16u
++#define MIC_AHEAD       8u                      /* 0321: was 16 */
+ #define MIC_CMD         3100u                   /* tokens of the commands: + step */
+ #define MIC_TOKEN       0x20000000u
+ #define MIC_PORT        0x1035u                 /* INT3_MI2S_TX */
+@@ -3418,6 +3418,23 @@
+ 	sa_go(s + 1);
+ }
+ 
++/* 0321: what the ADSP left behind when it crashed: SMEM item 423 in the global partition */
++static void
++adsp_crash_reason(char *t, uint32_t n)
++{
++	char items[8];
++	uint32_t size = 0, cl = 0, off = 0, p = adsp_smem ? sm_partition(0xfffe, 0xfffe, &size, &cl) : 0;
++	t[0] = 0;
++	if (p) {
++		(void)sm_items(p, size, cl, items, sizeof(items), &off, 423);
++	}
++	if (off) {
++		sm_str(off, t, n);
++	} else {
++		snprintf(t, n, "no crash item (partition 0x%x)", p);
++	}
++}
++
+ /* ---- 0320: the microphone ---- */
+ extern int lavender_codec_open(void);
+ extern int lavender_codec_bits(unsigned addr, uint8_t mask, uint8_t val);
+@@ -3482,7 +3499,7 @@
+ mic_post(void)
+ {
+ 	uint32_t slot = mic.posted % MIC_N;
+-	uint32_t m[5] = { (uint32_t)mic.pa + slot * MIC_SZ, 0, mic.handle, MIC_SZ, mic.posted };
++	uint32_t m[5] = { (uint32_t)mic.pa + slot * MIC_SZ, 1, mic.handle, MIC_SZ, mic.posted };    /* 0321: stream ID 1 */
+ 	flush_dcache(mic.va + slot * MIC_SZ, MIC_SZ, FALSE);    /* no dirty line may land on the recording */
+ 	mic.posted++;
+ 	snd_cmd(7, 0x00010DACu, 0x0201, 0x0201, MIC_TOKEN | slot, m, sizeof(m));
+@@ -3704,7 +3721,7 @@
+ 		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, token, &port, 4);
+ 		break;
+ 	case 8: {
+-		uint32_t m[5] = { 3 | (1u << 16), 0, (uint32_t)mic.pa, 0, MIC_RING };
++		uint32_t m[5] = { 3 | (1u << 16), 0, (uint32_t)mic.pa, 1, MIC_RING };   /* 0321: stream ID 1 in the high word */
+ 		snd_cmd(7, 0x00010D92u, 0, 0, token, m, sizeof(m));
+ 		break;
+ 	}
+@@ -3814,6 +3831,14 @@
+ 		if (!mic.unmuted && mach_absolute_time() >= mic.wait) {
+ 			mic_dig_bits(0x288, 1, 0);
+ 			mic.unmuted = 1;
++		}
++		if (mic.done == 0 && mic.fails == 0 && mach_absolute_time() >= mic.until) {
++			printf("SWEET MIC: no buffer came back in a second\n");
++			char why[80];
++			snd_smmu_faults();
++			adsp_crash_reason(why, sizeof(why));
++			printf("SWEET MIC: the ADSP's crash reason: %s\n", why);
++			mic.fails++;
+ 		}
+ 		if (!want) {
+ 			char line[160];
+@@ -4279,6 +4304,10 @@
+ 		mic.fails = 0;
+ 		mic_cmd = c[5] == 'n';
+ 		snprintf(out, n, "ok");
++	} else if (strcmp(c, "crash") == 0) {
++		char why[80];
++		adsp_crash_reason(why, sizeof(why));
++		snprintf(out, n, "reason: %s", why);
+ 	} else if (strcmp(c, "mic") == 0) {
+ 		mic_status(out, n);
+ 	} else if (strncmp(c, "key ", 4) == 0) {        /* 0318: press a button: 0 power, 1 volume up, 2 down */
