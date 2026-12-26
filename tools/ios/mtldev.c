@@ -41,6 +41,7 @@ extern long write(int, const void *, unsigned long);
 extern int close(int);
 extern int mkdir(const char *, unsigned short);
 extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
 extern char *dlerror(void);
 extern id objc_getClass(const char *);
 extern id object_getClass(id);
@@ -655,6 +656,26 @@ check_pixels(struct sg_device *d, id dev, const char *what, id vf, id ff, int to
 	}
 }
 
+/* who says how long the rows of a surface are: the framework's own rule, and the AGXAccelerator entry of kernel 0310 */
+static void
+rows_test(struct sg_device *d)
+{
+	char t[200];
+	void *is = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", 2), *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", 2);
+	id (*match)(const char *) = (id (*)(const char *))dlsym(io, "IOServiceMatching");
+	uint32_t (*get)(uint32_t, id) = (uint32_t (*)(uint32_t, id))dlsym(io, "IOServiceGetMatchingService");
+	id (*prop)(uint32_t, id, void *, uint32_t) = (id (*)(uint32_t, id, void *, uint32_t))dlsym(io, "IORegistryEntryCreateCFProperty");
+	uint64_t (*align)(id, uint64_t) = (uint64_t (*)(id, uint64_t))dlsym(is, "IOSurfaceAlignProperty");
+	uint64_t (*step)(id) = (uint64_t (*)(id))dlsym(is, "IOSurfaceGetPropertyAlignment");
+	id row = ((id (*)(id, SEL, const char *))objc_msgSend)(objc_getClass("NSString"), SEL_("stringWithUTF8String:"), "IOSurfaceBytesPerRow");
+	id need = ((id (*)(id, SEL, const char *))objc_msgSend)(objc_getClass("NSString"), SEL_("stringWithUTF8String:"), "BaseAddressAlignmentRequirement");
+	uint32_t e = match && get ? get(0, match("AGXAccelerator")) : 0;
+	id v = e && prop ? prop(e, need, 0, 0) : 0;
+	snprintf(t, sizeof(t), "mtldev: rows: AGXAccelerator %#x says %d; IOSurface: 4500 -> %llu, a multiple of %llu", e,
+	    v ? ((int (*)(id, SEL))objc_msgSend)(v, SEL_("intValue")) : -1, align ? (unsigned long long)align(row, 4500) : 0ull, step ? (unsigned long long)step(row) : 0ull);
+	sg_log(d, t);
+}
+
 /* kernel 0311: the apps' user makes, changes and renames nothing in the window server's shader folder */
 extern int seteuid(uint32_t);
 extern int chmod(const char *, int);
@@ -795,7 +816,9 @@ surface_test(struct sg_device *d, id dev)
 		sg_log(d, t);
 		return;
 	}
-	for (int n = 0; n < 4; n++) {
+	uint32_t bad = 0, lines = 0;
+	for (int m = 0; m < 200; m++) {
+		const int n = m & 3;
 		uint32_t right = 0, sum = 0;
 		IOSurfaceLock(s, 1, 0);
 		for (int i = 0; i < 65536; i++) {
@@ -819,9 +842,12 @@ surface_test(struct sg_device *d, id dev)
 			right += ((volatile uint32_t *)IOSurfaceGetBaseAddress(s))[i] == want[n];
 		}
 		IOSurfaceUnlock(s, 1, 0);
-		snprintf(t, sizeof(t), "mtldev: surface read after the GPU, %d: %u/65536 (%x): %s", n, right, sum & 0xffff, right == 65536 ? "PASS" : "FAIL");
-		sg_log(d, t);
+		bad += right != 65536;
+		lines += (65536 - right + 15) / 16;
+		(void)sum;
 	}
+	snprintf(t, sizeof(t), "mtldev: surface read after the GPU, 200 times: %u wrong, %u old lines: %s", bad, lines, bad ? "FAIL" : "PASS");
+	sg_log(d, t);
 }
 
 static void
@@ -2088,6 +2114,7 @@ main(int argc, char **argv)
 			surface_test(&d, dev);
 			odd_surface_test(&d, dev);
 			lock_test(&d);
+			rows_test(&d);
 			metal_blit(&d, dev);
 			metal_compiled(&d, dev);
 			metal_textures(&d, dev);
