@@ -223,7 +223,7 @@ is_control(ObjID o)
 static OSStatus
 control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *size, void *out)
 {
-	UInt32 item = o == kSource ? 'ispk' : 'i2sM';
+	UInt32 item = o == kSource ? 'imic' : 'i2sM';      /* the names VirtualAudio looks for */
 	switch (a->sel) {
 	case 'bcls':
 		PUT(UInt32, o == kMute ? 'togl' : o == kVolume ? 'levl' : 'slct');
@@ -234,7 +234,7 @@ control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32
 	case 'ownd':
 		return list(NULL, 0, sizeof(ObjID), room, size, out);
 	case 'cscp':
-		PUT(UInt32, o == kClock ? 'glob' : 'outp');
+		PUT(UInt32, o == kClock ? 'glob' : o == kSource ? 'inpt' : 'outp');
 	case 'celm':
 		PUT(UInt32, o == kMute || o == kVolume ? SPEAKER : 0);
 	}
@@ -272,7 +272,7 @@ control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32
 			if (o == kClock) {
 				PUTSTR("Internal");
 			}
-			PUTSTR("Speaker");
+			PUTSTR("Microphone");
 		}
 	}
 	return kUnknown;
@@ -332,10 +332,10 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		return kUnknown;
 	}
 	if (o == kDevice) {
-		static const ObjID own[] = { kInput, kStream, kMute, kVolume, kSource, kClock };
+		static const ObjID own[] = { kInput, kSource, kStream, kMute, kVolume, kClock };
 		switch (a->sel) {
 		case 'ownd':
-			return list(own + (a->scope == 'outp'), all ? 6 : input ? 1 : 4, sizeof(ObjID), room, size, out);
+			return list(own + (all || input ? 0 : 2), all ? 6 : input ? 2 : 3, sizeof(ObjID), room, size, out);
 		case 'stm#':
 			return list(strs + (input ? 1 : 0), all ? 2 : 1, sizeof(ObjID), room, size, out);
 		case 'lnam':
@@ -362,7 +362,10 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		case 'saft':
 			PUT(UInt32, input ? 0 : 256);
 		case 'ctrl':
-			return list(own + 2, 4, sizeof(ObjID), room, size, out);
+{
+			static const ObjID c[] = { kMute, kVolume, kSource, kClock };
+			return list(c, 4, sizeof(ObjID), room, size, out);
+		}
 		case 'nsrt':
 			PUT(Float64, RATE);
 		case 'nsr#': {
