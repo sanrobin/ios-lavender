@@ -1,0 +1,436 @@
+lavender: headphone jack: amplifiers and plug detection
+
+ADSP commands: "jack" watches the plug, "hp" plays 2 s of tone, "route 2"
+sends programs' sound there, "hpvol NN" sets the attenuation (30 dB).
+
+--- a/bsd/dev/lavender_wled.c
++++ b/bsd/dev/lavender_wled.c
+@@ -413,7 +413,7 @@
+ 	if (e == 0) {
+ 		e = wl_write(&wl_codec[p], addr, v);
+ 	}
+-	if (e == 0 && (addr & 0xffu) < 0xd0u) {         /* not the unlock and reset registers */
++	if (e == 0 && (addr & 0xffu) < 0xd0u && (addr & 0xffu) != 0x14u) {      /* not the unlock, reset and latch clear registers */
+ 		for (unsigned t = 0; t < 3 && codec_read_locked(addr, &now) == 0 && now != v; t++) {
+ 			if (t == 2) {                   /* the hardware's own bits, perhaps: not an error */
+ 				codec_kept++;
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1473,6 +1473,10 @@
+ #define EAR_HOLD        20u                     /* the path is on, until ear_hold goes */
+ static volatile uint32_t snd_route;
+ static bool ear_hold, ear_good;
++static bool ear_hp;             /* 0335: the path goes to the headphone jack, not to the earpiece */
++static volatile int hp_vol = -30;       /* dB, in the digital codec */
++static volatile bool jack_on;
++static void jack_tick(void);
+ /*
+  * 0331: the microphone and the earpiece at the same time. They share the codec's clock, bias and PDM
+  * wires: the last user switches those off. Only one of the two may be starting or stopping.
+@@ -2008,6 +2012,7 @@
+ 		sa_tick();
+ 		mic_tick();
+ 		ear_tick();
++		jack_tick();
+ 		dg_tick(t);
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+@@ -3106,7 +3111,7 @@
+ sweet_audio_route(uint32_t earpiece)
+ {
+ 	if (snd_route != earpiece) {
+-		printf("SWEET SND: iOS wants the %s\n", earpiece ? "earpiece" : "speaker");
++		printf("SWEET SND: iOS wants the %s\n", earpiece == 2 ? "headphones" : earpiece ? "earpiece" : "speaker");
+ 		snd_route = earpiece;
+ 		thread_wakeup((event_t)&ud.sleep_chan);
+ 	}
+@@ -3305,8 +3310,8 @@
+ 		break;
+ 	}
+ 	case 6: {       /* ADM_CMD_DEVICE_OPEN_V5: playback, port, null topology, stereo 16 bit 48 kHz */
+-		uint32_t m[7] = { 1u << 16, port | (0xffffu << 16), 0x00010312, (sa.ear ? 1 : 2) | (16u << 16), 48000,
+-			          sa.ear ? 3 : 0x0201, 0 };                     /* the earpiece: mono, front centre */
++		uint32_t m[7] = { 1u << 16, port | (0xffffu << 16), 0x00010312, (sa.ear && !ear_hp ? 1 : 2) | (16u << 16), 48000,
++			          sa.ear && !ear_hp ? 3 : 0x0201, 0 };                     /* the earpiece: mono, front centre */
+ 		snd_cmd(8, 0x00010326u, (uint16_t)port, (uint16_t)port, token, m, sizeof(m));
+ 		break;
+ 	}
+@@ -3400,7 +3405,7 @@
+ 		                            "open device", "route", "format", "run", "play", "close stream", "close device",
+ 		                            "port stop", "clock off" };
+ 	if (sa.step == 0) {
+-		if (ear_step == EAR_HOLD && (!sa.want || sa.fails >= 3 || snd_route == 0)) {
++		if (ear_step == EAR_HOLD && (!sa.want || sa.fails >= 3 || snd_route == 0 || ear_hp != (snd_route == 2))) {
+ 			ear_hold = false;               /* 0330: on, but nobody needs it any more */
+ 			sa.ear_asked = false;
+ 			return;
+@@ -3426,6 +3431,7 @@
+ 				sa.ear_asked = true;
+ 				ear_hold = true;
+ 				ear_good = true;
++				ear_hp = snd_route == 2;
+ 				ear_go(1);
+ 			}
+ 			return;
+@@ -3439,7 +3445,7 @@
+ 		if (!sa.ear && amp_level != amp_level_set) {
+ 			amp_apply_level();
+ 		}
+-		if (sa.ear != (snd_route != 0)) {       /* 0330: the other output: build it all again */
++		if (sa.ear != (snd_route != 0) || (sa.ear && ear_hp != (snd_route == 2))) {       /* 0330: the other output: build it all again */
+ 			sa_go(11);
+ 			return;
+ 		}
+@@ -3480,7 +3486,7 @@
+ 		}
+ 		sa_go(s == 3 && sa.mapped ? 5 : s + 1);
+ 		if (sa.step == SA_PLAY) {
+-			printf("SWEET SND: playing%s\n", sa.ear ? " (earpiece)" : "");
++			printf("SWEET SND: playing%s\n", sa.ear ? (ear_hp ? " (headphones)" : " (earpiece)") : "");
+ 			if (!sa.ear) {
+ 				amp_log();
+ 			}
+@@ -3666,33 +3672,11 @@
+ 	return true;
+ }
+ 
+-static bool
+-mic_codec_on(uint32_t user)
++/* once: revisions, reset */
++static int
++codec_reset_once(void)
+ {
+ 	int e = 0;
+-	uint32_t others = codec_users & ~user;
+-	codec_users |= user;
+-	if (lavender_codec_open() != 0) {
+-		return false;
+-	}
+-	if (!mic.power) {                               /* pm660l_l7, the microphone supply */
+-		if (lavender_rpm_req_mic() != 0) {
+-			return false;
+-		}
+-		mic.power = true;
+-	}
+-	if (others == 0 && !mic_pins()) {
+-		return false;
+-	}
+-	if (mic_dig == NULL && (mic_dig = (volatile uint32_t *)ml_io_map(0x152c0000, 0x1000)) == NULL) {
+-		return false;
+-	}
+-	printf("SWEET MIC: digital codec:\n");
+-	printf("SWEET MIC: digital codec: top 0x%x mclk 0x%x tx i2s 0x%x fs 0x%x\n", mic_dig[0xa4 / 4], mic_dig[0x24 / 4],
+-	    mic_dig[0x10 / 4], mic_dig[0x290 / 4]);
+-	mic_dig_bits(0x28, 3, 3);                       /* PDM clocks */
+-	mic_dig_bits(0xa4, 1, 1);                       /* master clock 9.6 MHz */
+-	mic_dig_bits(0x24, 1, 1);
+ 	if (!mic.codec_init) {
+ 		uint8_t v[6] = { 0 };
+ 		static const uint16_t id[6] = { 0xf001, 0xf005, 0xf103, 0xf105, 0xf141, 0xf160 };
+@@ -3713,6 +3697,37 @@
+ 		e |= lavender_codec_bits(0xf141, 0xf8, 4u << 3);        /* bias 1.8 V */
+ 		mic.codec_init = e == 0;
+ 	}
++	return e;
++}
++
++static bool
++mic_codec_on(uint32_t user)
++{
++	int e = 0;
++	uint32_t others = codec_users & ~user;
++	codec_users |= user;
++	if (lavender_codec_open() != 0) {
++		return false;
++	}
++	if (!mic.power) {                               /* pm660l_l7, the microphone supply */
++		if (lavender_rpm_req_mic() != 0) {
++			return false;
++		}
++		mic.power = true;
++	}
++	if (others == 0 && !mic_pins()) {
++		return false;
++	}
++	if (mic_dig == NULL && (mic_dig = (volatile uint32_t *)ml_io_map(0x152c0000, 0x1000)) == NULL) {
++		return false;
++	}
++	printf("SWEET MIC: digital codec:\n");
++	printf("SWEET MIC: digital codec: top 0x%x mclk 0x%x tx i2s 0x%x fs 0x%x\n", mic_dig[0xa4 / 4], mic_dig[0x24 / 4],
++	    mic_dig[0x10 / 4], mic_dig[0x290 / 4]);
++	mic_dig_bits(0x28, 3, 3);                       /* PDM clocks */
++	mic_dig_bits(0xa4, 1, 1);                       /* master clock 9.6 MHz */
++	mic_dig_bits(0x24, 1, 1);
++	e |= codec_reset_once();
+ 	e |= lavender_codec_bits(0xf146, 0x30, 0x30);           /* master bias */
+ 	e |= lavender_codec_bits(0xf046, 0x80, 0x80);           /* out of reset */
+ 	e |= lavender_codec_bits(0xf048, 0x0c, 0x0c);           /* clocks */
+@@ -4056,6 +4071,59 @@
+ 	{ 0xf193, 0x01, 0x00 }, { 0xf193, 0x80, 0x00 },
+ };
+ 
++/* 0335: the headphone jack, as msm-analog-cdc.c does it for this codec (HPHL PA, HPHR PA) */
++static const struct ear_reg hp_supply[] = {
++	{ 0xf193, 0x80, 0x80 }, { 0xf193, 0x01, 0x01 },                                 /* RX_BIAS */
++	{ 0xf04a, 0x80, 0x80 }, { 0xf180, 0x01, 0x01 },                                 /* CP */
++};
++static const struct ear_reg hp_dacs[] = {
++	{ 0xf197, 0x08, 0x08 }, { 0xf197, 0x08, 0x00 },
++	{ 0xf19b, 0x02, 0x02 }, { 0xf04a, 0x01, 0x01 }, { 0xf049, 0x02, 0x02 },
++	{ 0xf19d, 0x02, 0x02 }, { 0xf04a, 0x02, 0x02 }, { 0xf049, 0x01, 0x01 },
++	{ 0xf052, 0x03, 0x01 },                                                         /* RDAC2 from RX2 */
++	{ 0xf19b, 0x08, 0x08 }, { 0xf19d, 0x08, 0x08 },
++	{ 0xf19b, 0x02, 0x00 }, { 0xf19d, 0x02, 0x00 },
++	{ 0xf183, 0x20, 0x20 },
++};
++static const struct ear_reg hp_down[] = {               /* the amplifiers are off already */
++	{ 0xf19b, 0x08, 0x00 }, { 0xf19d, 0x08, 0x00 },
++	{ 0xf049, 0x03, 0x00 }, { 0xf04a, 0x03, 0x00 },
++	{ 0xf180, 0x01, 0x00 }, { 0xf04a, 0x80, 0x00 },
++	{ 0xf193, 0x01, 0x00 }, { 0xf193, 0x80, 0x00 },
++};
++
++/* the digital half's second channel, and both channels' mode (HD2) and volume */
++static void
++hp_digital(bool on)
++{
++	for (uint32_t r = 0; r <= 0x20; r += 0x20) {
++		if (on) {
++			mic_dig_bits(0x50 + r, 0xf0, 0x60);
++			mic_dig_bits(0x54 + r, 1, 1);
++			mic_dig_bits(0x48 + r, 0x3c, 0x28);
++			mic_dig_bits(0x4c + r, 0x18, 0x10);
++			mic_dig_bits(0x48 + r, 0x80, 0x80);
++			mic_dig_bits(0x5c + r, 0xff, (uint32_t)hp_vol & 0xff);
++		} else {
++			mic_dig_bits(0x48 + r, 0x3c, 0);
++			mic_dig_bits(0x4c + r, 0x18, 0x18);
++			mic_dig_bits(0x48 + r, 0x80, 0);
++			mic_dig_bits(0x5c + r, 0xff, 0);
++		}
++	}
++	mic_dig_bits(0x18c, 0x3f, on ? 4 : 0);          /* input 2: I2S RX2 */
++	mic_dig_bits(0x20, 2, on ? 2 : 0);
++}
++
++static void
++ear_mute(uint32_t on)
++{
++	mic_dig_bits(0x54, 1, on);
++	if (ear_hp) {
++		mic_dig_bits(0x74, 1, on);
++	}
++}
++
+ static void
+ ear_done(int e, uint32_t ms)
+ {
+@@ -4111,7 +4179,7 @@
+ 		afe_clk(token, EAR_IBIT, 1536000, 1);
+ 		break;
+ 	case 4:
+-		afe_i2s(token, EAR_PORT, 0);
++		afe_i2s(token, EAR_PORT, ear_hp);
+ 		break;
+ 	case 5:                                         /* RX1: 48 kHz, 16 bits, muted, 0 dB */
+ 		mic_dig_bits(0x0c, 0x2f, 0x23);
+@@ -4120,6 +4188,9 @@
+ 		mic_dig_bits(0x180, 0x3f, 3);           /* input 1: I2S RX1 */
+ 		mic_dig_bits(0x20, 1, 1);
+ 		mic_dig_bits(0x5c, 0xff, 0);
++		if (ear_hp) {
++			hp_digital(true);
++		}
+ 		ear_done(0, 2);
+ 		break;
+ 	case 6:
+@@ -4127,18 +4198,25 @@
+ 		break;
+ 	case 7:
+ 		ear.analog = true;
+-		e = EAR_REGS(ear_supply);
++		e = ear_hp ? EAR_REGS(hp_supply) : EAR_REGS(ear_supply);
+ 		delay(1000);
+-		e |= EAR_REGS(ear_dacs);
++		e |= ear_hp ? EAR_REGS(hp_dacs) : EAR_REGS(ear_dacs);
+ 		ear_done(e, 20);
+ 		break;
+ 	case 8:
++		if (ear_hp) {
++			e = lavender_codec_bits(0xf197, 0x30, 0x30);
++			delay(7000);
++			e |= lavender_codec_bits(0xf19a, 0x04, 0x04) | lavender_codec_bits(0xf19c, 0x04, 0x04);
++			ear_done(e, 8);
++			break;
++		}
+ 		ear_done(lavender_codec_bits(0xf19e, 0xff, 0xd2), 8);
+ 		break;
+ 	case 9: {                                       /* AFE_PORTS_CMD_DTMF_CTL, as in 0315: 2 s, 1336 + 770 Hz */
+ 		uint32_t d[5] = { 2000, 0, 1336 | (770u << 16), 0x1000 | (1u << 16), EAR_PORT };
+-		mic_dig_bits(0x54, 1, 0);
+-		ear_dump("tone");
++		ear_mute(0);
++		ear_dump(ear_hp ? "headphones, tone" : "tone");
+ 		apr_send_svc(APR_SVC_AFE, 0x00010102u, token, d, sizeof(d));
+ 		ear.wait = sa_in_ms(2100);
+ 		break;
+@@ -4148,13 +4226,20 @@
+ 			ear_dump("after the tone");
+ 		}
+ 		if (mic_dig && mic.mclk) {
+-			mic_dig_bits(0x54, 1, 1);
++			ear_mute(1);
+ 		}
+ 		ear_done(0, 20);
+ 		break;
+ 	}
+ 	case 11:
+-		if (ear.analog) {
++		if (ear.analog && ear_hp) {
++			e = lavender_codec_bits(0xf19a, 0x04, 0) | lavender_codec_bits(0xf19c, 0x04, 0);
++			e |= lavender_codec_bits(0xf196, 0xf0, 0x30);
++			e |= lavender_codec_bits(0xf197, 0x30, 0);
++			delay(15000);
++			e |= EAR_REGS(hp_down);
++			ear.analog = false;
++		} else if (ear.analog) {
+ 			e = lavender_codec_bits(0xf19a, 0x04, 0) | lavender_codec_bits(0xf19c, 0x04, 0);
+ 			e |= lavender_codec_bits(0xf19e, 0xff, 0x92);
+ 			delay(7000);
+@@ -4181,11 +4266,14 @@
+ 		break;
+ 	case 14:
+ 		if (mic_dig && mic.mclk) {
++			if (ear_hp) {
++				hp_digital(false);
++			}
+ 			mic_dig_bits(0x20, 1, 0);
+ 			mic_dig_bits(0x00, 1, 1);
+ 			mic_dig_bits(0x00, 1, 0);
+ 			mic_dig_bits(0x180, 0x3f, 0);
+-			mic_dig_bits(0x54, 1, 0);
++			ear_mute(0);
+ 		}
+ 		mic_codec_off(CODEC_EAR);
+ 		ear.rsp = true;
+@@ -4198,8 +4286,8 @@
+ 		}
+ 		break;
+ 	case EAR_HOLD:
+-		mic_dig_bits(0x54, 1, 0);
+-		ear_dump("on");
++		ear_mute(0);
++		ear_dump(ear_hp ? "headphones, on" : "on");
+ 		ear.rsp = true;
+ 		break;
+ 	default:
+@@ -4253,6 +4341,63 @@
+ 	default: break;
+ 	}
+ 	ear_go(!ok && s < EAR_OFF ? EAR_OFF : s == 8 && ear_hold ? EAR_HOLD : s + 1);
++}
++
++/*
++ * 0335: is a plug in the jack? The codec's detector (MBHC) as wcd-mbhc-v2.c sets it up; both switches of
++ * this jack are normally open (DT). It reports the change it is set to look for (0xf147 bit 5: 1 plugged in,
++ * 0 pulled out) in bit 7 of its interrupt status; there is no interrupt here, the status is read instead.
++ */
++static void
++jack_tick(void)
++{
++	static const struct ear_reg init[] = {
++		{ 0xf046, 0x80, 0x80 }, { 0xf146, 0x30, 0x30 },
++		{ 0xf150, 0xf9, 0xf9 }, { 0xf152, 0xfc, 0x68 },
++		{ 0xf147, 0xa0, 0xa0 }, { 0xf04a, 0x08, 0x08 },
++		{ 0xf111, 0x80, 0x80 }, { 0xf112, 0x80, 0x80 }, { 0xf114, 0xff, 0x80 }, { 0xf115, 0xff, 0x80 },
++	};
++	static const uint16_t r[7] = { 0xf110, 0xf118, 0xf147, 0xf150, 0xf151, 0xf158, 0xf159 };
++	static uint8_t was[7];
++	static uint64_t next, settle;
++	static uint32_t lines;
++	static int up;
++	uint8_t v[7] = { 0 };
++	int e = 0;
++	if (!jack_on || !mic_steady() || !ear_steady() || mach_absolute_time() < next) {
++		return;
++	}
++	next = sa_in_ms(50);
++	if (up == 0) {
++		e = lavender_codec_open();
++		e = e ? e : codec_reset_once();
++		e = e ? e : EAR_REGS(init);
++		up = e ? -1 : 1;
++		printf("SWEET JACK: detector set up (%d)\n", e);
++		settle = sa_in_ms(300);
++	}
++	if (up < 0) {
++		return;
++	}
++	for (unsigned i = 0; i < 7; i++) {
++		e |= lavender_codec_read(r[i], &v[i]);
++	}
++	if (e) {
++		return;
++	}
++	if (memcmp(v, was, sizeof(v)) != 0 && lines < 300) {
++		lines++;
++		printf("SWEET JACK: now %02x latched %02x det %02x %02x fsm %02x button %02x result %02x\n", v[0], v[1], v[2], v[3], v[4],
++		    v[5], v[6]);
++		memcpy(was, v, sizeof(v));
++	}
++	if ((v[1] & 0x80) != 0 && mach_absolute_time() >= settle) {
++		bool in = (v[2] & 0x20) != 0;
++		printf("SWEET JACK: %s\n", in ? "plugged in" : "pulled out");
++		(void)lavender_codec_bits(0xf147, 0x20, in ? 0 : 0x20);
++		(void)lavender_codec_bits(0xf114, 0xff, 0x80);
++		settle = sa_in_ms(300);
++	}
+ }
+ 
+ static void
+@@ -4674,16 +4819,23 @@
+ 		mic.fails = 0;
+ 		mic_cmd = c[5] == 'n';
+ 		snprintf(out, n, "ok");
+-	} else if (strcmp(c, "route 0") == 0 || strcmp(c, "route 1") == 0) {     /* 0330 */
+-		snd_route = c[6] == '1';
+-		snprintf(out, n, "programs' sound: %s", snd_route ? "earpiece" : "speaker");
++	} else if (strncmp(c, "route ", 6) == 0 && c[6] >= '0' && c[6] <= '2' && c[7] == 0) {     /* 0330 */
++		snd_route = (uint32_t)(c[6] - '0');
++		snprintf(out, n, "programs' sound: %s", snd_route == 2 ? "headphones" : snd_route ? "earpiece" : "speaker");
++	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
++		jack_on = true;
++		snprintf(out, n, "watching the headphone jack");
++	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
++		hp_vol = -((c[6] - '0') * 10 + c[7] - '0');
++		snprintf(out, n, "headphones: %d dB from the next start on", hp_vol);
+ 	} else if (strcmp(c, "codec") == 0) {           /* 0332: how often a read goes wrong */
+ 		extern void lavender_codec_check(char *out, size_t n);
+ 		lavender_codec_check(out, n);
+-	} else if (strcmp(c, "ear") == 0) {             /* 0328: 2 s of tone from the earpiece */
++	} else if (strcmp(c, "ear") == 0 || strcmp(c, "hp") == 0) {      /* 0328: 2 s of tone from the earpiece; 0335: headphones */
+ 		if (ear_step != 0 || !mic_steady()) {
+ 			snprintf(out, n, "busy");
+ 		} else {
++			ear_hp = c[0] == 'h';
+ 			ear_cmd = true;
+ 			snprintf(out, n, "ok");
+ 		}
+--- a/iokit/Kernel/arm/SweetAudio.cpp
++++ b/iokit/Kernel/arm/SweetAudio.cpp
+@@ -171,13 +171,13 @@
+ 		IOLog("SWEET SND: [%s] %s\n", fName, line);
+ 		return kIOReturnSuccess;
+ 	}
+-	case 4: {                                       /* 0334: which output: 0 speaker, 1 earpiece */
++	case 4: {                                       /* 0334: which output: 0 speaker, 1 earpiece, 2 headphones (0335) */
+ 		uint32_t r;
+ 		if (fMic || args->structureInput == NULL || args->structureInputSize != sizeof(r)) {
+ 			return kIOReturnBadArgument;
+ 		}
+ 		memcpy(&r, args->structureInput, sizeof(r));
+-		if (r > 1) {
++		if (r > 2) {
+ 			return kIOReturnBadArgument;
+ 		}
+ 		sweet_audio_route(r);
