@@ -1,0 +1,224 @@
+lavender: earpiece and microphone at the same time
+
+They share the codec's clock, bias and PDM wires; the last user switches those
+off, and only one of the two may be starting or stopping at a time.
+
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1473,6 +1473,15 @@
+ #define EAR_HOLD        20u                     /* the path is on, until ear_hold goes */
+ static volatile uint32_t snd_route;
+ static bool ear_hold, ear_good;
++/*
++ * 0331: the microphone and the earpiece at the same time. They share the codec's clock, bias and PDM
++ * wires: the last user switches those off. Only one of the two may be starting or stopping.
++ */
++#define CODEC_MIC       1u
++#define CODEC_EAR       2u
++static uint32_t codec_users;
++static bool mic_steady(void);
++#define ear_steady()    (ear_step == 0 || ear_step == EAR_HOLD)
+ static void ear_go(uint32_t step);
+ static bool snd_quiet;          /* no line per packet while playing */
+ static bool mic_quiet;          /* 0320: nor while recording */
+@@ -3053,6 +3062,12 @@
+ 	uint64_t sq, n;
+ } mic;
+ 
++static bool
++mic_steady(void)
++{
++	return mic.step == 0 || mic.step == MIC_REC;
++}
++
+ static uint64_t
+ sa_in_ms(uint32_t ms)
+ {
+@@ -3388,13 +3403,14 @@
+ 		if (snd_route != 0) {                   /* 0330: the earpiece's path first, then the stream */
+ 			if (ear_step == EAR_HOLD) {
+ 				sa.ear_asked = false;
++				ear_hold = true;        /* 0331: it may have been about to go */
+ 				sa.ear = true;
+ 				sa_go(sa.mapped ? 5 : 4);
+ 			} else if (ear_step == 0 && sa.ear_asked) {
+ 				printf("SWEET SND: the earpiece's path did not come up\n");
+ 				sa.ear_asked = false;
+ 				sa.fails = 3;
+-			} else if (ear_step == 0 && mic.step == 0) {
++			} else if (ear_step == 0 && mic_steady()) {
+ 				sa.ear_asked = true;
+ 				ear_hold = true;
+ 				ear_good = true;
+@@ -3639,9 +3655,11 @@
+ }
+ 
+ static bool
+-mic_codec_on(void)
++mic_codec_on(uint32_t user)
+ {
+ 	int e = 0;
++	uint32_t others = codec_users & ~user;
++	codec_users |= user;
+ 	if (lavender_codec_open() != 0) {
+ 		return false;
+ 	}
+@@ -3651,7 +3669,7 @@
+ 		}
+ 		mic.power = true;
+ 	}
+-	if (!mic_pins()) {
++	if (others == 0 && !mic_pins()) {
+ 		return false;
+ 	}
+ 	if (mic_dig == NULL && (mic_dig = (volatile uint32_t *)ml_io_map(0x152c0000, 0x1000)) == NULL) {
+@@ -3698,8 +3716,12 @@
+ }
+ 
+ static void
+-mic_codec_off(void)
+-{
++mic_codec_off(uint32_t user)
++{
++	codec_users &= ~user;
++	if (codec_users & CODEC_MIC) {                  /* the earpiece goes, the microphone stays */
++		return;
++	}
+ 	if (mic_dig && mic.mclk) {
+ 		mic_dig_bits(0x288, 1, 1);
+ 		mic_dig_bits(0x28c, 8, 8);
+@@ -3713,6 +3735,9 @@
+ 	(void)lavender_codec_bits(0xf049, 0x20, 0x00);
+ 	(void)lavender_codec_bits(0xf050, 0x03, 0x02);
+ 	(void)lavender_codec_bits(0xf140, 0x80, 0x00);
++	if (codec_users != 0) {
++		return;
++	}
+ 	(void)lavender_codec_bits(0xf048, 0x0c, 0x00);
+ 	if (mic_dig && mic.mclk) {
+ 		mic_dig_bits(0x28, 3, 0);
+@@ -3732,10 +3757,14 @@
+ 	mic.until = sa_in_ms(1000);
+ 	switch (step) {
+ 	case 1:                                         /* INT_MCLK_0: the codec's clock */
+-		afe_clk(token, 0x305, 9600000, 1);
++		if (mic.mclk) {
++			mic.rsp = true;
++		} else {
++			afe_clk(token, 0x305, 9600000, 1);
++		}
+ 		break;
+ 	case 2:
+-		mic.status = mic_codec_on() ? 0 : 1;
++		mic.status = mic_codec_on(CODEC_MIC) ? 0 : 1;
+ 		mic.wait = sa_in_ms(10);
+ 		mic.rsp = true;
+ 		break;
+@@ -3842,11 +3871,11 @@
+ 		}
+ 		break;
+ 	case 19:
+-		mic_codec_off();
++		mic_codec_off(CODEC_MIC);
+ 		mic.rsp = true;
+ 		break;
+ 	case 20:
+-		if (mic.mclk) {
++		if (mic.mclk && codec_users == 0) {
+ 			afe_clk(token, 0x305, 9600000, 0);
+ 		} else {
+ 			mic.rsp = true;
+@@ -3868,7 +3897,7 @@
+ 	bool want = mic.want || mic_cmd;
+ 	uint32_t s = mic.step;
+ 	if (s == 0) {
+-		if (!want || !afe_go || mic.va == 0 || mic.fails != 0 || ear_step != 0) {
++		if (!want || !afe_go || mic.va == 0 || mic.fails != 0 || !ear_steady()) {
+ 			return;
+ 		}
+ 		if (!sa_setup()) {
+@@ -3891,7 +3920,7 @@
+ 			printf("SWEET MIC: the ADSP's crash reason: %s\n", why);
+ 			mic.fails++;
+ 		}
+-		if (!want) {
++		if (!want && ear_steady()) {
+ 			char line[160];
+ 			mic_status(line, sizeof(line));
+ 			printf("SWEET MIC: recorded: %s\n", line);
+@@ -3930,7 +3959,7 @@
+ 	case 16: mic.dev = false; break;
+ 	case 17: mic.up = false; break;
+ 	case 18: mic.ibit = false; break;
+-	case 20: mic.mclk = false; break;
++	case 20: mic.mclk = mic.mclk && codec_users != 0; break;
+ 	default: break;
+ 	}
+ 	mic_go(s + 1);
+@@ -4054,10 +4083,14 @@
+ 	ear.until = sa_in_ms(1000);
+ 	switch (step) {
+ 	case 1:
+-		afe_clk(token, 0x305, 9600000, 1);
++		if (mic.mclk) {
++			ear.rsp = true;
++		} else {
++			afe_clk(token, 0x305, 9600000, 1);
++		}
+ 		break;
+ 	case 2:
+-		e = mic_codec_on() ? 0 : 1;
++		e = mic_codec_on(CODEC_EAR) ? 0 : 1;
+ 		e |= EAR_REGS(ear_init);
+ 		ear_done(e, 10);
+ 		break;
+@@ -4141,11 +4174,11 @@
+ 			mic_dig_bits(0x180, 0x3f, 0);
+ 			mic_dig_bits(0x54, 1, 0);
+ 		}
+-		mic_codec_off();
++		mic_codec_off(CODEC_EAR);
+ 		ear.rsp = true;
+ 		break;
+ 	case 15:
+-		if (mic.mclk) {
++		if (mic.mclk && codec_users == 0) {
+ 			afe_clk(token, 0x305, 9600000, 0);
+ 		} else {
+ 			ear.rsp = true;
+@@ -4170,7 +4203,7 @@
+ 		                            "codec off", "codec clock off" };
+ 	uint32_t s = ear_step;
+ 	if (s == 0) {
+-		if (!ear_cmd || !afe_go || mic.step != 0) {
++		if (!ear_cmd || !afe_go || !mic_steady()) {
+ 			return;
+ 		}
+ 		ear_cmd = false;
+@@ -4181,7 +4214,7 @@
+ 		return;
+ 	}
+ 	if (s == EAR_HOLD) {
+-		if (!ear_hold) {
++		if (!ear_hold && mic_steady()) {
+ 			ear_go(EAR_OFF);
+ 		}
+ 		return;
+@@ -4201,7 +4234,7 @@
+ 	case 12: ear.up = false; break;
+ 	case 13: ear.ibit = false; break;
+ 	case 15:
+-		mic.mclk = false;
++		mic.mclk = mic.mclk && codec_users != 0;
+ 		printf("SWEET EAR: done, %s\n", ear_good ? "every step ok" : "with errors");
+ 		break;
+ 	default: break;
+@@ -4632,7 +4665,7 @@
+ 		snd_route = c[6] == '1';
+ 		snprintf(out, n, "programs' sound: %s", snd_route ? "earpiece" : "speaker");
+ 	} else if (strcmp(c, "ear") == 0) {             /* 0328: 2 s of tone from the earpiece */
+-		if (ear_step != 0 || mic.step != 0) {
++		if (ear_step != 0 || !mic_steady()) {
+ 			snprintf(out, n, "busy");
+ 		} else {
+ 			ear_cmd = true;
