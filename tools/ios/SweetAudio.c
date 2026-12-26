@@ -211,7 +211,7 @@ mic_thread(void *arg)
 	return NULL;
 }
 
-/* the server's input buffer for the device time "at": the one microphone on both channels */
+/* the server's input buffer for the device time "at", mono */
 static void
 mic_read(float *out, UInt32 n, Float64 at)
 {
@@ -226,7 +226,7 @@ mic_read(float *out, UInt32 n, Float64 at)
 		gMicEarly += f + n > have;
 		for (UInt32 k = 0; k < n; k++) {
 			int v = ring[(k0 + k) % MIC_RING];
-			out[2 * k] = out[2 * k + 1] = (float)v / 32768.0f;
+			out[k] = (float)v / 32768.0f;
 			peak = abs(v) > peak ? abs(v) : peak;
 		}
 		gMicFrames += n;
@@ -234,7 +234,7 @@ mic_read(float *out, UInt32 n, Float64 at)
 			gMicPeak = (UInt32)peak;
 		}
 	} else {
-		memset(out, 0, n * 8);
+		memset(out, 0, n * 4);
 	}
 	gMicReading--;
 }
@@ -288,10 +288,11 @@ static OSStatus config_change(void *s, ObjID o, UInt64 a, void *i) { return o ==
 
 /* ---- properties: one function gives a property's value; the size alone with out NULL ---- */
 static AudioStreamBasicDescription
-format(void)
+format(ObjID o)
 {
+	UInt32 ch = o == kInput ? 1 : 2;        /* mono: the gain control in the iPhone X's microphone tuning takes nothing else */
 	AudioStreamBasicDescription f = { RATE, kAudioFormatLinearPCM,
-		kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked, 8, 1, 8, 2, 32, 0 };
+		kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked, 4 * ch, 1, 4 * ch, ch, 32, 0 };
 	return f;
 }
 
@@ -510,13 +511,13 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		case 'cstb':
 			PUT(UInt32, 1);
 		case 'dch2': {
-			UInt32 c[2] = { 1, 2 };
+			UInt32 c[2] = { 1, input && !hawk ? 1 : 2 };
 			return list(c, 2, sizeof(UInt32), room, size, out);
 		}
 		case 'srnd': {
 			AudioChannelLayout l;
 			memset(&l, 0, sizeof(l));
-			l.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+			l.mChannelLayoutTag = input && !hawk ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo;
 			PUT(AudioChannelLayout, l);
 		}
 		}
@@ -542,10 +543,10 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		PUT(UInt32, 0);
 	case 'sfmt':
 	case 'pft ':
-		PUT(AudioStreamBasicDescription, format());
+		PUT(AudioStreamBasicDescription, format(o));
 	case 'sfma':
 	case 'pfta': {
-		RangedDesc r = { format(), { RATE, RATE } };
+		RangedDesc r = { format(o), { RATE, RATE } };
 		return list(&r, 1, sizeof(r), room, size, out);
 	}
 	}
@@ -651,7 +652,7 @@ set_data(void *s, ObjID o, pid_t p, const Addr *a, UInt32 qs, const void *q, UIn
 		return 0;
 	}
 	const AudioStreamBasicDescription *f = v;
-	return n == sizeof(*f) && f->mSampleRate == RATE && f->mFormatID == kAudioFormatLinearPCM && f->mChannelsPerFrame == 2 &&
+	return n == sizeof(*f) && f->mSampleRate == RATE && f->mFormatID == kAudioFormatLinearPCM && f->mChannelsPerFrame == format(o).mChannelsPerFrame &&
 	    f->mBitsPerChannel == 32 ? 0 : '!dat';
 }
 
