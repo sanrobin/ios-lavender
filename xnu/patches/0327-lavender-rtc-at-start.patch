@@ -1,0 +1,65 @@
+lavender: the clock starts from the PM660's RTC
+
+iOS started in 1969 every time; once the network set the date, the power
+log archived each day since then. boot-arg rtcoff=SECONDS: UTC minus RTC.
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1357,6 +1357,47 @@
+ 	PESetUTCTimeOfDay(secs, 0);
+ }
+ 
++/*
++ * 0327: the PM660's battery-backed clock (seconds, 0x6048, SID 0). It only counts; what it lacks to
++ * UTC belongs to the phone and comes as boot-arg rtcoff=SECONDS (without it: 0 as before, iOS starts
++ * in 1969). Read once, before any other user of the PMIC reads runs; then the uptime is added.
++ */
++extern "C" int lavender_pmic_read(unsigned sid, unsigned addr, uint8_t *out);
++
++static clock_sec_t
++lavender_rtc_utc(void)
++{
++	static bool done;
++	static uint64_t base;           /* UTC at mach_continuous_time() 0 */
++	uint64_t up;
++	absolutetime_to_nanoseconds(mach_continuous_time(), &up);
++	up /= NSEC_PER_SEC;
++	if (!done) {
++		uint64_t off = 0;
++		uint8_t b[5] = { 0 };
++		int e = -1;
++		done = true;
++		if (!PE_parse_boot_argn("rtcoff", &off, sizeof(off)) || off == 0) {
++			return 0;
++		}
++		for (int k = 0; k < 3; k++) {   /* again if the lowest byte wrapped meanwhile */
++			e = 0;
++			for (unsigned i = 0; i < 5; i++) {
++				e |= lavender_pmic_read(0, 0x6048 + (i & 3), &b[i]);
++			}
++			if (e || b[4] >= b[0]) {
++				break;
++			}
++		}
++		uint32_t rtc = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
++		if (e == 0 && rtc + off > up) {
++			base = rtc + off - up;
++		}
++		printf("SWEET RTC: %u s, error %d, UTC %llu\n", rtc, e, base ? base + up : 0ull);
++	}
++	return base ? (clock_sec_t)(base + up) : 0;
++}
++
+ void
+ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ {
+@@ -1365,6 +1406,9 @@
+ 	*secs = 0;
+ 	if (gIOPlatform) {
+ 		gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
++	}
++	if (*secs == 0) {
++		*secs = lavender_rtc_utc();
+ 	}
+ 
+ 	assert(nsecs < NSEC_PER_SEC);
