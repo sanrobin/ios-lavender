@@ -1,0 +1,94 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0319: a sound starts when the speaker runs, not before
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2963,7 +2963,7 @@
+  * time of frame 0; from then on the plug-in writes frame n at n modulo the ring before its time
+  * comes, and the link thread hands each buffer to the ADSP once its time is over, behind SA_PRIME
+  * silent ones. The clock is the 19.2 MHz counter; the I2S clock comes from the same crystal.
+- * The ADSP's stream is built when somebody plays and taken down 3 s after the last one stopped.
++ * The ADSP's stream is built when somebody plays and taken down 10 s after the last one stopped.
+  */
+ #define SA_N            32u
+ #define SA_FRAMES       512u                    /* 10.7 ms */
+@@ -3012,6 +3012,15 @@
+ 	return 0;
+ }
+ 
++/* for callers' threads: not on the link threads' channel, whose wakeups are not for them */
++static void
++sa_nap(unsigned ms)
++{
++	static int chan;
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, sa_in_ms(ms));
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ uint64_t
+ sweet_audio_start(void)
+ {
+@@ -3020,7 +3029,25 @@
+ 	}
+ 	bzero((void *)sa.va, SA_RING);
+ 	sa.fails = 0;
++	/*
++	 * 0319: frame 0 is when the speaker runs, not when somebody asked for it: building the stream
++	 * takes longer than a key click, whose beginning was lost.
++	 */
++	uint64_t asked = mach_absolute_time(), until = sa_in_ms(1000);
++	bool built = sa.step != SA_PLAY;
++	sa.t0 = 0;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	sa.want = 1;
++	thread_wakeup((event_t)&ud.sleep_chan);
++	while (afe_go && sa.step != SA_PLAY && sa.fails == 0 && mach_absolute_time() < until) {
++		sa_nap(2);
++	}
+ 	uint64_t t0 = mach_absolute_time();
++	if (built) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(t0 - asked, &ns);
++		printf("SWEET SND: the speaker ran %u ms after it was asked for (step %u)\n", (uint32_t)(ns / 1000000), sa.step);
++	}
+ 	sa.t0 = t0;
+ 	__asm__ volatile ("dmb ish" ::: "memory");
+ 	sa.gen++;
+@@ -3080,7 +3107,7 @@
+ static unsigned
+ sa_ms(unsigned t)
+ {
+-	return sa.step == SA_PLAY ? 5 : t > 6000 && sa.step == 0 && !sa.want ? 50 : 10;
++	return sa.step == SA_PLAY ? 5 : sa.step != 0 || sa.want ? 2 : t > 6000 && sa.step == 0 ? 50 : 10;
+ }
+ 
+ static void
+@@ -3109,6 +3136,9 @@
+ sa_pump(void)
+ {
+ 	uint64_t now = mach_absolute_time();
++	if (sa.t0 == 0) {                               /* 0319: start() is about to say when */
++		return;
++	}
+ 	if (sa.seen != sa.gen) {
+ 		sa.seen = sa.gen;
+ 		__asm__ volatile ("dmb ish" ::: "memory");
+@@ -3231,7 +3261,7 @@
+ 		                            "open device", "route", "format", "run", "play", "close stream", "close device",
+ 		                            "port stop", "clock off" };
+ 	if (sa.step == 0) {
+-		if (!sa.want || sa.va == 0 || sa.fails >= 3) {
++		if (!sa.want || !afe_go || sa.va == 0 || sa.fails >= 3) {
+ 			return;
+ 		}
+ 		if (!sa.smmu) {
+@@ -3258,7 +3288,7 @@
+ 			return;
+ 		}
+ 		if (sa.idle == 0) {
+-			sa.idle = sa_in_ms(3000);
++			sa.idle = sa_in_ms(10000);      /* 0319: was 3 s; the next key click is then quick */
+ 			return;
+ 		}
+ 		if (mach_absolute_time() < sa.idle) {
