@@ -47,6 +47,8 @@ typedef signed char BOOL;
 @class Protocol;
 extern Protocol *objc_getProtocol(const char *);
 extern int class_addProtocol(Class, Protocol *);
+typedef void (*IMP)(void);
+extern IMP class_replaceMethod(Class, SEL, IMP, const char *);
 extern const char *sel_getName(SEL);
 struct objc_method_description { SEL name; char *types; };
 extern struct objc_method_description protocol_getMethodDescription(Protocol *, SEL, BOOL, BOOL);
@@ -2406,6 +2408,57 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 }
 @end
 
+/*
+ * Vision runs its networks with Metal Performance Shaders on the default Metal
+ * device, and MPS aborts on a GPU that is not Apple's ("Failed to get
+ * MPSDevice": the photo wallpaper). Vision takes the CPU when it has no Metal
+ * device, so its own question for one is answered with none.
+ */
+static id
+no_device(id self, SEL s)
+{
+	(void)self;
+	(void)s;
+	return (id)0;
+}
+static void
+vision_on_cpu(void)
+{
+	static BOOL done;
+	Class c = done ? (Class)0 : (Class)objc_getClass("VNProcessingDevice");
+	if (c) {
+		done = 1;
+		class_replaceMethod(object_getClass((id)c), sel_registerName("defaultMetalDevice"), (IMP)no_device, "@16@0:8");
+		say("SweetMetal: Vision: its networks run on the CPU");
+	}
+}
+
+/*
+ * CoreImage takes OpenGL when the Metal device is not of an Apple family it
+ * knows (0x1949a2f1c), and calls null functions: there is no OpenGL ES here
+ * (Safari and Photos, a long press on a picture). Without that context
+ * +contextWithOptions: gives nil instead.
+ */
+static id
+no_gl_context(id self, SEL s, id options)
+{
+	(void)self;
+	(void)s;
+	(void)options;
+	say("SweetMetal: CoreImage asked for an OpenGL context: none");
+	return (id)0;
+}
+static void
+coreimage_without_gl(void)
+{
+	static BOOL done;
+	Class c = done ? (Class)0 : (Class)objc_getClass("CIContext");
+	if (c) {
+		done = 1;
+		class_replaceMethod(object_getClass((id)c), sel_registerName("internalGLContextWithOptions:"), (IMP)no_gl_context, "@24@0:8@16");
+	}
+}
+
 /* --- the device --- */
 @implementation SweetMetalDevice
 
@@ -2415,6 +2468,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	snprintf(t, sizeof(t), "SweetMetal: -initWithAcceleratorPort: %u", port);
 	say(t);
 	/* the test program, the window server while it goes well, and the apps in APPS_FILE */
+	coreimage_without_gl();
 	const BOOL test = strcmp(getprogname(), "sweet-gputest") == 0;
 	window = strcmp(getprogname(), "backboardd") == 0;
 	if (!test && !(dev.conn && (window ? ws_allowed() : app_allowed()))) {
@@ -2422,6 +2476,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	}
 	lenient = !test;
 	if (!window && !test) {
+		vision_on_cpu();
 		swc_cache_dir("/private/var/sweet-shaders-apps");       /* apps can write there: never read by the window server */
 	}
 	self = [super init];
@@ -2486,7 +2541,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 - (uint64_t)iosurfaceReadOnlyTextureAlignmentBytes { return 32; }        /* other rows: refresh() */
 /* the half registers; QuartzCore has its fragment shaders in half precision only (fixed_frag_lph_*) */
 - (BOOL)supportsNativeHardwareFP16 { return 1; }
-- (BOOL)supportsFamily:(int64_t)f { (void)f; return 0; }
+- (BOOL)supportsFamily:(int64_t)f { (void)f; coreimage_without_gl(); vision_on_cpu(); return 0; }  /* loaded after the device was made */
 - (BOOL)supportsFeatureSet:(uint64_t)f { (void)f; return 0; }
 - (id)vendorName
 {

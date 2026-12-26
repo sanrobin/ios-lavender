@@ -210,8 +210,7 @@ ls_query(struct sg_device *d)
 
 /*
  * Go file "lsr": registers what /private/var/sweet-ls.txt names, one a line:
- * "f PATH" a framework with its extensions. (-registerPlugin: is not for
- * this: it never returned on lavender.)
+ * "u PATH" forgets an extension, "f PATH" a framework with its extensions.
  */
 extern long read(int, void *, unsigned long);
 void
@@ -231,12 +230,18 @@ ls_register_list(struct sg_device *d)
 			i++;
 		}
 		b[i++] = 0;
-		if (l[0] != 'f' || l[1] != ' ') {
+		if ((l[0] != 'f' && l[0] != 'u') || l[1] != ' ') {
 			continue;
 		}
 		id s = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), l + 2);
 		id u = M(id, id, int)(objc_getClass("NSURL"), S("fileURLWithPath:isDirectory:"), s, 1);
 		ls_done = ls_ok = 0;
+		if (l[0] == 'u') {
+			ls_ok = M(signed char, id)(ws, S("unregisterPlugin:"), u);
+			snprintf(t, sizeof(t), "lsr: forget: %d: %s", ls_ok, l + 2);
+			sg_log(d, t);
+			continue;
+		}
 		{
 			M(void, id, void (^)(int, id))(ws, S("rebuildDatabaseContentForFrameworkAtURL:completionHandler:"), u, ^(int ok, id e) {
 				if (!ok && e) {
