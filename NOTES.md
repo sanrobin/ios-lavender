@@ -50,6 +50,11 @@
   - The ADSP reaches DIAG with RESUME_TX naming the receiver (fixed in 0314).
   - **0315 (CI 51907113206, tmp/ap315): type 2; MAX98937 set up as in lavender's max98937.c (LineageOS lineage-20, techpack/audio) but quieter (volume 0x20, gain 1); 2 s tone from the AFE itself (AFE_PORTS_CMD_DTMF_CTL 0x10102, 1336 + 770 Hz) about 16 s after the ADSP starts.** Building, not tested.
   - After the tone: ASM/ADM streams (needs memory shared through the LPASS SMMU, sCR0 0x00200626), then a sound driver iOS can use.
+- **SOUND DRIVER for iOS (user, 2026-12-26: after the 0315 test), plan from reading the 20H392 files, nothing built yet:**
+  - mediaserverd's CoreAudio loads `*.driver` bundles from /System/Library/Audio/Plug-Ins/HAL (and /Library/Apple/Audio/Plug-Ins/HAL) in the public AudioServerPlugIn format (AudioServerPlugIn.h; Info.plist CFPlugInTypes 443ABAB8-E7B3-491A-B985-BEB9187030DB, as AppleUSBAudio.driver has). It also still talks to kernel IOAudio2Device services (AMCP::IOAudio2), the way of the real iPhone; private interface, second choice.
+  - First choice: our own plug-in, one output device 48 kHz stereo 16 bit; its samples go to a ring buffer shared with the kernel, the kernel feeds the ADSP (ASM stream -> ADM -> AFE port 0x1000), amp on and off with the stream.
+  - Routing (silent switch, volume, "Speaker" port) is /Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin, moved to HAL.disabled by tools/sweet-root-tweaks.py because it crashed mediaserverd without sound hardware. It has to come back once our device exists, or its part be replaced.
+  - Order: tone (0315), ASM stream from a kernel buffer, plug-in, VirtualAudio.
 - **Remaining audio ideas (weak):**
   - Diff the ADSP's SMEM/SMP2P state against Android (root shell can read /sys/kernel/debug/ipc_logging; SMEM items via a root dd of the SMEM region is not possible from Android userspace without /dev/mem).
   - Try AFE commands with APR dest domain/port variants (e.g. dest port 0 / src port per q6afe "apr_register" handle) and AFE_CMD_GET_PARAM / AFE_SERVICE version query (AVCS_CMD_GET_FWK_VERSION 0x1292C lists services and their versions: check whether AFE is listed as present).
