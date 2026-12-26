@@ -1,0 +1,298 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0314: the ADSP's debug messages (DIAG over QRTR)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -20,6 +20,7 @@
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/locks.h>
+ #include <sys/kpi_mbuf.h>
+@@ -1323,7 +1324,7 @@
+ static struct { uint32_t id, size; bool used; } gl_ri[160];
+ static unsigned gl_ri_n;
+ static bool gl_link_up, gl_remote_open, gl_open_acked, apr_started;
+-static uint8_t gl_rxbuf[4096];
++static uint8_t gl_rxbuf[20480];         /* 0314: DIAG packets can be 16 KiB (was 4096) */
+ static unsigned apr_tx, apr_rx;
+ /*
+  * 0180: boot 64: the ADSP took GET_STATE at link-up + 20 ms (RX_DONE_W_REUSE) and never
+@@ -1429,6 +1430,27 @@
+ static uint32_t qr_notif_port = ~0u;
+ static uint16_t qr_txn = 1;
+ static void qr_data(uint32_t dst_port, const void *pl, uint32_t len);
++static bool qr_data_from(uint32_t src_port, uint32_t dst_port, const void *pl, uint32_t len);
++/*
++ * 0314: the ADSP's own debug messages (DIAG), to see where its audio PD stops. As Android's
++ * diagfwd_socket.c: DIAG on the LPASS is a client of QRTR service 0x1001; the apps side serves
++ * instance 64 (control), 66 (data) and 68 (DCI). Announce them after HELLO. When the feature
++ * mask (control message 8) comes, answer with ours, real time mode, and "all messages on" for
++ * every SSID range the ADSP reports (24; after 1 s without a report: Android's own table).
++ * Everything received on these ports is kept as {ms, port, length, bytes} for the PC:
++ * UDP 5142 "SDRD" offset -> "SDRA" offset, total, bytes (tools/sweet-diag.py).
++ */
++#define DG_SVC          0x1001u
++#define DG_PORT         0x4100u         /* + 64, 66, 68 */
++#define DG_BUF          (2u << 20)
++static uint8_t *dg_buf;
++static uint32_t dg_len, dg_lost, dg_pkts, dg_peer = ~0u;
++static unsigned dg_step, dg_feat_t, dg_sent;
++static bool dg_feat;
++static struct { uint16_t first, last; } dg_ssid[96];
++static unsigned dg_ssid_n;
++static void dg_rx(uint32_t port, uint32_t src_port, const uint8_t *q, uint32_t len, uint32_t left);
++static void dg_tick(unsigned t);
+ static void pdr_register(const char *path);
+ static void ssctl_event(const char *ss, uint32_t ev);
+ static uint32_t qr_ssctl_port = ~0u;
+@@ -1754,10 +1776,12 @@
+ 			gl_rx_peek(16, gl_rxbuf + got, m[2]);
+ 			got += m[2];
+ 		}
+-		printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : cmd == 16 ? "TRACER_PKT" : "TX_DATA_CONT",
++		if (p1 != qr_rcid) printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : cmd == 16 ? "TRACER_PKT" : "TX_DATA_CONT",
+ 		    p1, p2, m[2], m[3]);
+ 		if (m[3] == 0) {
+-			gl_hex("data", gl_rxbuf, MIN(got, 32));
++			if (p1 != qr_rcid) {
++				gl_hex("data", gl_rxbuf, MIN(got, 32));
++			}
+ 			int xk = xch_rcid(p1);
+ 			gl_cmd(14, xk >= 0 ? xch[xk].lcid : p1 == qr_rcid ? QR_LCID : GL_LCID, p2);   /* RX_DONE_W_REUSE */
+ 			if (xk >= 0) {
+@@ -1804,7 +1828,7 @@
+ 				break;
+ 			}
+ 		}
+-		printf("SWEET ADSP: glink rx %s lcid %u intent %u\n", cmd == 6 ? "RX_DONE" : "RX_DONE_W_REUSE", p1, p2);
++		if (p1 != qr_rcid) printf("SWEET ADSP: glink rx %s lcid %u intent %u\n", cmd == 6 ? "RX_DONE" : "RX_DONE_W_REUSE", p1, p2);
+ 		return 8;
+ 	case 3: case 7: case 8: case 11: case 13: case 15:
+ 		printf("SWEET ADSP: glink rx cmd %u p1 %u p2 0x%x\n", cmd, p1, p2);
+@@ -1948,6 +1972,7 @@
+ 			afe_go = true;
+ 		}
+ 		afe_tick();
++		dg_tick(t);
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+ 			if (avail < 8 || avail > gl_rx_len) {
+@@ -1972,17 +1997,23 @@
+ static void
+ qr_data(uint32_t dst_port, const void *pl, uint32_t len)
+ {
++	(void)qr_data_from(QR_MY_PORT, dst_port, pl, len);
++}
++
++static bool
++qr_data_from(uint32_t src_port, uint32_t dst_port, const void *pl, uint32_t len)
++{
+ 	uint32_t m[4 + 8 + 32];
+ 	unsigned i;
+ 	uint32_t al = (len + 3) & ~3u;
+ 	if (al > 128) {
+-		return;
++		return false;
+ 	}
+ 	for (i = 0; i < qr_ri_n && (qr_ri[i].used || qr_ri[i].size < 32 + al); i++) {
+ 	}
+ 	if (i == qr_ri_n || qr_node == ~0u) {
+-		printf("SWEET QRTR: cannot send DATA (intent %u/%u node %u)\n", i, qr_ri_n, qr_node);
+-		return;
++		if (src_port == QR_MY_PORT) printf("SWEET QRTR: cannot send DATA (intent %u/%u node %u)\n", i, qr_ri_n, qr_node);
++		return false;
+ 	}
+ 	bzero(m, sizeof(m));
+ 	m[0] = 9 | (QR_LCID << 16);
+@@ -1992,7 +2023,7 @@
+ 	m[4] = 1;
+ 	m[5] = 1;                               /* DATA */
+ 	m[6] = 1;
+-	m[7] = QR_MY_PORT;
++	m[7] = src_port;
+ 	m[8] = 0;
+ 	m[9] = len;
+ 	m[10] = qr_node;
+@@ -2000,7 +2031,135 @@
+ 	memcpy(&m[12], pl, len);
+ 	qr_ri[i].used = true;
+ 	if (gl_write(m, 16 + 32 + al) == 0) {
+-		printf("SWEET QRTR: tx DATA %u bytes -> node %u port %u (intent %u)\n", len, qr_node, dst_port, qr_ri[i].id);
++		if (src_port == QR_MY_PORT) printf("SWEET QRTR: tx DATA %u bytes -> node %u port %u (intent %u)\n", len, qr_node, dst_port, qr_ri[i].id);
++		return true;
++	}
++	qr_ri[i].used = false;
++	return false;
++}
++
++/* one packet for a DIAG port: keep it for the PC, act on control messages */
++static void
++dg_rx(uint32_t port, uint32_t src_port, const uint8_t *q, uint32_t len, uint32_t left)
++{
++	uint64_t ns;
++	uint32_t h[2], n = MIN(len, left);
++	dg_pkts++;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	h[0] = (uint32_t)(ns / 1000000);
++	h[1] = (port - DG_PORT) << 16 | (n & 0xffff);
++	if (dg_buf == NULL || dg_len + 8 + n > DG_BUF) {
++		dg_lost++;
++	} else {
++		memcpy(dg_buf + dg_len, h, 8);
++		memcpy(dg_buf + dg_len + 8, q, n);
++		dsb_sy();
++		dg_len += 8 + n;
++	}
++	if (port != DG_PORT + 64) {
++		return;
++	}
++	dg_peer = src_port;
++	for (uint32_t i = 0; i + 8 <= n;) {
++		uint32_t id, l;
++		memcpy(&id, q + i, 4);
++		memcpy(&l, q + i + 4, 4);
++		if (l > n - i - 8) {
++			printf("SWEET DIAG: control message %u: %u bytes, cut\n", id, l);
++			break;
++		}
++		if (id == 8) {
++			printf("SWEET DIAG: feature mask from port 0x%x\n", src_port);
++			gl_hex("features", q + i + 8, MIN(l, 32u));
++			dg_feat = true;
++		} else if (id == 24 && l >= 8) {
++			uint32_t cnt;
++			memcpy(&cnt, q + i + 12, 4);
++			for (uint32_t k = 0; k < cnt && 8 + 4 * (k + 1) <= l && dg_ssid_n < 96; k++) {
++				memcpy(&dg_ssid[dg_ssid_n++], q + i + 16 + 4 * k, 4);
++			}
++			printf("SWEET DIAG: %u SSID ranges reported, %u kept\n", cnt, dg_ssid_n);
++		} else if (id != 1) {
++			printf("SWEET DIAG: control message %u, %u bytes\n", id, l);
++			gl_hex("diag", q + i + 8, MIN(l, 32u));
++		}
++		i += 8 + l;
++	}
++}
++
++/* every 10 ms: the next step of the DIAG handshake, one packet at a time */
++static void
++dg_tick(unsigned t)
++{
++	static const uint16_t tab[][2] = {
++		{ 0, 134 }, { 500, 506 }, { 1000, 1007 }, { 2000, 2008 }, { 3000, 3014 }, { 4000, 4010 },
++		{ 4500, 4584 }, { 4600, 4616 }, { 5000, 5036 }, { 5500, 5517 }, { 6000, 6081 }, { 6500, 6521 },
++		{ 7000, 7003 }, { 7100, 7111 }, { 7200, 7201 }, { 8000, 8000 }, { 8500, 8532 }, { 9000, 9008 },
++		{ 9500, 9521 }, { 10200, 10210 }, { 10251, 10255 }, { 10300, 10300 }, { 10350, 10377 },
++		{ 10400, 10416 }, { 10500, 10505 }, { 10600, 10620 }, { 0xc000, 0xc063 },
++	};
++	if (dg_step < 3) {
++		if (!qr_hello_rx || !qr_hello_tx || qr_node == ~0u) {
++			return;
++		}
++		if (dg_buf == NULL) {
++			dg_buf = kalloc_data(DG_BUF, Z_WAITOK);
++			if (dg_buf == NULL) {
++				return;
++			}
++		}
++		for (unsigned i = 0; i < qr_ri_n; i++) {
++			if (!qr_ri[i].used && qr_ri[i].size >= 52) {
++				uint32_t w[4] = { DG_SVC, 64 + 2 * dg_step, 1, DG_PORT + 64 + 2 * dg_step };
++				qr_ctrl(4, w);          /* NEW_SERVER */
++				printf("SWEET DIAG: t=%u ms: service 0x%x instance %u announced\n", t * 10, w[0], w[1]);
++				dg_step++;
++				return;
++			}
++		}
++		return;
++	}
++	if (!dg_feat) {
++		return;
++	}
++	if (dg_feat_t == 0) {
++		dg_feat_t = t;
++	}
++	if (dg_step == 3) {
++		/* FEATURE: mask support, unencoded frames (6), central masks (11), sockets (13) */
++		uint32_t m[4] = { 8, 8, 4, 1u << 0 | 1u << 6 | 1u << 11 | 1u << 13 };
++		if (qr_data_from(DG_PORT + 64, dg_peer, m, sizeof(m))) {
++			dg_step++;
++		}
++	} else if (dg_step == 4) {
++		/* DIAGMODE version 1: sleep vote 1, real time 1 */
++		uint32_t m[11] = { 3, 36, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
++		if (qr_data_from(DG_PORT + 64, dg_peer, m, sizeof(m))) {
++			dg_step++;
++		}
++	} else if (dg_ssid_n == 0) {
++		if (t - dg_feat_t >= 100) {
++			for (dg_ssid_n = 0; dg_ssid_n < sizeof(tab) / sizeof(tab[0]); dg_ssid_n++) {
++				dg_ssid[dg_ssid_n].first = tab[dg_ssid_n][0];
++				dg_ssid[dg_ssid_n].last = tab[dg_ssid_n][1];
++			}
++			printf("SWEET DIAG: no SSID report: Android's table\n");
++		}
++	} else {
++		while (dg_sent < dg_ssid_n) {
++			/* F3 mask: stream 1, status 2 (all on), mode 0, range, one mask word */
++			struct { uint32_t cmd, len; uint8_t stream, status, mode; uint16_t first, last; uint32_t n, mask; }
++			__attribute__((packed)) f = { 11, 15, 1, 2, 0, dg_ssid[dg_sent].first, dg_ssid[dg_sent].last, 1, ~0u };
++			if (!qr_data_from(DG_PORT + 64, dg_peer, &f, sizeof(f))) {
++				break;
++			}
++			if (++dg_sent == dg_ssid_n) {
++				printf("SWEET DIAG: t=%u ms: messages on for %u ranges\n", t * 10, dg_sent);
++			}
++		}
++	}
++	if ((t % 500) == 0) {
++		printf("SWEET DIAG: t=%u ms: %u packets, %u bytes, %u lost\n", t * 10, dg_pkts, dg_len, dg_lost);
+ 	}
+ }
+ 
+@@ -2157,12 +2316,20 @@
+ 	case 1: {               /* DATA */
+ 		const uint8_t *q = d + 32;
+ 		uint32_t ql = MIN(h[5], len - 32);
+-		printf("SWEET QRTR: rx DATA %u bytes node %u port 0x%x -> node %u port 0x%x confirm %u\n", h[5], h[2], h[3],
++		bool dg = h[7] == DG_PORT + 64 || h[7] == DG_PORT + 66 || h[7] == DG_PORT + 68;
++		if (dg) {
++			dg_rx(h[7], h[3], q, h[5], len - 32);
++		} else printf("SWEET QRTR: rx DATA %u bytes node %u port 0x%x -> node %u port 0x%x confirm %u\n", h[5], h[2], h[3],
+ 		    h[6], h[7], h[4]);
+-		gl_hex("qmi", q, MIN(ql, 32u));
++		if (!dg) {
++			gl_hex("qmi", q, MIN(ql, 32u));
++		}
+ 		if (h[4]) {             /* confirm_rx: RESUME_TX back to the sender */
+-			uint32_t r[4] = { h[2], h[3], 0, 0 };
++			uint32_t r[4] = { h[6], h[7], 0, 0 };   /* 0314: names the receiver, us (was the sender) */
+ 			qr_ctrl(7, r);
++		}
++		if (dg) {
++			break;
+ 		}
+ 		if (ql >= 7 && h[3] == qr_ssctl_port && h[3] != qr_notif_port) {
+ 			uint32_t res = ~0u, i = 7;
+@@ -3204,6 +3371,17 @@
+ 			uint32_t r[3] = { h[0], h[1], (uint32_t)st };
+ 			memcpy(reply + 4, r, 12);
+ 			rlen = 16;
++		} else if (memcmp(buf, "SDRD", 4) == 0 && got >= 8) {   /* 0314: the kept DIAG packets */
++			uint32_t r[2], n;
++			memcpy(&r[0], buf + 4, 4);
++			r[1] = dg_len;
++			n = r[0] < r[1] ? MIN(r[1] - r[0], 1024u) : 0;
++			memcpy(reply, "SDRA", 4);
++			memcpy(reply + 4, r, 8);
++			if (n) {
++				memcpy(reply + 12, dg_buf + r[0], n);
++			}
++			rlen = 12 + n;
+ 		} else if (memcmp(buf, "SCMD", 4) == 0) {
+ 			buf[got] = 0;
+ 			memcpy(reply, "SCMA", 4);
