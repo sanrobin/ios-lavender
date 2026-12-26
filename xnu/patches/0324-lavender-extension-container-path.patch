@@ -1,0 +1,65 @@
+lavender: an app extension gets a container path
+
+PlugInKit raises "plugin has invalid sandbox or container" in every app
+extension: sandbox_container_path_for_pid (op 4) said ENOENT. An extension
+asking about itself now gets its home directory; others as before.
+
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -285,7 +285,7 @@
+  * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+  * "profile not found"). SWEET runs without a sandbox: operations succeed
+  * (checks allow, profile init is accepted); the few that must return
+- * data (container paths) fail with ENOENT; extension tokens: 0322. The first
++ * data fail with ENOENT; extension tokens: 0322, container paths: 0324. The first
+  * use of each operation number is logged.
+  */
+ static uint64_t sweet_sandbox_seen;
+@@ -346,6 +346,39 @@
+ 	return copyout(&h, (user_addr_t)a[2], sizeof(h));
+ }
+ 
++/*
++ * 0324: an app extension asks for its own container before it does anything else, and PlugInKit
++ * raises "plugin has invalid sandbox or container" without an answer (the Photos picker, widgets,
++ * Siri and Spotlight helpers all died so). There are no containers here: it gets the home directory
++ * it already has. Every other question is answered as before: ENOENT.
++ * { pid, audit token or 0, char *out, its size, 0 }
++ */
++static int
++sweet_sandbox_container(struct proc *p, user_addr_t arg)
++{
++	static const char home[] = "/private/var/mobile";
++	uint64_t a[5];
++	int e = copyin(arg, a, sizeof(a));
++	if (e) {
++		return e;
++	}
++	if (a[0] != (uint64_t)proc_pid(p) || a[1] || !a[2] || a[3] < sizeof(home)) {
++		return ENOENT;
++	}
++	vnode_t vp = proc_getexecutablevnode(p);
++	if (!vp) {
++		return ENOENT;
++	}
++	int len = MAXPATHLEN;
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	bool appex = path && vn_getpath(vp, path, &len) == 0 && strnstr(path, ".appex/", MAXPATHLEN) != NULL;
++	vnode_put(vp);
++	if (path) {
++		kfree_data(path, MAXPATHLEN);
++	}
++	return appex ? copyout(home, (user_addr_t)a[2], sizeof(home)) : ENOENT;
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -357,6 +390,7 @@
+ 	}
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
++		return sweet_sandbox_container(p, arg);
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	case 5:
