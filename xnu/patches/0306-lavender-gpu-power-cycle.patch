@@ -1,0 +1,205 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0306: GPU restart with a power cycle
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -244,16 +244,21 @@
+ 	return 0;
+ }
+ 
++/* 0306: the core's power is off for a moment (gpu_power_cycle): its registers must not be touched */
++static volatile int gpu_off;
++
+ static inline void
+ gw(uint32_t reg, uint32_t v)
+ {
+-	wr(gpu, reg * 4, v);
++	if (!gpu_off) {
++		wr(gpu, reg * 4, v);
++	}
+ }
+ 
+ static inline uint32_t
+ gr(uint32_t reg)
+ {
+-	return rd(gpu, reg * 4);
++	return gpu_off ? 0 : rd(gpu, reg * 4);
+ }
+ 
+ static uint32_t
+@@ -794,8 +799,9 @@
+ 	gw(0x800, (uint32_t)g.ring_pa); gw(0x801, (uint32_t)(g.ring_pa >> 32));
+ 	gw(0x802, 9u | (2u << 8) | (1u << 27));        /* 4 KiB ring, 32-byte blocks, no rptr update */
+ 	gw(0x38, 0);                    /* RBBM_INT_0_MASK: no interrupts */
+-	g.wptr = 0;
+-	gw(0x807, 0);
++	/* 0306: a soft reset leaves the read pointer where it was (boot 401: 112): go on from there; 0 after power-up */
++	g.wptr = gr(0x806) & 1023;
++	gw(0x807, g.wptr);
+ 	pkt7(72, 8);                    /* CP_ME_INIT, as a5xx_me_init for a512 */
+ 	ring_put(0x2f); ring_put(3); ring_put(0x20000000); ring_put(0); ring_put(0);
+ 	ring_put(0); ring_put(0); ring_put(0);
+@@ -991,6 +997,8 @@
+  * (DT system-voltage 0x40 up to 266 MHz, 0x80 up to 370 MHz), both at or
+  * below what the running system keeps CX at.
+  */
++static uint32_t gpu_mhz = 19;           /* 0306: to set again after a power cycle */
++
+ static void
+ gpu_clock(uint32_t mhz, char *out, size_t n)
+ {
+@@ -1005,6 +1013,7 @@
+ 		snprintf(out, n, "clock: 19, 200 or 300");
+ 		return;
+ 	}
++	gpu_mhz = mhz;
+ 	wr(gcc, 0x5200c, rd(gcc, 0x5200c) | (1u << 4));        /* gcc_gpu_gpll0_clk */
+ 	IODelay(10);
+ 	wr(gpucc, GPUCC_GFX3D_CMD + 4, cfg);
+@@ -2837,6 +2846,57 @@
+ }
+ 
+ /*
++ * 0306: the 3D core off and on, as Linux's a5xx_pm_suspend and the start in
++ * sweet_gpu_thread(): memory port halted, clocks off, outputs clamped, power
++ * domain collapsed; then the start's order. The SMMU and its bank 0 are in
++ * the other domain (CX) and stay.
++ */
++static int
++gpu_power_cycle(void)
++{
++	char t[160];
++	int i;
++	gw(0x3080, 0xf);                        /* VBIF_XIN_HALT_CTRL0 */
++	for (i = 0; i < 1000 && (gr(0x3081) & 0xf) != 0xf; i++) {
++		IODelay(10);
++	}
++	printf("SWEET GPU: power cycle: memory port halted %s (%08x)\n", i < 1000 ? "ok" : "NOT", gr(0x3081));
++	gw(0x3080, 0);
++	gpu_off = 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IODelay(200);                           /* reads already on their way */
++	wr(gpucc, GPUCC_RBBMTIMER_CBCR, rd(gpucc, GPUCC_RBBMTIMER_CBCR) & ~CBCR_ENABLE);
++	wr(gpucc, GPUCC_GFX3D_CBCR, rd(gpucc, GPUCC_GFX3D_CBCR) & ~CBCR_ENABLE);
++	IODelay(10);
++	wr(gpucc, GPUCC_GX_CLAMP_IO, rd(gpucc, GPUCC_GX_CLAMP_IO) | 1u);
++	wr(gpucc, GPUCC_GX_GDSCR, rd(gpucc, GPUCC_GX_GDSCR) | GDSC_COLLAPSE);
++	for (i = 0; i < 1000 && (rd(gpucc, GPUCC_GX_GDSCR) & GDSC_PWR_ON); i++) {
++		IODelay(10);
++	}
++	printf("SWEET GPU: power cycle: core power off: gdscr %08x\n", rd(gpucc, GPUCC_GX_GDSCR));
++	IODelay(200);
++	if (rcg_xo(GPUCC_GFX3D_CMD, "gfx3d")) {
++		return -1;
++	}
++	wr(gpucc, GPUCC_GX_BCR, 1);
++	IODelay(1);
++	wr(gpucc, GPUCC_GX_BCR, 0);
++	wr(gpucc, GPUCC_GX_CLAMP_IO, rd(gpucc, GPUCC_GX_CLAMP_IO) | (1u << 4));        /* AON reset */
++	IODelay(1);
++	wr(gpucc, GPUCC_GX_CLAMP_IO, rd(gpucc, GPUCC_GX_CLAMP_IO) & ~(1u << 4));
++	wr(gpucc, GPUCC_GX_CLAMP_IO, rd(gpucc, GPUCC_GX_CLAMP_IO) & ~1u);              /* clamp off */
++	if (gdsc_on(GPUCC_GX_GDSCR, "gpu_gx") || branch_on(gpucc, GPUCC_GFX3D_CBCR, "gfx3d") ||
++	    rcg_xo(GPUCC_RBBMTIMER_CMD, "rbbmtimer") || branch_on(gpucc, GPUCC_RBBMTIMER_CBCR, "rbbmtimer")) {
++		return -1;                      /* gpu_off stays: the registers do not answer */
++	}
++	IOSleep(1);
++	gpu_off = 0;
++	gpu_clock(gpu_mhz, t, sizeof(t));
++	printf("SWEET GPU: power cycle: on again, status %08x, %s\n", gr(0x4f5), t);
++	return 0;
++}
++
++/*
+  * 0305: a stopped GPU made to run again. Boot 400: a confined program that
+  * wrote the SMMU window was caught by the register protection, and the CP
+  * stopped there, for everybody. As Linux's a5xx_recover and a5xx_hw_init:
+@@ -2846,21 +2906,23 @@
+  * are never freed, so the CP can run until its first command turns
+  * translation off. sweet_gpu_mtx held.
+  */
+-static void
+-gpu_recover(char *out, size_t n)
++static int
++recover_try(int level, char *out, size_t n)
+ {
+ 	char t[240];
+ 	uint64_t r1 = 0, rc;
+-	int present = gpu_present_on, i;
++	int i;
+ 	uint64_t t0 = mach_absolute_time();
+-	gpu_hung = 1;                           /* nobody submits meanwhile */
+-	gpu_present_on = 0;
+-	printf("SWEET GPU: recover: status %08x cp err %08x protect %08x rptr %u wptr %u; reset\n",
++	printf("SWEET GPU: recover %d: status %08x cp err %08x protect %08x rptr %u wptr %u; reset\n", level,
+ 	    gr(0x4f5), gr(0xb1a), gr(0xb1c), gr(0x806), g.wptr & 1023);
+ 	gw(0x45, 1);                            /* RBBM_SW_RESET_CMD */
+ 	(void)gr(0x45);
+ 	gw(0x45, 0);
+ 	IODelay(100);
++	if (level == 2 && gpu_power_cycle()) {
++		snprintf(out, n, "recover 2: the core does not come back on");
++		return -1;
++	}
+ 	as_step = 0;                            /* the protection registers are gone too */
+ 	printf("SWEET GPU: recover: after reset: status %08x cp err %08x rptr %u wptr %u me %08x trust %u\n",
+ 	    gr(0x4f5), gr(0xb1a), gr(0x806), gr(0x807), gr(0x832), gr(0xf400));
+@@ -2870,7 +2932,7 @@
+ 	printf("SWEET GPU: recover: cp: %s\n", t);
+ 	if (gr(0x806) != (g.wptr & 1023)) {
+ 		snprintf(out, n, "recover: the CP does not start: %s", t);
+-		return;
++		return -1;
+ 	}
+ 	as_mode(0);
+ 	CBW(0x0, 0);                            /* translation off */
+@@ -2897,17 +2959,33 @@
+ 	if (i == 200 || gr(0xf400) != 0) {
+ 		gpu_report(t, sizeof(t));
+ 		snprintf(out, n, "recover: commands do not run: %s", t);
+-		return;
++		return -1;
+ 	}
+ 	/* what was in the ring is lost: its waiters may go on */
+ 	((volatile uint32_t *)(g.res + SUB_FENCE_OFF))[0] = sub_seq;
+ 	flush_dcache64((addr64_t)(g.res_pa + SUB_FENCE_OFF), 64, TRUE);
+ 	gw(0xb79, 0x1234abcdu);
+ 	gpu_hung = 0;
+-	gpu_present_on = present || present_wanted;
+-	snprintf(out, n, "recover: THE GPU RUNS AGAIN after %llu us, zap r1 %llu, status %08x rptr %u wptr %u",
+-	    us_since(t0), r1, gr(0x4f5), gr(0x806), g.wptr & 1023);
++	gpu_present_on = present_wanted;
++	snprintf(out, n, "recover %d: THE GPU RUNS AGAIN after %llu us, zap r1 %llu, status %08x rptr %u wptr %u",
++	    level, us_since(t0), r1, gr(0x4f5), gr(0x806), g.wptr & 1023);
+ 	printf("SWEET GPU: %s\n", out);
++	return 0;
++}
++
++/* LEVEL 1: soft reset only, 2: the core's power off and on, 0: 1, then 2 if that does not do */
++static void
++gpu_recover(int level, char *out, size_t n)
++{
++	gpu_hung = 1;                           /* nobody submits meanwhile */
++	gpu_present_on = 0;
++	if (level != 2 && recover_try(1, out, n) == 0) {
++		return;
++	}
++	if (level != 1) {
++		printf("SWEET GPU: %s\n", level == 0 ? out : "recover: power cycle");
++		(void)recover_try(2, out, n);
++	}
+ }
+ 
+ /*
+@@ -3000,8 +3078,8 @@
+ 		gpu_as_test(c[7] - '0', out, n);
+ 		return;
+ 	}
+-	if (strcmp(c, "gpu recover") == 0 && g.started) {       /* 0305 */
+-		gpu_recover(out, n);
++	if (strncmp(c, "gpu recover", 11) == 0 && g.started && !gpu_off) {      /* 0305; 0306: 1 or 2 */
++		gpu_recover(c[11] == ' ' && (c[12] == '1' || c[12] == '2') ? c[12] - '0' : 0, out, n);
+ 		return;
+ 	}
+ 	if (strncmp(c, "gpu protcntl ", 13) == 0 && c[13] >= '1' && c[13] <= '7') {
