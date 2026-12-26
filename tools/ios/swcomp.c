@@ -20,6 +20,7 @@
 #include "common/freedreno_dev_info.h"
 #include "util/ralloc.h"
 #include "util/blob.h"
+#include "util/half_float.h"
 #include "util/mesa-sha1.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -794,6 +795,7 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 			.min_filter = r->sampler.min_filter, .mag_filter = r->sampler.mag_filter, .mip_filter = r->sampler.mip_filter,
 			.address = { mode[r->sampler.address[0] & 7], mode[r->sampler.address[1] & 7], mode[r->sampler.address[2] & 7] },
 			.anisotropy = r->sampler.max_anisotropy, .pixel_coord = r->sampler.pixel_coord, .border = r->sampler.border_color,
+			.lod_min = _mesa_half_to_float(r->sampler.lod_min), .lod_max = _mesa_half_to_float(r->sampler.lod_max),
 		};
 		if (!swc_sampler_state(&sd, &slots.inline_samp[r->index])) {
 			snprintf(err, errlen, "its own sampler %u (%#llx): not served", r->index, (unsigned long long)r->sampler_state);
@@ -1038,8 +1040,10 @@ swc_sampler_state(const struct swc_sampler_desc *d, struct swc_sampler *s)
 	s->samp0 = COND(d->mip_filter == 2, A5XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) | A5XX_TEX_SAMP_0_XY_MAG(mag) |
 	    A5XX_TEX_SAMP_0_XY_MIN(min) | A5XX_TEX_SAMP_0_ANISO(aniso) | A5XX_TEX_SAMP_0_WRAP_S(clamp[d->address[0]]) |
 	    A5XX_TEX_SAMP_0_WRAP_T(clamp[d->address[1]]) | A5XX_TEX_SAMP_0_WRAP_R(clamp[d->address[2]]);
-	/* one level only: a LOD clamp just above 0, so that the hardware still tells min from mag */
-	s->samp1 = COND(d->pixel_coord, A5XX_TEX_SAMP_1_UNNORM_COORDS) | A5XX_TEX_SAMP_1_MAX_LOD(0.125f) |
+	/* no levels: a LOD clamp just above 0, so that the hardware still tells min from mag */
+	float lo = d->lod_min > 0 ? MIN2(d->lod_min, 14.0f) : 0, hi = d->lod_max > 0 ? MIN2(d->lod_max, 14.0f) : 0;
+	s->samp1 = COND(d->pixel_coord, A5XX_TEX_SAMP_1_UNNORM_COORDS) |
+	    A5XX_TEX_SAMP_1_MIN_LOD(d->mip_filter ? lo : 0) | A5XX_TEX_SAMP_1_MAX_LOD(d->mip_filter ? MAX2(hi, 0.125f) : 0.125f) |
 	    A5XX_TEX_SAMP_1_COMPARE_FUNC(d->compare);
 	s->bound = 1;
 	return 1;
@@ -1589,7 +1593,8 @@ stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_b
 				return -1;
 			}
 			OUT_RING(ring, A5XX_TEX_CONST_0_FMT(f->tfmt) | COND(f->srgb, A5XX_TEX_CONST_0_SRGB) |
-			    A5XX_TEX_CONST_0_TILE_MODE(t->format >= 250 ? TILE5_3 : TILE5_LINEAR)     /* depth is always in tiles (boot 406) */ | A5XX_TEX_CONST_0_SWIZ_X(f->swiz[0]) |
+			    A5XX_TEX_CONST_0_TILE_MODE(t->format >= 250 ? TILE5_3 : TILE5_LINEAR)     /* depth is always in tiles (boot 406) */ |
+			    A5XX_TEX_CONST_0_MIPLVLS(t->levels > 1 ? t->levels - 1 : 0) | A5XX_TEX_CONST_0_SWIZ_X(f->swiz[0]) |
 			    A5XX_TEX_CONST_0_SWIZ_Y(f->swiz[1]) | A5XX_TEX_CONST_0_SWIZ_Z(f->swiz[2]) | A5XX_TEX_CONST_0_SWIZ_W(f->swiz[3]));
 			OUT_RING(ring, A5XX_TEX_CONST_1_WIDTH(t->width) | A5XX_TEX_CONST_1_HEIGHT(t->height));
 			OUT_RING(ring, A5XX_TEX_CONST_2_PITCH(t->pitch) |

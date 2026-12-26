@@ -432,6 +432,7 @@ library(id dev, const char *path)
 	    (id)CFStringCreateWithCString(0, path, 0x08000100), 0);
 }
 
+static uint64_t render_level;           /* of with.render */
 /* what compiled_draw binds besides the vertices and the matrix (metal_textures); all zero: nothing */
 static struct {
 	const float *vtx;               /* 4 vertices of 8 floats (position, texture coordinate), in place of the green left half */
@@ -494,6 +495,7 @@ compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
 		id s0 = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rs, SEL_("colorAttachments")),
 		    SEL_("objectAtIndexedSubscript:"), 0);
 		((void (*)(id, SEL, id))objc_msgSend)(s0, SEL_("setTexture:"), with.render);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(s0, SEL_("setLevel:"), render_level);
 		((void (*)(id, SEL, uint64_t))objc_msgSend)(s0, SEL_("setLoadAction:"), 2);
 		((void (*)(id, SEL, MTLClearColor))objc_msgSend)(s0, SEL_("setClearColor:"), red);
 		((void (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rs),
@@ -850,6 +852,51 @@ metal_textures(struct sg_device *d, id dev)
 		}
 		snprintf(t, sizeof(t), "texture, %s", f[k].n);
 		check_pixels(d, dev, t, vs, fs[0], 1);
+	}
+
+	/* mipmaps: every level its own colour, picked by how many texels a pixel covers; 48x40 has rows padded to 64 bytes */
+	{
+		static uint32_t one[48 * 40];
+		static const uint32_t lc[4] = { 0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u };
+		id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+		    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 48, 40, 1);
+		id mt = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+		uint64_t nl = ((uint64_t (*)(id, SEL))objc_msgSend)(mt, SEL_("mipmapLevelCount"));
+		for (uint64_t l = 0; l < 4; l++) {
+			for (int i = 0; i < 48 * 40; i++) {
+				one[i] = lc[l];
+			}
+			MTLRegion mr = { 0, 0, 0, 48 >> l, 40 >> l, 1 };
+			((void (*)(id, SEL, MTLRegion, uint64_t, const void *, uint64_t))objc_msgSend)(mt,
+			    SEL_("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), mr, l, one, 48 * 4);
+		}
+		id sd = new_(objc_getClass("MTLSamplerDescriptor"), SEL_("new"));
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(sd, SEL_("setMipFilter:"), 1);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(sd, SEL_("setSAddressMode:"), 2);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(sd, SEL_("setTAddressMode:"), 2);
+		with.samp = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newSamplerStateWithDescriptor:"), sd);
+		with.tex = mt;
+		for (int l = 0; l < 4; l++) {
+			quad(v, 0, 0, 256.0f * (1 << l) / 48, 256.0f * (1 << l) / 40);
+			for (int i = 0; i < 65536; i++) {
+				expect[i] = lc[l];
+			}
+			snprintf(t, sizeof(t), "texture, level %d of %llu", l, (unsigned long long)nl);
+			check_pixels(d, dev, t, vs, fs[0], 0);
+		}
+		/* level 2 cleared to red by a pass of its own: red there, level 1 as before */
+		with.render = mt;
+		render_level = 2;
+		for (int l = 2; l > 0; l--) {
+			quad(v, 0, 0, 256.0f * (1 << l) / 48, 256.0f * (1 << l) / 40);
+			for (int i = 0; i < 65536; i++) {
+				expect[i] = l == 2 ? 0xffff0000u : lc[l];
+			}
+			check_pixels(d, dev, l == 2 ? "texture, level 2 rendered to" : "texture, level 1 left alone", vs, fs[0], 0);
+		}
+		with.render = 0;
+		render_level = 0;
+		with.samp = nearest;
 	}
 
 	/* texture 3 with the shader's own sampler, twice across: it repeats */

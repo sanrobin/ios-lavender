@@ -85,11 +85,12 @@ struct swc_buf {                        /* a Metal buffer binding: [[buffer(n)]]
 	uint64_t gpu;                   /* 0: nothing bound */
 	uint32_t size;
 };
-struct swc_texture {                    /* a Metal texture binding: [[texture(n)]]; linear, one level */
+struct swc_texture {                    /* a Metal texture binding: [[texture(n)]]; linear */
 	uint64_t gpu;                   /* 0: nothing bound */
 	uint32_t width, height, pitch;  /* pitch: bytes a row, a multiple of 64 */
 	uint32_t format;                /* MTLPixelFormat */
 	uint32_t depth, layer;          /* 3D, array, cube (6): slices, and bytes a slice (a multiple of 4096); else 0 */
+	uint32_t levels;                /* 0 or 1: one; more: each after the one before, rows of max(1, w >> n) pixels rounded up to 64 bytes */
 };
 struct swc_sampler {                    /* a Metal sampler binding: [[sampler(n)]], swc_sampler_state's words */
 	uint32_t samp0, samp1;
@@ -102,6 +103,7 @@ struct swc_sampler_desc {               /* MTLSamplerDescriptor's values */
 	uint32_t pixel_coord;           /* !normalizedCoordinates */
 	uint32_t compare;               /* MTLCompareFunction */
 	uint32_t border;                /* MTLSamplerBorderColor: only 0, transparent black, is served */
+	float lod_min, lod_max;
 };
 enum { SWC_BUFS = 31, SWC_TEXS = 16, SWC_SAMPS = 16 };
 struct swc_bindings {                   /* what one stage has bound */

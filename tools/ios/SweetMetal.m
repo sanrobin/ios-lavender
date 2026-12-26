@@ -763,11 +763,13 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	uint32_t dirty;         /* the CPU wrote it since a commit used it (a view: see its parent) */
 	uint32_t type;          /* MTLTextureType: 0 1D, 2 2D, 7 3D */
 	uint32_t depth, layer;  /* 3D, array, cube: slices, bytes a slice; else 0 */
+	uint32_t levels;        /* mipmap levels in b, one after the other; 0: one */
 	uint32_t samples;       /* what -sampleCount says: a multisample texture has one sample here (no antialiasing) */
 	uint32_t rows, soff, spitch;    /* depth formats: rows laid out, the stencil plane (spitch 0: none) */
 	int shared;             /* an IOSurface's memory: the handle is shared by every texture of the surface */
 	void *surface;          /* the IOSurface, held; 0 when made from an ID alone */
 	uint32_t from, seed;    /* the surface's row bytes when the GPU cannot take them: b is a copy as of that seed; else 0 */
+	volatile uint32_t written;      /* that copy was drawn into: write_back() when the command buffer is done */
 	SweetMetalTexture *parent;      /* a view: its pixels are the parent's */
 }
 @end
@@ -804,9 +806,37 @@ surf_unref(uint32_t h)
 	return 0;               /* the table was full: the handle stays */
 }
 
+/*
+ * The textures with a copy of a surface (from): one a surface, others of it
+ * are views of the first. With a copy each, the window server drew a still
+ * picture into one and showed another, older one (boot 407: App Library).
+ */
+static SweetMetalTexture *copies[128];
+
+/* where level L of a texture of these sizes starts, in bytes (swcomp.h swc_texture.levels) */
+static uint64_t
+level_at(uint32_t pitch, uint32_t height, uint32_t l)
+{
+	uint64_t at = 0;
+	for (uint32_t i = 0; i < l; i++) {
+		at += (uint64_t)(((pitch >> i) + 63) & ~63u) * (height >> i ? height >> i : 1);
+	}
+	return at;
+}
+extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
+
 @implementation SweetMetalTexture
 - (void)dealloc
 {
+	if (from) {
+		os_unfair_lock_lock(&surf_lock);
+		for (int i = 0; i < 128; i++) {
+			if (copies[i] == self) {
+				copies[i] = 0;
+			}
+		}
+		os_unfair_lock_unlock(&surf_lock);
+	}
 	if (parent) {
 		[parent release];
 	} else if (shared) {
@@ -829,11 +859,20 @@ surf_unref(uint32_t h)
 - (id)newTextureViewWithPixelFormat:(uint64_t)f textureType:(uint64_t)ty levels:(NSRange)lv slices:(NSRange)sl
 {
 	uint64_t have = type != 7 && depth ? depth : 1;
-	if (lv.location || sl.length == 0 || sl.location >= have || sl.length > have - sl.location) {
+	uint64_t nl = levels ? levels : 1;
+	if (lv.location >= nl || lv.length == 0 || sl.length == 0 || sl.location >= have || sl.length > have - sl.location) {
 		say("SweetMetal: view of a level or of slices that are not there: refused");
 		return (id)0;
 	}
 	SweetMetalTexture *v = (SweetMetalTexture *)[self newTextureViewWithPixelFormat:f];
+	if (v && nl > 1) {
+		uint32_t l = (uint32_t)lv.location;
+		v->base += (uint32_t)level_at(pitch, height, l);
+		v->width = width >> l ? width >> l : 1;
+		v->height = height >> l ? height >> l : 1;
+		v->pitch = ((pitch >> l) + 63) & ~63u;
+		v->levels = (uint32_t)(lv.length < nl - l ? lv.length : nl - l);
+	}
 	if (v && type != 7) {
 		v->base += (uint32_t)sl.location * layer;
 		v->type = (uint32_t)ty;
@@ -868,6 +907,7 @@ surf_unref(uint32_t h)
 	v->type = type;
 	v->depth = depth;
 	v->layer = layer;
+	v->levels = levels;
 	v->samples = samples;
 	v->rows = rows;
 	v->soff = soff;
@@ -881,7 +921,7 @@ surf_unref(uint32_t h)
 - (uint64_t)depth { return depth && type == 7 ? depth : 1; }
 - (uint64_t)pixelFormat { return format; }
 - (uint64_t)textureType { return type; }
-- (uint64_t)mipmapLevelCount { return 1; }
+- (uint64_t)mipmapLevelCount { return levels ? levels : 1; }
 - (uint64_t)sampleCount { return samples ? samples : 1; }
 - (uint64_t)arrayLength { return type == 3 ? depth : 1; }
 - (uint64_t)storageMode { return 0; }
@@ -907,6 +947,11 @@ surf_unref(uint32_t h)
 }
 - (void)getBytes:(void *)out bytesPerRow:(uint64_t)bpr fromRegion:(MTLRegion)r mipmapLevel:(uint64_t)l
 {
+	if (l && l < levels) {
+		id v = [self sweetLevel:l];
+		[v getBytes:out bytesPerRow:bpr fromRegion:r mipmapLevel:0];
+		return;
+	}
 	(void)l;
 	if (!b.cpu && sg_buffer_map(&dev, &b)) {
 		return;
@@ -939,8 +984,19 @@ surf_unref(uint32_t h)
 	}
 	base = b0;
 }
+/* one level as a texture of its own, autoreleased */
+- (id)sweetLevel:(uint64_t)l
+{
+	const NSRange lv = { l, 1 }, sl = { 0, 1 };
+	return [[self newTextureViewWithPixelFormat:format textureType:type levels:lv slices:sl] autorelease];
+}
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(uint64_t)l withBytes:(const void *)in bytesPerRow:(uint64_t)bpr
 {
+	if (l && l < levels) {
+		id v = [self sweetLevel:l];
+		[v replaceRegion:r mipmapLevel:0 withBytes:in bytesPerRow:bpr];
+		return;
+	}
 	if (l || (!b.cpu && sg_buffer_map(&dev, &b))) {         /* one level only */
 		return;
 	}
@@ -1013,6 +1069,37 @@ unkeep(SweetMetalCommandBuffer *cb)
 	}
 	cb->nkept = 0;
 }
+/* what was drawn into the copies of surfaces (see refresh) to the surfaces themselves, before anybody hears that it is done */
+static void
+write_back(SweetMetalCommandBuffer *cb)
+{
+	for (unsigned i = 0; i < cb->nkept; i++) {
+		SweetMetalTexture *t = (SweetMetalTexture *)cb->kept[i];
+		if (object_getClass((id)t) != (Class)[SweetMetalTexture class]) {
+			continue;
+		}
+		t = t->parent ? t->parent : t;
+		if (!t->from || !__sync_lock_test_and_set(&t->written, 0)) {
+			continue;
+		}
+		if ((!t->b.cpu && sg_buffer_map(&dev, &t->b)) || IOSurfaceLock(t->surface, 0, 0)) {
+			say("SweetMetal: a surface drawn into through a copy: not written back");
+			continue;
+		}
+		sg_buffer_read(&dev, &t->b);
+		char *out = IOSurfaceGetBaseAddress(t->surface);
+		for (uint32_t y = 0; out && y < t->height; y++) {
+			const volatile uint64_t *src = (const volatile uint64_t *)((char *)t->b.cpu + (uint64_t)y * t->pitch);
+			uint64_t *dst = (uint64_t *)(out + (uint64_t)y * t->from);
+			for (uint32_t k = 0; k < t->from / 8; k++) {
+				dst[k] = src[k];
+			}
+		}
+		IOSurfaceUnlock(t->surface, 0, 0);
+		t->seed = IOSurfaceGetSeed(t->surface);
+	}
+}
+
 /* on the completion queue: wait for the GPU, tell who asked */
 static void
 finish(void *p)
@@ -1027,6 +1114,9 @@ finish(void *p)
 			say(t);
 		}
 		cb->t2 = sg_now_ns();
+		if (r == 0) {
+			write_back(cb);
+		}
 		cb->status = r == 0 ? 4 : 5;
 		if (lenient) {
 			ws_note(r == 0);
@@ -1396,9 +1486,16 @@ how_of(SweetMetalTexture *t)
 	return how;
 }
 
+static void
+wrote(SweetMetalTexture *t)
+{
+	(t->parent ? t->parent : t)->written = 1;
+}
+
 static struct sg_target
 target_of(SweetMetalTexture *t)
 {
+	wrote(t);
 	struct sg_target g = { &t->b, t->base, t->width, t->height, t->pitch, 0, 1 /* y up */, how_of(t) };
 	sg_target_format(t->format, &g);
 	return g;
@@ -1461,6 +1558,14 @@ ours(id t)
     toTexture:(id)d destinationSlice:(uint64_t)ds destinationLevel:(uint64_t)dl destinationOrigin:(MTLOrigin)dof
 {
 	SweetMetalTexture *a = s, *b = d;
+	if (ours(s) && sl && sl < a->levels) {
+		s = a = [a sweetLevel:sl];
+		sl = 0;
+	}
+	if (ours(d) && dl && dl < b->levels) {
+		d = b = [b sweetLevel:dl];
+		dl = 0;
+	}
 	if (!ours(s) || !ours(d) || a->cpp != b->cpp || !in_texture(a, so, n, ss, sl) || !in_texture(b, dof, n, ds, dl)) {
 		[self refuse:"texture to texture"];
 		return;
@@ -1468,6 +1573,7 @@ ours(id t)
 	keep(owner, s);
 	keep(owner, d);
 	uint32_t ha = how_of(a), hb = how_of(b);
+	wrote(b);
 	for (uint64_t z = 0; z < n.depth; z++) {
 		[self from:&a->b at:texture_at(a, so, z + ss) row:a->pitch how:ha to:&b->b at:texture_at(b, dof, z + ds) row:b->pitch how:hb
 		    width:n.width * a->cpp height:n.height];
@@ -1495,6 +1601,10 @@ ours(id t)
 {
 	SweetMetalBuffer *a = s;
 	SweetMetalTexture *b = d;
+	if (ours(d) && dl && dl < b->levels) {
+		d = b = [b sweetLevel:dl];
+		dl = 0;
+	}
 	if (!s || !ours(d) || !in_texture(b, o, n, ds, dl)) {
 		[self refuse:"buffer to texture"];
 		return;
@@ -1502,6 +1612,7 @@ ours(id t)
 	keep(owner, s);
 	keep(owner, d);
 	uint32_t hb = how_of(b);
+	wrote(b);
 	for (uint64_t z = 0; z < n.depth; z++) {
 		[self from:&a->b at:so + z * bpi row:bpr how:0 to:&b->b at:texture_at(b, o, z + ds) row:b->pitch how:hb
 		    width:n.width * b->cpp height:n.height];
@@ -1520,6 +1631,10 @@ ours(id t)
 {
 	SweetMetalTexture *a = s;
 	SweetMetalBuffer *b = d;
+	if (ours(s) && sl && sl < a->levels) {
+		s = a = [a sweetLevel:sl];
+		sl = 0;
+	}
 	if (!d || !ours(s) || !in_texture(a, o, n, ss, sl)) {
 		[self refuse:"texture to buffer"];
 		return;
@@ -1575,7 +1690,14 @@ ours(id t)
 		n += m;
 	}
 }
-- (void)generateMipmapsForTexture:(id)t { (void)t; }    /* one level */
+/* not made: the texture is sampled from its first level alone from here on */
+- (void)generateMipmapsForTexture:(id)t
+{
+	if (ours(t) && ((SweetMetalTexture *)t)->levels > 1) {
+		say("SweetMetal: generateMipmaps: not served, the first level is used for all");
+		((SweetMetalTexture *)t)->levels = 1;
+	}
+}
 - (void)synchronizeResource:(id)r { (void)r; }          /* shared memory */
 - (void)synchronizeTexture:(id)t slice:(uint64_t)s level:(uint64_t)l { (void)t; (void)s; (void)l; }
 - (void)optimizeContentsForGPUAccess:(id)t { (void)t; }
@@ -1625,9 +1747,18 @@ ours(id t)
 		load = 0;
 	}
 	if (tex && ours(tex) && !nocolor) {
+		uint64_t level = MSG(uint64_t)(a0, sel_registerName("level"));
+		if (level && level < tex->levels) {
+			tex = [tex sweetLevel:level];
+			level = 0;
+		}
 		slice = MSG(uint64_t)(a0, sel_registerName(tex->type == 7 ? "depthPlane" : "slice"));
-		if (slice >= (tex->depth ? tex->depth : 1) || MSG(uint64_t)(a0, sel_registerName("level"))) {
-			say("SweetMetal: render pass into a level or slice that is not there: refused");
+		if (slice >= (tex->depth ? tex->depth : 1) || level) {
+			char m[160];
+			snprintf(m, sizeof(m), "SweetMetal: render pass into slice %llu level %llu of %ux%u type %u depth %u format %u: refused",
+			    (unsigned long long)slice, (unsigned long long)level, tex->width, tex->height,
+			    tex->type, tex->depth, tex->format);
+			say(m);
 			cb->ok = lenient;
 			return (id)0;
 		}
@@ -1652,7 +1783,7 @@ ours(id t)
 		return (id)0;
 	}
 	struct sg_target probe;
-	if ((!nocolor && !sg_target_format(tex->format, &probe)) || (tex->pitch & 63) || (tex->parent ? tex->parent : tex)->from) {
+	if ((!nocolor && !sg_target_format(tex->format, &probe)) || (tex->pitch & 63)) {
 		char t[100];
 		snprintf(t, sizeof(t), "SweetMetal: render pass into format %u: refused", tex->format);
 		say(t);
@@ -1871,7 +2002,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		if (!(texs >> i & 1) || !x || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
 			continue;               /* swc_emit_draw says which slot has none */
 		}
-		struct swc_texture k = { x->b.gpu + x->base, x->width, x->height, x->pitch, x->format, x->depth, x->layer };
+		struct swc_texture k = { x->b.gpu + x->base, x->width, x->height, x->pitch, x->format, x->depth, x->layer, x->levels };
 		b->tex[i] = k;
 		sg_use(&owner->cb, &x->b, SG_READ | how_of(x));
 	}
@@ -2385,6 +2516,14 @@ stencil_face(id s, uint32_t *mask)
 			one = t->soff + (uint64_t)t->spitch * t->rows;
 		}
 	}
+	uint64_t nl = ty == 2 && !zf ? MSG(uint64_t)(d, sel_registerName("mipmapLevelCount")) : 1;
+	while (nl > 1 && !((w | h) >> (nl - 1))) {
+		nl--;                   /* more than down to 1x1 */
+	}
+	if (nl > 1) {           /* and 32 rows more, as Mesa's fd5_layout: the unit reads ahead of the last level */
+		t->levels = (uint32_t)nl;
+		one = level_at(t->pitch, (uint32_t)h, (uint32_t)nl) + 32ull * t->pitch;
+	}
 	if (ty == 7 || ty == 3 || ty == 5) {
 		t->depth = (uint32_t)dz;
 		t->layer = (uint32_t)((one + 4095) & ~4095ull);
@@ -2416,6 +2555,22 @@ stencil_face(id s, uint32_t *mask)
 	}
 	x->surface = [(id)surface retain];
 	if (x->pitch & 63) {
+		SweetMetalTexture *first = 0;
+		os_unfair_lock_lock(&surf_lock);
+		for (int i = 0; i < 128 && !first; i++) {
+			SweetMetalTexture *c = copies[i];
+			if (c && IOSurfaceGetID(c->surface) == IOSurfaceGetID(surface) && c->cpp == x->cpp && c->width == x->width && c->height == x->height &&
+			    objc_msgSend_try((id)c, sel_registerName("_tryRetain"))) {     /* NO: it is going away */
+				first = c;
+			}
+		}
+		os_unfair_lock_unlock(&surf_lock);
+		if (first) {
+			id v = [first newTextureViewWithPixelFormat:x->format];
+			[first release];
+			[x release];
+			return v;
+		}
 		struct sg_buffer n;
 		uint32_t p = (x->pitch + 63) & ~63u;
 		if (sg_buffer_new(&dev, &n, (uint64_t)p * x->height) != 0) {
@@ -2432,6 +2587,14 @@ stencil_face(id s, uint32_t *mask)
 		x->base = 0;
 		x->from = x->pitch;
 		x->pitch = p;
+		os_unfair_lock_lock(&surf_lock);
+		for (int i = 0; i < 128; i++) {
+			if (!copies[i]) {
+				copies[i] = x;
+				break;
+			}
+		}
+		os_unfair_lock_unlock(&surf_lock);
 	}
 	return x;
 }
@@ -2645,6 +2808,7 @@ compiled_pipeline(id d, id *cerr)
 		.pixel_coord = !MSG(BOOL)(d, sel_registerName("normalizedCoordinates")),
 		.compare = (uint32_t)MSG(uint64_t)(d, sel_registerName("compareFunction")),
 		.border = (uint32_t)MSG(uint64_t)(d, sel_registerName("borderColor")),
+		.lod_min = MSG(float)(d, sel_registerName("lodMinClamp")), .lod_max = MSG(float)(d, sel_registerName("lodMaxClamp")),
 	};
 	SweetMetalSampler *s = make([SweetMetalSampler class]);
 	if (!swc_sampler_state(&k, &s->s)) {
