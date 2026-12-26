@@ -1,0 +1,939 @@
+--- a/bsd/dev/lavender_wled.c
++++ b/bsd/dev/lavender_wled.c
+@@ -303,4 +303,60 @@
+ 	IOSleep(5000);
+ 	(void)lavender_torch_set(0);
+ }
++
++/*
++ * 0320: the PM660L audio codec, digital part 0xf000 and analog part 0xf100. Only registers of these
++ * two peripherals, and only if the apps EE owns them. One caller: the sound code's link loop.
++ */
++int lavender_codec_open(void);
++int lavender_codec_bits(unsigned addr, uint8_t mask, uint8_t val);
++int lavender_codec_read(unsigned addr, uint8_t *out);
++static struct wl_chan wl_codec[2];
++static bool codec_ok;
++
++int
++lavender_codec_open(void)
++{
++	if (codec_ok) {
++		return 0;
++	}
++	vm_offset_t core = ml_io_map(WL_CORE_PA, 0x1000);
++	vm_offset_t cnfg = ml_io_map(WL_CNFG_PA, 0x1000);
++	if (!core || !cnfg) {
++		return -1;
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		if (wl_open(core, cnfg, 0xf0 + i, &wl_codec[i]) != 0 || wl_codec[i].owner != 0) {
++			printf("SWEET MIC: codec part %u: no channel, or owner %u\n", i, wl_codec[i].owner);
++			return -1;
++		}
++	}
++	codec_ok = true;
++	return 0;
++}
++
++int
++lavender_codec_read(unsigned addr, uint8_t *out)
++{
++	unsigned p = (addr >> 8) - 0xf0;
++	return !codec_ok || p > 1 ? -1 : wl_read(&wl_codec[p], addr, out);
++}
++
++/* mask 0xff: a plain write (the reset registers must directly follow their unlock) */
++int
++lavender_codec_bits(unsigned addr, uint8_t mask, uint8_t val)
++{
++	unsigned p = (addr >> 8) - 0xf0;
++	uint8_t v = 0;
++	if (!codec_ok || p > 1) {
++		return -1;
++	}
++	if (mask != 0xff) {
++		int e = wl_read(&wl_codec[p], addr, &v);
++		if (e) {
++			return e;
++		}
++	}
++	return wl_write(&wl_codec[p], addr, (uint8_t)((v & ~mask) | (val & mask)));
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1460,7 +1460,13 @@
+ static uint32_t apr_last_state;
+ static unsigned apr_vers_t, apr_poll_n;
+ static void sa_tick(void);
++static void mic_tick(void);
++static bool mic_answer(uint32_t token, uint32_t status);
++static void mic_read_done(uint32_t token, const uint8_t *pl);
++static void mic_status(char *out, size_t n);
++static volatile bool mic_cmd;
+ static bool snd_quiet;          /* no line per packet while playing */
++static bool mic_quiet;          /* 0320: nor while recording */
+ static void sa_answer(uint32_t token, uint32_t status);
+ static void sa_write_done(uint32_t token, uint32_t status);
+ static void sa_handle(uint32_t token, uint32_t handle);
+@@ -1783,10 +1789,10 @@
+ 			gl_rx_peek(16, gl_rxbuf + got, m[2]);
+ 			got += m[2];
+ 		}
+-		if (p1 != qr_rcid && !snd_quiet) printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : cmd == 16 ? "TRACER_PKT" : "TX_DATA_CONT",
++		if (p1 != qr_rcid && !(snd_quiet || mic_quiet)) printf("SWEET ADSP: glink rx %s rcid %u intent %u chunk %u left %u\n", cmd == 9 ? "TX_DATA" : cmd == 16 ? "TRACER_PKT" : "TX_DATA_CONT",
+ 		    p1, p2, m[2], m[3]);
+ 		if (m[3] == 0) {
+-			if (p1 != qr_rcid && !snd_quiet) {
++			if (p1 != qr_rcid && !(snd_quiet || mic_quiet)) {
+ 				gl_hex("data", gl_rxbuf, MIN(got, 32));
+ 			}
+ 			int xk = xch_rcid(p1);
+@@ -1835,7 +1841,7 @@
+ 				break;
+ 			}
+ 		}
+-		if (p1 != qr_rcid && !snd_quiet) printf("SWEET ADSP: glink rx %s lcid %u intent %u\n", cmd == 6 ? "RX_DONE" : "RX_DONE_W_REUSE", p1, p2);
++		if (p1 != qr_rcid && !(snd_quiet || mic_quiet)) printf("SWEET ADSP: glink rx %s lcid %u intent %u\n", cmd == 6 ? "RX_DONE" : "RX_DONE_W_REUSE", p1, p2);
+ 		return 8;
+ 	case 3: case 7: case 8: case 11: case 13: case 15:
+ 		printf("SWEET ADSP: glink rx cmd %u p1 %u p2 0x%x\n", cmd, p1, p2);
+@@ -1982,6 +1988,7 @@
+ 			afe_go = true;
+ 		}
+ 		sa_tick();
++		mic_tick();
+ 		dg_tick(t);
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+@@ -2486,7 +2493,7 @@
+ 	}
+ 	if (gl_write(&m, 16 + len) == 0) {
+ 		apr_tx++;
+-		if (!snd_quiet) printf("SWEET ADSP: APR tx opcode 0x%08x token %u (%u bytes, lcid %u intent %u)\n", opcode, token, len, lc,
++		if (!(snd_quiet || mic_quiet)) printf("SWEET ADSP: APR tx opcode 0x%08x token %u (%u bytes, lcid %u intent %u)\n", opcode, token, len, lc,
+ 		    rid);
+ 	}
+ }
+@@ -2513,7 +2520,11 @@
+ 		sa_write_done(token, st);
+ 		return;
+ 	}
+-	if (!snd_quiet) printf("SWEET ADSP: APR rx opcode 0x%08x token %u size %u hdr %u src %u/%u dst %u/%u payload %u\n", opcode, token,
++	if (opcode == 0x00010D9Au && plen >= 44) {      /* 0320: READ_DONE */
++		mic_read_done(token, pl);
++		return;
++	}
++	if (!(snd_quiet || mic_quiet)) printf("SWEET ADSP: APR rx opcode 0x%08x token %u size %u hdr %u src %u/%u dst %u/%u payload %u\n", opcode, token,
+ 	    psz, hl, d[5], d[4], d[9], d[8], plen);
+ 	if (opcode == AVCS_GET_STATE_RSP && plen >= 4) {
+ 		memcpy(w, pl, 4);
+@@ -2538,7 +2549,7 @@
+ 		apr_vers = true;                /* the link loop polls the state, then starts AFE */
+ 	} else if (opcode == APR_BASIC_RSP && plen >= 8) {
+ 		memcpy(w, pl, 8);
+-		if (!snd_quiet || w[1]) printf("SWEET ADSP: APR basic response: opcode 0x%08x status 0x%x\n", w[0], w[1]);
++		if (!(snd_quiet || mic_quiet) || w[1]) printf("SWEET ADSP: APR basic response: opcode 0x%08x status 0x%x\n", w[0], w[1]);
+ 		sa_answer(token, w[1]);
+ 	} else if (opcode == 0x00010D93u && plen >= 4) {        /* memory map handle */
+ 		memcpy(w, pl, 4);
+@@ -2860,7 +2871,7 @@
+ }
+ 
+ static void
+-afe_clock(uint32_t token, uint32_t enable)
++afe_clk(uint32_t token, uint32_t id, uint32_t hz, uint32_t enable)
+ {
+ 	uint32_t m[12] = { 0 };
+ 	m[0] = 32;                              /* payload_size: param hdr + afe_clk_set */
+@@ -2869,27 +2880,39 @@
+ 	m[5] = AFE_PARAM_ID_CLOCK_SET;
+ 	m[6] = 20;                              /* param_size, reserved 0 */
+ 	m[7] = 1;                               /* clk_set_minor_version */
+-	m[8] = AFE_CLK_PRI_MI2S_IBIT;
+-	m[9] = 1536000;                         /* 48 kHz x 16 bit x 2 */
++	m[8] = id;
++	m[9] = hz;
+ 	m[10] = 1;                              /* clk_attri COUPLE_NO, clk_root default */
+ 	m[11] = enable;
+ 	apr_send_svc(APR_SVC_AFE, AFE_SVC_CMD_SET_PARAM, token, m, 48);
+ }
+ 
+ static void
+-afe_i2s_config(uint32_t token)
++afe_clock(uint32_t token, uint32_t enable)
++{
++	afe_clk(token, AFE_CLK_PRI_MI2S_IBIT, 1536000, enable);         /* 48 kHz x 16 bit x 2 */
++}
++
++static void
++afe_i2s(uint32_t token, uint32_t port, uint32_t stereo)
+ {
+ 	uint32_t m[12] = { 0 };
+-	m[0] = AFE_PORT_PRI_MI2S_RX | (32u << 16);      /* port, payload_size: param hdr + i2s cfg */
++	m[0] = port | (32u << 16);      /* port, payload_size: param hdr + i2s cfg */
+ 	m[4] = AFE_MODULE_AUDIO_DEV_INTERFACE;
+ 	m[5] = AFE_PARAM_ID_I2S_CONFIG;
+ 	m[6] = 20;
+ 	m[7] = 1;                                       /* i2s_cfg_minor_version */
+ 	m[8] = 16 | (1u << 16);                         /* bit_width 16, channel_mode SD0 */
+-	m[9] = 1 | (1u << 16);                          /* mono_stereo STEREO, ws_src INTERNAL */
++	m[9] = stereo | (1u << 16);                     /* mono_stereo, ws_src INTERNAL */
+ 	m[10] = 48000;
+ 	m[11] = 0;                                      /* data_format LINEAR_PCM, reserved */
+ 	apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_SET_PARAM_V2, token, m, 48);
++}
++
++static void
++afe_i2s_config(uint32_t token)
++{
++	afe_i2s(token, AFE_PORT_PRI_MI2S_RX, 1);
+ }
+ 
+ /*
+@@ -2989,6 +3012,37 @@
+ 	uint32_t sent, done, bad, late, skipped;
+ } sa;
+ 
++/*
++ * 0320: the main microphone, as on Android (mixer path handset-mic): PM660L codec ADC1, the digital
++ * codec's decimator 1 (0x152c0000 in the LPASS), AFE port INT3_MI2S_TX, mono 48 kHz 16 bit. The ADSP
++ * fills a ring of 32 buffers of 512 frames; the oldest 16 stay valid while the next ones are filled.
++ */
++#define MIC_N           32u
++#define MIC_FRAMES      512u
++#define MIC_SZ          (MIC_FRAMES * 2)
++#define MIC_RING        (MIC_N * MIC_SZ)
++#define MIC_AHEAD       16u
++#define MIC_CMD         3100u                   /* tokens of the commands: + step */
++#define MIC_TOKEN       0x20000000u
++#define MIC_PORT        0x1035u                 /* INT3_MI2S_TX */
++#define MIC_REC         14u
++
++int sweet_mic_attach(vm_offset_t va, uint64_t pa, uint32_t size);
++uint64_t sweet_mic_start(void);
++void sweet_mic_stop(void);
++
++static struct {
++	vm_offset_t va;
++	uint64_t pa;
++	volatile uint32_t want, step, done;
++	volatile uint64_t t0;
++	uint32_t fails, handle, copp, status, posted, bad, unmuted;
++	bool rsp, power, mclk, ibit, up, stream, dev, mapped, codec_init;
++	uint64_t until, wait, began;
++	int32_t lo, hi;
++	uint64_t sq, n;
++} mic;
++
+ static uint64_t
+ sa_in_ms(uint32_t ms)
+ {
+@@ -3081,6 +3135,9 @@
+ static void
+ sa_answer(uint32_t token, uint32_t status)
+ {
++	if (mic_answer(token, status)) {
++		return;
++	}
+ 	if (sa.step != 0 && token == 3000 + sa.step) {
+ 		sa.status = status;
+ 		sa.rsp = true;
+@@ -3092,6 +3149,11 @@
+ static void
+ sa_handle(uint32_t token, uint32_t handle)
+ {
++	if (token >= MIC_CMD && token < MIC_CMD + 100) {
++		mic.handle = handle;
++		(void)mic_answer(token, 0);
++		return;
++	}
+ 	sa.handle = handle;
+ 	sa_answer(token, 0);
+ }
+@@ -3099,6 +3161,11 @@
+ static void
+ sa_copp(uint32_t token, uint32_t status, uint32_t copp)
+ {
++	if (token >= MIC_CMD && token < MIC_CMD + 100) {
++		mic.copp = copp;
++		(void)mic_answer(token, status);
++		return;
++	}
+ 	sa.copp = copp;
+ 	sa_answer(token, status);
+ }
+@@ -3107,6 +3174,12 @@
+ static unsigned
+ sa_ms(unsigned t)
+ {
++	if ((mic.step != 0 && mic.step != MIC_REC) || (mic.step == 0 && (mic.want || mic_cmd) && mic.fails == 0)) {
++		return 2;
++	}
++	if (mic.step == MIC_REC && (sa.step == SA_PLAY || sa.step == 0)) {
++		return 5;
++	}
+ 	return sa.step == SA_PLAY ? 5 : sa.step != 0 || sa.want ? 2 : t > 6000 && sa.step == 0 ? 50 : 10;
+ }
+ 
+@@ -3253,6 +3326,23 @@
+ 	}
+ }
+ 
++/* once: LPASS votes, the amplifier's bus and pins, the ADSP's SMMU entry */
++static bool
++sa_setup(void)
++{
++	if (!sa.smmu) {
++		lpass_votes();
++		amp_probe();
++		mi2s_pins();
++		if (!snd_smmu()) {
++			printf("SWEET SND: the SMMU did not take the entry\n");
++			return false;
++		}
++		sa.smmu = 1;
++	}
++	return true;
++}
++
+ /* from the link loop, every 5 to 50 ms, once the ADSP's audio services are there */
+ static void
+ sa_tick(void)
+@@ -3264,16 +3354,9 @@
+ 		if (!sa.want || !afe_go || sa.va == 0 || sa.fails >= 3) {
+ 			return;
+ 		}
+-		if (!sa.smmu) {
+-			lpass_votes();
+-			amp_probe();
+-			mi2s_pins();
+-			if (!snd_smmu()) {
+-				printf("SWEET SND: the SMMU did not take the entry\n");
+-				sa.fails = 3;
+-				return;
+-			}
+-			sa.smmu = 1;
++		if (!sa_setup()) {
++			sa.fails = 3;
++			return;
+ 		}
+ 		sa_go(1);
+ 		return;
+@@ -3333,6 +3416,448 @@
+ 		sa.up = false;
+ 	}
+ 	sa_go(s + 1);
++}
++
++/* ---- 0320: the microphone ---- */
++extern int lavender_codec_open(void);
++extern int lavender_codec_bits(unsigned addr, uint8_t mask, uint8_t val);
++extern int lavender_codec_read(unsigned addr, uint8_t *out);
++static int lavender_rpm_req_mic(void);
++static volatile uint32_t *mic_dig;                      /* the digital codec, only with its clock on */
++
++int
++sweet_mic_attach(vm_offset_t va, uint64_t pa, uint32_t size)
++{
++	if (size < MIC_RING || (pa & 0xfff) || (pa + size) >> 32) {
++		return EINVAL;
++	}
++	mic.pa = pa;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	mic.va = va;
++	return 0;
++}
++
++/* the time of frame 0 of the recording, 0: it does not run */
++uint64_t
++sweet_mic_start(void)
++{
++	if (mic.va == 0) {
++		return 0;
++	}
++	mic.fails = 0;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	mic.want = 1;
++	thread_wakeup((event_t)&ud.sleep_chan);
++	uint64_t until = sa_in_ms(2000);
++	while (!(mic.step == MIC_REC && mic.done >= 4) && mic.fails == 0 && mach_absolute_time() < until) {
++		sa_nap(5);
++	}
++	return mic.step == MIC_REC && mic.done >= 4 ? mic.t0 : 0;
++}
++
++void
++sweet_mic_stop(void)
++{
++	mic.want = 0;
++}
++
++static bool
++mic_answer(uint32_t token, uint32_t status)
++{
++	if (token >= MIC_TOKEN && token < MIC_TOKEN + MIC_N) {
++		mic.bad += status != 0;
++		return true;
++	}
++	if (token < MIC_CMD || token >= MIC_CMD + 100) {
++		return false;
++	}
++	if (mic.step != 0 && token == MIC_CMD + mic.step) {
++		mic.status = status;
++		mic.rsp = true;
++	}
++	return true;
++}
++
++static void
++mic_post(void)
++{
++	uint32_t slot = mic.posted % MIC_N;
++	uint32_t m[5] = { (uint32_t)mic.pa + slot * MIC_SZ, 0, mic.handle, MIC_SZ, mic.posted };
++	flush_dcache(mic.va + slot * MIC_SZ, MIC_SZ, FALSE);    /* no dirty line may land on the recording */
++	mic.posted++;
++	snd_cmd(7, 0x00010DACu, 0x0201, 0x0201, MIC_TOKEN | slot, m, sizeof(m));
++}
++
++/* {status, address, address, handle, size, offset, time, time, flags, frames, sequence} */
++static void
++mic_read_done(uint32_t token, const uint8_t *pl)
++{
++	uint32_t w[11], slot = token - MIC_TOKEN;
++	uint64_t now = mach_absolute_time();
++	memcpy(w, pl, sizeof(w));
++	if (slot >= MIC_N || mic.step != MIC_REC) {
++		return;
++	}
++	if (w[0] != 0 || w[4] != MIC_SZ || w[5] != 0) {
++		if (mic.bad++ < 4) {
++			printf("SWEET MIC: buffer %u: status 0x%x, %u bytes at %u\n", slot, w[0], w[4], w[5]);
++		}
++	}
++	const int16_t *s = (const int16_t *)(mic.va + slot * MIC_SZ);
++	flush_dcache(mic.va + slot * MIC_SZ, MIC_SZ, FALSE);    /* drop what the CPU fetched before */
++	for (uint32_t i = 0; i < MIC_FRAMES; i++) {
++		int32_t v = s[i];
++		mic.lo = MIN(mic.lo, v);
++		mic.hi = MAX(mic.hi, v);
++		mic.sq += (uint64_t)((int64_t)v * v);
++	}
++	mic.n += MIC_FRAMES;
++	/* frame 0's time: the earliest any of the first buffers says (this loop may run late) */
++	if (mic.done < 16) {
++		uint64_t t = now - (uint64_t)(mic.done + 1) * sa.tpb;
++		if (mic.done == 0 || t < mic.t0) {
++			mic.t0 = t;
++		}
++	}
++	__asm__ volatile ("dmb ish" ::: "memory");
++	mic.done++;
++	mic_post();
++}
++
++static void
++mic_status(char *out, size_t n)
++{
++	uint64_t mean = mic.n ? mic.sq / mic.n : 0, r = 0;
++	for (uint64_t b = 1u << 15; b; b >>= 1) {
++		if ((r + b) * (r + b) <= mean) {
++			r += b;
++		}
++	}
++	snprintf(out, n, "step %u, %u buffers, %u bad, fails %u; since the last look: %llu frames, %d to %d, rms %llu", mic.step,
++	    mic.done, mic.bad, mic.fails, mic.n, mic.lo, mic.hi, r);
++	mic.lo = mic.hi = 0;
++	mic.sq = mic.n = 0;
++}
++
++static void
++mic_dig_bits(uint32_t off, uint32_t mask, uint32_t val)
++{
++	mic_dig[off / 4] = (mic_dig[off / 4] & ~mask) | val;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* the PDM wires between the two codec halves: LPASS pins 18 to 21, 23, 25 (cdc_pdm_gpios_active) */
++static bool
++mic_pins(void)
++{
++	static const uint16_t off[6] = { 0x8000, 0x8010, 0x8020, 0x8030, 0x8050, 0x8070 };
++	vm_offset_t p = ml_io_map(0x15078000, 0x1000);
++	if (!p) {
++		return false;
++	}
++	printf("SWEET MIC: pins:\n");
++	for (unsigned i = 0; i < 6; i++) {
++		volatile uint32_t *r = (volatile uint32_t *)(p + (off[i] & 0xfff));
++		uint32_t was = r[0];
++		bool out = off[i] != 0x8020;                    /* pin 20 has no output setting there */
++		r[0] = (was & ~0x3ffu) | (1u << 2) | (3u << 6) | (out ? 1u << 9 : 0);     /* function 1, 8 mA, no pull */
++		if (out) {
++			r[1] = 2;
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		printf("SWEET MIC: pin +0x%x: 0x%x -> 0x%x/%x\n", off[i], was, r[0], r[1]);
++	}
++	return true;
++}
++
++static bool
++mic_codec_on(void)
++{
++	int e = 0;
++	if (lavender_codec_open() != 0) {
++		return false;
++	}
++	if (!mic.power) {                               /* pm660l_l7, the microphone supply */
++		if (lavender_rpm_req_mic() != 0) {
++			return false;
++		}
++		mic.power = true;
++	}
++	if (!mic_pins()) {
++		return false;
++	}
++	if (mic_dig == NULL && (mic_dig = (volatile uint32_t *)ml_io_map(0x152c0000, 0x1000)) == NULL) {
++		return false;
++	}
++	printf("SWEET MIC: digital codec:\n");
++	printf("SWEET MIC: digital codec: top 0x%x mclk 0x%x tx i2s 0x%x fs 0x%x\n", mic_dig[0xa4 / 4], mic_dig[0x24 / 4],
++	    mic_dig[0x10 / 4], mic_dig[0x290 / 4]);
++	mic_dig_bits(0x28, 3, 3);                       /* PDM clocks */
++	mic_dig_bits(0xa4, 1, 1);                       /* master clock 9.6 MHz */
++	mic_dig_bits(0x24, 1, 1);
++	if (!mic.codec_init) {
++		uint8_t v[6] = { 0 };
++		static const uint16_t id[6] = { 0xf001, 0xf005, 0xf103, 0xf105, 0xf141, 0xf160 };
++		static const struct { uint16_t a; uint8_t v; } init[] = {
++			{ 0xf0d0, 0xa5 }, { 0xf0db, 0x01 }, { 0xf1d0, 0xa5 }, { 0xf1db, 0x01 },        /* reset */
++			{ 0xf0d0, 0xa5 }, { 0xf0db, 0x00 }, { 0xf1d0, 0xa5 }, { 0xf1db, 0x00 },
++			{ 0xf0d0, 0xa5 }, { 0xf0da, 0x0f }, { 0xf1d0, 0xa5 }, { 0xf1da, 0x0f },
++			{ 0xf165, 0x4c },
++		};
++		for (unsigned i = 0; i < 6; i++) {
++			e |= lavender_codec_read(id[i], &v[i]);
++		}
++		printf("SWEET MIC: codec revision %02x type %02x, analog revision %02x type %02x, bias %02x, tx1 %02x (%d)\n", v[0], v[1],
++		    v[2], v[3], v[4], v[5], e);
++		for (unsigned i = 0; i < sizeof(init) / sizeof(init[0]); i++) {
++			e |= lavender_codec_bits(init[i].a, 0xff, init[i].v);
++		}
++		e |= lavender_codec_bits(0xf141, 0xf8, 4u << 3);        /* bias 1.8 V */
++		mic.codec_init = e == 0;
++	}
++	e |= lavender_codec_bits(0xf146, 0x30, 0x30);           /* master bias */
++	e |= lavender_codec_bits(0xf046, 0x80, 0x80);           /* out of reset */
++	e |= lavender_codec_bits(0xf048, 0x0c, 0x0c);           /* clocks */
++	e |= lavender_codec_bits(0xf145, 0x02, 0x02);           /* bias 1 with external resistor and capacitor */
++	e |= lavender_codec_bits(0xf140, 0xc0, 0x80);
++	e |= lavender_codec_bits(0xf166, 0xff, 0x42);
++	e |= lavender_codec_bits(0xf049, 0x20, 0x20);           /* ADC clocks */
++	e |= lavender_codec_bits(0xf04a, 0x10, 0x10);
++	if (e) {
++		printf("SWEET MIC: codec: error %d\n", e);
++	}
++	return e == 0;
++}
++
++static void
++mic_codec_off(void)
++{
++	if (mic_dig && mic.mclk) {
++		mic_dig_bits(0x288, 1, 1);
++		mic_dig_bits(0x28c, 8, 8);
++		mic_dig_bits(0x18, 1, 0);
++		mic_dig_bits(0x04, 1, 1);
++		mic_dig_bits(0x04, 1, 0);
++		mic_dig_bits(0x1a0, 7, 0);
++	}
++	(void)lavender_codec_bits(0xf160, 0x80, 0x00);
++	(void)lavender_codec_bits(0xf04a, 0x10, 0x00);
++	(void)lavender_codec_bits(0xf049, 0x20, 0x00);
++	(void)lavender_codec_bits(0xf050, 0x03, 0x02);
++	(void)lavender_codec_bits(0xf140, 0x80, 0x00);
++	(void)lavender_codec_bits(0xf048, 0x0c, 0x00);
++	if (mic_dig && mic.mclk) {
++		mic_dig_bits(0x28, 3, 0);
++		mic_dig_bits(0x24, 1, 0);
++	}
++}
++
++static void
++mic_go(uint32_t step)
++{
++	uint32_t port = MIC_PORT, token = MIC_CMD + step;
++	int e = 0;
++	mic.step = step;
++	mic.rsp = false;
++	mic.status = 0;
++	mic.wait = 0;
++	mic.until = sa_in_ms(1000);
++	switch (step) {
++	case 1:                                         /* INT_MCLK_0: the codec's clock */
++		afe_clk(token, 0x305, 9600000, 1);
++		break;
++	case 2:
++		mic.status = mic_codec_on() ? 0 : 1;
++		mic.wait = sa_in_ms(10);
++		mic.rsp = true;
++		break;
++	case 3:                                         /* ADC1: front end initialisation, gain 8, on */
++		e = lavender_codec_bits(0xf163, 0x20, 0x20);
++		e |= lavender_codec_bits(0xf050, 0x03, 0x00);
++		delay(1000);
++		e |= lavender_codec_bits(0xf160, 0xf8, 0x80 | (8u << 3));
++		mic.status = e != 0;
++		mic.wait = sa_in_ms(13);
++		mic.rsp = true;
++		break;
++	case 4:                                         /* decimator 1 from ADC1, muted */
++		e = lavender_codec_bits(0xf163, 0x20, 0x00);
++		mic_dig_bits(0x1c, 4, 4);
++		mic_dig_bits(0x1a0, 7, 1);
++		mic_dig_bits(0x288, 1, 1);
++		mic_dig_bits(0x28c, 0x30, 0x10);
++		mic_dig_bits(0x10, 0x10, 0x10);
++		mic_dig_bits(0x18, 1, 1);
++		mic_dig_bits(0x28c, 8, 0);
++		mic_dig_bits(0x284, 0xff, 2);
++		mic.status = e != 0;
++		mic.wait = sa_in_ms(2);
++		mic.rsp = true;
++		break;
++	case 5:
++		afe_clk(token, 0x112, 1536000, 1);
++		break;
++	case 6:
++		afe_i2s(token, MIC_PORT, 0);
++		break;
++	case 7:
++		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, token, &port, 4);
++		break;
++	case 8: {
++		uint32_t m[5] = { 3 | (1u << 16), 0, (uint32_t)mic.pa, 0, MIC_RING };
++		snd_cmd(7, 0x00010D92u, 0, 0, token, m, sizeof(m));
++		break;
++	}
++	case 9: {       /* ASM_STREAM_CMD_OPEN_READ_V3: matrix, no processing, PCM */
++		uint32_t m[5] = { 0, 0, 0x00010C68, 0x00010DA5, 16 };
++		snd_cmd(7, 0x00010DB4u, 0x0201, 0x0201, token, m, sizeof(m));
++		break;
++	}
++	case 10: {      /* ADM_CMD_DEVICE_OPEN_V5: live recording, mono */
++		uint32_t m[7] = { 2u << 16, MIC_PORT | (0xffffu << 16), 0x00010312, 1 | (16u << 16), 48000, 3, 0 };
++		snd_cmd(8, 0x00010326u, MIC_PORT, MIC_PORT, token, m, sizeof(m));
++		break;
++	}
++	case 11: {      /* routing: the recording matrix, session 2 */
++		uint32_t m[4] = { 1, 1, 2 | (1u << 16), mic.copp };
++		snd_cmd(8, 0x00010325u, 0, 0, token, m, sizeof(m));
++		break;
++	}
++	case 12: {      /* ASM_STREAM_CMD_SET_ENCDEC_PARAM: PCM mono 48 kHz 16 bit signed */
++		uint32_t m[9] = { 0x00010DA3, 28, 0, 20, 1 | (16u << 16), 48000, 1, 3, 0 };
++		snd_cmd(7, 0x00010C10u, 0x0201, 0x0201, token, m, sizeof(m));
++		break;
++	}
++	case 13: {
++		uint32_t m[3] = { 0, 0, 0 };
++		snd_cmd(7, 0x00010DAAu, 0x0201, 0x0201, token, m, sizeof(m));
++		break;
++	}
++	case MIC_REC:
++		mic.posted = mic.done = mic.bad = mic.unmuted = 0;
++		mic.t0 = 0;
++		mic.lo = mic.hi = 0;
++		mic.sq = mic.n = 0;
++		mic.wait = sa_in_ms(40);
++		mic_quiet = true;
++		for (unsigned i = 0; i < MIC_AHEAD; i++) {
++			mic_post();
++		}
++		break;
++	case 15:
++		mic_quiet = false;
++		if (mic.stream) {
++			snd_cmd(7, 0x00010BCDu, 0x0201, 0x0201, token, NULL, 0);
++		} else {
++			mic.rsp = true;
++		}
++		break;
++	case 16:
++		if (mic.dev) {
++			snd_cmd(8, 0x00010327u, MIC_PORT, (uint16_t)mic.copp, token, NULL, 0);
++		} else {
++			mic.rsp = true;
++		}
++		break;
++	case 17:
++		if (mic.up) {
++			apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, token, &port, 4);
++		} else {
++			mic.rsp = true;
++		}
++		break;
++	case 18:
++		if (mic.ibit) {
++			afe_clk(token, 0x112, 1536000, 0);
++		} else {
++			mic.rsp = true;
++		}
++		break;
++	case 19:
++		mic_codec_off();
++		mic.rsp = true;
++		break;
++	case 20:
++		if (mic.mclk) {
++			afe_clk(token, 0x305, 9600000, 0);
++		} else {
++			mic.rsp = true;
++		}
++		break;
++	default:
++		mic.step = 0;
++		break;
++	}
++}
++
++static void
++mic_tick(void)
++{
++	static const char *const what[] = { "", "codec clock", "codec on", "ADC", "decimator", "clock on", "i2s config",
++		                            "port start", "map memory", "open stream", "open device", "route", "format", "run",
++		                            "record", "close stream", "close device", "port stop", "clock off", "codec off",
++		                            "codec clock off" };
++	bool want = mic.want || mic_cmd;
++	uint32_t s = mic.step;
++	if (s == 0) {
++		if (!want || !afe_go || mic.va == 0 || mic.fails != 0) {
++			return;
++		}
++		if (!sa_setup()) {
++			mic.fails++;
++			return;
++		}
++		mic_go(1);
++		return;
++	}
++	if (s == MIC_REC) {
++		if (!mic.unmuted && mach_absolute_time() >= mic.wait) {
++			mic_dig_bits(0x288, 1, 0);
++			mic.unmuted = 1;
++		}
++		if (!want) {
++			char line[160];
++			mic_status(line, sizeof(line));
++			printf("SWEET MIC: recorded: %s\n", line);
++			mic_go(15);
++		}
++		return;
++	}
++	if (mic.rsp ? mach_absolute_time() < mic.wait : mach_absolute_time() < mic.until) {
++		return;
++	}
++	bool ok = mic.rsp && mic.status == 0;
++	if (!ok) {
++		printf("SWEET MIC: %s: %s status 0x%x\n", what[s], mic.rsp ? "answered," : "NO ANSWER,", mic.status);
++	}
++	if (s < MIC_REC) {
++		mic.mclk |= ok && s == 1;
++		mic.ibit |= ok && s == 5;
++		mic.up |= ok && s == 7;
++		mic.mapped |= ok && s == 8;
++		mic.stream |= ok && s == 9;
++		mic.dev |= ok && s == 10;
++		if (!ok) {
++			mic.fails++;
++			snd_smmu_faults();
++			mic_go(15);
++			return;
++		}
++		mic_go(s == 7 && mic.mapped ? 9 : s + 1);
++		if (mic.step == MIC_REC) {
++			printf("SWEET MIC: recording\n");
++		}
++		return;
++	}
++	switch (s) {
++	case 15: mic.stream = false; break;
++	case 16: mic.dev = false; break;
++	case 17: mic.up = false; break;
++	case 18: mic.ibit = false; break;
++	case 20: mic.mclk = false; break;
++	default: break;
++	}
++	mic_go(s + 1);
+ }
+ 
+ static void
+@@ -3712,6 +4237,14 @@
+ 	return e;
+ }
+ 
++/* 0320: pm660l_l7 at 3.088 V for 5 mA ("ldob" 7: swen, uv, ma) */
++static int
++lavender_rpm_req_mic(void)
++{
++	const uint32_t kv[6] = { 0x6e657773u, 1, 0x00007675u, 3088000, 0x0000616du, 5 };
++	return lavender_rpm_req("pm660l_l7", 0x626f646cu, 7, kv, 3);
++}
++
+ static void
+ rpm_vote(void)
+ {
+@@ -3742,6 +4275,12 @@
+ 			amp_level = (unsigned)(c[4] - '0');
+ 		}
+ 		snprintf(out, n, "level %u of %u", amp_level, (unsigned)AMP_LEVELS - 1);
++	} else if (strcmp(c, "mic on") == 0 || strcmp(c, "mic off") == 0) {     /* 0320 */
++		mic.fails = 0;
++		mic_cmd = c[5] == 'n';
++		snprintf(out, n, "ok");
++	} else if (strcmp(c, "mic") == 0) {
++		mic_status(out, n);
+ 	} else if (strncmp(c, "key ", 4) == 0) {        /* 0318: press a button: 0 power, 1 volume up, 2 down */
+ 		extern void sweet_hid_key(int key, int down);
+ 		if (c[4] < '0' || c[4] > '2' || c[5] != 0) {
+--- a/iokit/Kernel/arm/SweetAudio.cpp
++++ b/iokit/Kernel/arm/SweetAudio.cpp
+@@ -3,6 +3,8 @@
+  * Struct methods: 0 start -> {time of frame 0, ticks per second}, 1 stop, 2 state (8 words,
+  * sweet_audio_state()), 3 a line for the kernel log. Client memory 0 is the ring of 16384
+  * frames (48 kHz, 16 bit, stereo), see bsd/dev/sweet_usb.c. One client at a time.
++ * 0320: a client of type 1 is the microphone: 0 start -> {time of frame 0, ticks per second},
++ * 1 stop, memory 0 the ring of 16384 frames (48 kHz, 16 bit, mono), read only.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <IOKit/IOService.h>
+@@ -20,10 +22,14 @@
+ void sweet_audio_state(uint32_t *st, uint32_t n);
+ void proc_selfname(char *buf, int size);
+ void sweet_audio_publish(void);
++int sweet_mic_attach(vm_offset_t va, uint64_t pa, uint32_t size);
++uint64_t sweet_mic_start(void);
++void sweet_mic_stop(void);
+ }
+ 
+ static IOBufferMemoryDescriptor *saRing;
+-static volatile SInt32 saClients;
++static IOBufferMemoryDescriptor *micRing;
++static volatile SInt32 saClients[2];
+ 
+ class SweetAudio : public IOService {
+ 	OSDeclareDefaultStructors(SweetAudio);
+@@ -35,6 +41,7 @@
+ 	char fName[32];
+ 	bool fCounted;
+ 	bool fRuns;
++	UInt32 fMic;
+ 	void leave(void);
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -50,6 +57,7 @@
+ SweetAudioUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+ 	proc_selfname(fName, sizeof(fName));
++	fMic = type == 1;
+ 	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+ 	if (!root && strncmp(fName, "mediaserverd", sizeof(fName)) != 0) {
+ 		IOLog("SWEET SND: %s: refused\n", fName);
+@@ -58,13 +66,13 @@
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+ 		return false;
+ 	}
+-	if (OSIncrementAtomic(&saClients) != 0) {
+-		OSDecrementAtomic(&saClients);
+-		IOLog("SWEET SND: %s: refused, the sound output is in use\n", fName);
++	if (OSIncrementAtomic(&saClients[fMic]) != 0) {
++		OSDecrementAtomic(&saClients[fMic]);
++		IOLog("SWEET SND: %s: refused, the %s is in use\n", fName, fMic ? "microphone" : "sound output");
+ 		return false;
+ 	}
+ 	fCounted = true;
+-	IOLog("SWEET SND: %s opens the sound output\n", fName);
++	IOLog("SWEET SND: %s opens the %s\n", fName, fMic ? "microphone" : "sound output");
+ 	return true;
+ }
+ 
+@@ -73,12 +81,12 @@
+ {
+ 	if (fRuns) {
+ 		fRuns = false;
+-		sweet_audio_stop();
++		fMic ? sweet_mic_stop() : sweet_audio_stop();
+ 	}
+ 	if (fCounted) {
+ 		fCounted = false;
+-		OSDecrementAtomic(&saClients);
+-		IOLog("SWEET SND: %s closes the sound output\n", fName);
++		OSDecrementAtomic(&saClients[fMic]);
++		IOLog("SWEET SND: %s closes the %s\n", fName, fMic ? "microphone" : "sound output");
+ 	}
+ }
+ 
+@@ -100,12 +108,13 @@
+ IOReturn
+ SweetAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+ {
+-	if (type != 0 || saRing == NULL) {
++	IOBufferMemoryDescriptor *ring = fMic ? micRing : saRing;
++	if (type != 0 || ring == NULL) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	saRing->retain();
+-	*memory = saRing;
+-	*options = 0;
++	ring->retain();
++	*memory = ring;
++	*options = fMic ? kIOMapReadOnly : 0;
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -120,18 +129,20 @@
+ 		}
+ 		uint64_t r[2];
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &r[1]);
+-		r[0] = sweet_audio_start();
++		fRuns = true;                           /* also when it fails: it may still be starting */
++		r[0] = fMic ? sweet_mic_start() : sweet_audio_start();
+ 		if (r[0] == 0) {
++			fRuns = false;
++			fMic ? sweet_mic_stop() : sweet_audio_stop();
+ 			return kIOReturnNotReady;
+ 		}
+-		fRuns = true;
+ 		memcpy(args->structureOutput, r, sizeof(r));
+ 		args->structureOutputSize = sizeof(r);
+ 		return kIOReturnSuccess;
+ 	}
+ 	case 1:
+ 		fRuns = false;
+-		sweet_audio_stop();
++		fMic ? sweet_mic_stop() : sweet_audio_stop();
+ 		return kIOReturnSuccess;
+ 	case 2: {
+ 		uint32_t st[8];
+@@ -179,6 +190,19 @@
+ 	bzero(saRing->getBytesNoCopy(), size);
+ 	uint64_t pa = saRing->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+ 	int e = len < size ? -1 : sweet_audio_attach((vm_offset_t)saRing->getBytesNoCopy(), pa, size);
++	const uint32_t micSize = 32768;
++	micRing = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared, micSize, 0xfffff000ull);
++	if (micRing != NULL && micRing->prepare() == kIOReturnSuccess) {
++		bzero(micRing->getBytesNoCopy(), micSize);
++		uint64_t mpa = micRing->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++		if (len < micSize || sweet_mic_attach((vm_offset_t)micRing->getBytesNoCopy(), mpa, micSize) != 0) {
++			OSSafeReleaseNULL(micRing);
++		}
++	}
++	if (micRing == NULL) {
++		IOLog("SWEET MIC: no memory for the ring\n");
++	}
+ 	SweetAudio *s = e == 0 ? OSTypeAlloc(SweetAudio) : NULL;
+ 	if (s == NULL || !s->init()) {
+ 		IOLog("SWEET SND: not published (%d)\n", e);
