@@ -61,6 +61,7 @@ extern const char *getprogname(void);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int strcmp(const char *, const char *);
 extern int strncmp(const char *, const char *, size_t);
+extern size_t strlen(const char *);
 extern uint32_t IOSurfaceGetID(void *);
 extern void *malloc(size_t);
 extern void free(void *);
@@ -179,7 +180,8 @@ static uint32_t frames;
 /* where the window server's time goes, over 100 command buffers: encoding, the commit call, commit to done; ns */
 static uint64_t t_enc, t_commit, t_done;
 static uint32_t t_n, t_draws, t_dwords, t_bos;
-static int lenient;     /* the window server: a refused draw is left out, the rest of the frame is drawn */
+static int window;      /* this is the window server, not an app (0308) */
+static int lenient;     /* the window server and apps: a refused draw is left out, the rest of the frame is drawn */
 #define BB_FLAG "/private/var/sweet-shaders/backboardd-once"
 extern int rename(const char *, const char *);
 extern int fsync(int);
@@ -275,6 +277,38 @@ ws_allowed(void)
 	return yes;
 }
 
+/*
+ * Which apps may have the device: their process names in this file, separated
+ * by white space, or "*" for all. No file: none. Kernel 0302-0308 keep an
+ * app's GPU work in its own memory; what SweetMetal cannot draw yet is the
+ * reason to go one app at a time.
+ */
+#define APPS_FILE "/private/var/sweet-metal-apps"
+static BOOL
+app_allowed(void)
+{
+	char b[1024];
+	const char *me = getprogname();
+	size_t len = strlen(me);
+	int f = open(APPS_FILE, 0);
+	if (f < 0) {
+		return 0;
+	}
+	long n = read(f, b, sizeof(b));
+	close(f);
+	for (long i = 0; i < n;) {
+		long e = i;
+		while (e < n && (unsigned char)b[e] > ' ') {
+			e++;
+		}
+		if ((e - i == 1 && b[i] == '*') || (len > 0 && e - i == (long)len && strncmp(b + i, me, len) == 0)) {
+			return 1;
+		}
+		i = e + 1;
+	}
+	return 0;
+}
+
 /* a timer, not a frame: a still screen draws nothing */
 static void
 ws_lasted(void *unused)
@@ -291,6 +325,9 @@ ws_lasted(void *unused)
 static void
 ws_note(BOOL done)
 {
+	if (!window) {
+		return;                 /* an app: its commands fail, it goes on */
+	}
 	if (done) {
 		ws_fails = 0;
 	} else if (++ws_fails >= 3) {
@@ -1913,12 +1950,13 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	char t[120];
 	snprintf(t, sizeof(t), "SweetMetal: -initWithAcceleratorPort: %u", port);
 	say(t);
-	/* only the test program, and the window server while it goes well */
-	if (strcmp(getprogname(), "sweet-gputest") != 0 &&
-	    !(strcmp(getprogname(), "backboardd") == 0 && dev.conn && ws_allowed())) {
+	/* the test program, the window server while it goes well, and the apps in APPS_FILE */
+	const BOOL test = strcmp(getprogname(), "sweet-gputest") == 0;
+	window = strcmp(getprogname(), "backboardd") == 0;
+	if (!test && !(dev.conn && (window ? ws_allowed() : app_allowed()))) {
 		return (id)0;
 	}
-	lenient = strcmp(getprogname(), "backboardd") == 0;
+	lenient = !test;
 	self = [super init];
 	accel = port;
 	device = self;
