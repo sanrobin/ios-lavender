@@ -21,7 +21,7 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
 | GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation and Maps draw with it. Not everything in Metal works: Metal Performance Shaders, some Core Image effects and multisampling are missing |
 | Clock | Set at start from the PM660's battery-backed clock (boot-arg `rtcoff`) |
-| Audio | Speaker with volume keys and system sounds, and the main microphone (ADSP, MAX98937 amplifier, PM660L codec). Not yet: earpiece and headphone jack |
+| Audio | Speaker with volume keys and system sounds, the main microphone, and the earpiece, also while recording (ADSP, MAX98937 amplifier, PM660L codec). iOS does not switch to the earpiece by itself yet. Not yet: headphone jack |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
 | Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed and WPA2 networks can be joined. Not yet: joining by itself after a restart, WPA3-only networks, the real MAC address |
 | Not yet | Bluetooth, cellular, camera, flashlight button, motion and light sensors, fingerprint reader, GPS, being seen as an iPhone by a computer |
