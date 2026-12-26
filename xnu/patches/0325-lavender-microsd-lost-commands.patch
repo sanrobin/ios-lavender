@@ -1,0 +1,148 @@
+lavender: microSD start: lost commands are sent again
+
+At 400 kHz the host now and then never ends a command (no response, no
+timeout). Pause between the commands of the identification, send a lost one
+again, reset the host's whole block from try 3 on, 12 tries instead of 6.
+
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -757,8 +757,53 @@
+ 	return 0;
+ }
+ 
+-static int
+-sd_init_once(void)
++/*
++ * 0325: while the card is identified (400 kHz) a command now and then never ends: no response and no
++ * timeout from the host either (intstat 0, a different command each time; two starts in a row lost
++ * all 6 tries, others needed 2 to 6). So: a pause of more than the 8 clocks SD wants between
++ * commands, and a command the host lost is sent again. Not CMD41, which needs its CMD55 first.
++ */
++static int
++sd_icmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t blocks, uint32_t *resp, uint32_t *errbits)
++{
++	int e = 0;
++	for (uint32_t i = 1; i <= 4; i++) {
++		spin_us(200);
++		e = sdhc_cmd(idx, arg, flags, buf, blocks, resp, errbits);
++		if (e == 0 || *errbits != 0x40000000u) {
++			break;
++		}
++		printf("SWEET SDHC: SD CMD%u lost by the host, time %u\n", idx, i);
++		if (idx == 41) {
++			break;
++		}
++	}
++	return e;
++}
++
++/* 0325: GCC SDCC2 block reset: the whole host, not only what its own reset bit covers */
++static void
++sd_block_reset(volatile uint32_t *g)
++{
++	vm_offset_t regs = ml_io_map(SDHC2_PA, 0x1000);
++	if (!regs) {
++		return;
++	}
++	sh->regs = regs;
++	uint32_t vendor = rd(R_VENDOR_SPEC);
++	g[0] = g[0] | 1;
++	(void)g[0];
++	spin_ms(2);
++	g[0] = g[0] & ~1u;
++	(void)g[0];
++	spin_ms(2);
++	uint32_t after = rd(R_VENDOR_SPEC);
++	wr(R_VENDOR_SPEC, vendor);
++	printf("SWEET SDHC: SD host block reset (vendor_spec 0x%08x -> 0x%08x -> 0x%08x)\n", vendor, after, rd(R_VENDOR_SPEC));
++}
++
++static int
++sd_init_once(uint32_t try)
+ {
+ 	uint32_t resp, err;
+ 	vm_offset_t gcc = ml_io_map(GCC_SDCC2_PA, 0x1000);
+@@ -787,6 +832,10 @@
+ 	if (e || ((g[G_AHB_CBCR / 4] | g[G_APPS_CBCR / 4]) & CBCR_OFF)) {
+ 		printf("SWEET SDHC: SD clocks did not come on: not touching the SD host\n");
+ 		return EIO;
++	}
++
++	if (try >= 3) {
++		sd_block_reset(g);
+ 	}
+ 
+ 	/* pads as Linux's "sdc2_*_on": clk no pull 16 mA, cmd/data pull-up 10 mA */
+@@ -835,16 +884,20 @@
+ 	printf("SWEET SDHC: SD host ready: pwr irq 0x%x/0x%x host 0x%08x clk 0x%08x present 0x%08x "
+ 	    "vendor_spec 0x%08x\n", pw0, pw1, rd(R_HOSTCTL), rd(R_CLKCTL), rd(R_PRESENT), rd(R_VENDOR_SPEC));
+ 
+-	sdhc_cmd(0, 0, RSP_NONE, NULL, 0, &resp, &err);
+-	if (sdhc_cmd(8, 0x1aa, R1, NULL, 0, &resp, &err) || (resp & 0xfff) != 0x1aa) {
++	sd_icmd(0, 0, RSP_NONE, NULL, 0, &resp, &err);
++	if (sd_icmd(8, 0x1aa, R1, NULL, 0, &resp, &err) || (resp & 0xfff) != 0x1aa) {
+ 		printf("SWEET SDHC: SD CMD8 failed or no v2 card (resp 0x%08x bits 0x%08x)\n", resp, err);
+ 		return ENXIO;
+ 	}
+-	uint32_t ocr = 0;
+-	end = deadline_ms(1500);
++	uint32_t ocr = 0, lost = 0;
++	end = deadline_ms(3000);
+ 	do {
+-		if (sdhc_cmd(55, 0, R1, NULL, 0, &resp, &err) ||
+-		    sdhc_cmd(41, 0x40ff8000u, R3, NULL, 0, &ocr, &err)) {
++		if (sd_icmd(55, 0, R1, NULL, 0, &resp, &err) ||
++		    sd_icmd(41, 0x40ff8000u, R3, NULL, 0, &ocr, &err)) {
++			ocr = 0;
++			if (++lost <= 8) {      /* 0325: the pair again; it changes nothing in the card */
++				continue;
++			}
+ 			printf("SWEET SDHC: SD ACMD41 failed (bits 0x%08x)\n", err);
+ 			return EIO;
+ 		}
+@@ -857,21 +910,21 @@
+ 		printf("SWEET SDHC: SD card stayed busy (ocr 0x%08x)\n", ocr);
+ 		return ETIMEDOUT;
+ 	}
+-	if (sdhc_cmd(2, 0, R2, NULL, 0, &resp, &err) || sdhc_cmd(3, 0, R1, NULL, 0, &resp, &err)) {
++	if (sd_icmd(2, 0, R2, NULL, 0, &resp, &err) || sd_icmd(3, 0, R1, NULL, 0, &resp, &err)) {
+ 		printf("SWEET SDHC: SD CMD2/CMD3 failed (bits 0x%08x)\n", err);
+ 		return EIO;
+ 	}
+ 	sh->rca = resp >> 16;
+-	if (sdhc_cmd(9, sh->rca << 16, R2, NULL, 0, &resp, &err)) {
++	if (sd_icmd(9, sh->rca << 16, R2, NULL, 0, &resp, &err)) {
+ 		printf("SWEET SDHC: SD CMD9 failed (bits 0x%08x)\n", err);
+ 		return EIO;
+ 	}
+ 	/* CSD v2: C_SIZE = CSD[69:48] = response bits [61:40] (SDHCI drops the CRC byte) */
+ 	uint32_t c_size = (rd(R_RESP1) >> 8) & 0x3fffff;
+ 	sh->sectors = ((uint64_t)c_size + 1) * 1024;
+-	if (sdhc_cmd(7, sh->rca << 16, R1B, NULL, 0, &resp, &err) ||
+-	    sdhc_cmd(55, sh->rca << 16, R1, NULL, 0, &resp, &err) ||
+-	    sdhc_cmd(6, 2, R1, NULL, 0, &resp, &err)) {     /* ACMD6: 4-bit bus */
++	if (sd_icmd(7, sh->rca << 16, R1B, NULL, 0, &resp, &err) ||
++	    sd_icmd(55, sh->rca << 16, R1, NULL, 0, &resp, &err) ||
++	    sd_icmd(6, 2, R1, NULL, 0, &resp, &err)) {     /* ACMD6: 4-bit bus */
+ 		printf("SWEET SDHC: SD select / 4-bit failed (bits 0x%08x)\n", err);
+ 		return EIO;
+ 	}
+@@ -921,15 +974,15 @@
+ sd_init(void)
+ {
+ 	int e = 0;
+-	for (uint32_t i = 1; i <= 6; i++) {
+-		e = sd_init_once();
++	for (uint32_t i = 1; i <= 12; i++) {
++		e = sd_init_once(i);
+ 		if (e == 0 || e == ENOMEM || e == ENOTSUP) {
+ 			if (i > 1) {
+ 				printf("SWEET SDHC: SD card start: %d at try %u\n", e, i);
+ 			}
+ 			break;
+ 		}
+-		printf("SWEET SDHC: SD card start failed %d, try %u of 6\n", e, i);
++		printf("SWEET SDHC: SD card start failed %d, try %u of 12\n", e, i);
+ 		spin_ms(100 * i);
+ 	}
+ 	return e;
