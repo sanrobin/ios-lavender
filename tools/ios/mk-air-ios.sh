@@ -9,6 +9,7 @@
 #
 # SDK: theos's iPhoneOS16.5.sdk (default ~/theos-sdks/iPhoneOS16.5.sdk); Apple's headers, kept out of git.
 set -euo pipefail
+D=$(cd "$(dirname "$0")" && pwd)
 VERSION=25.0.7
 HAKIOS=af2c28996adea7dabcc63fe323a8170e1e8b9dd3
 AIR=${AIR:-$HOME/air}
@@ -37,6 +38,7 @@ if [ ! -f "$SRC/.air-$HAKIOS" ]; then
 	done
 	rm -rf "$SRC/src/compiler/air" "$SRC/src/hakios-drm"
 	cp -r "$HK/air" "$SRC/src/compiler/air"
+	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-clip-distance.patch"
 	cp -r "$HK/hakios-drm" "$SRC/src/hakios-drm"
 	touch "$SRC/.air-$HAKIOS"
 fi

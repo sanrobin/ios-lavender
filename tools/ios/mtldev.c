@@ -655,6 +655,128 @@ quad(float *v, float u0, float v0, float u1, float v1)
 }
 
 /*
+ * Go file "dz" (and part of "air"): depth, stencil, culling and a multisample
+ * target with its resolve texture, as Maps asks for them. Red (z 0.25) left
+ * of 192 and green (0.75) right of 64 through "less"; both leave their number
+ * in the stencil, where blue goes over red's in the top half; of two white
+ * squares the one wound counterclockwise is culled. Then the depth plane as
+ * the CPU sees it: does the unit write it in rows?
+ */
+#define M_(ret, ...) ((ret (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
+static void
+dz_quad(id enc, int x0, int y0, int x1, int y1, float z, uint32_t c, int ccw)
+{
+	float v[32], x[2] = { x0 / 128.0f - 1, x1 / 128.0f - 1 }, y[2] = { 1 - y1 / 128.0f, 1 - y0 / 128.0f };
+	for (int i = 0; i < 4; i++) {
+		int a = ccw ? i & 1 : i >> 1, b = ccw ? i >> 1 : i & 1;         /* bottom left, top left, bottom right, top right */
+		float *q = v + i * 8;
+		q[0] = x[a]; q[1] = y[b]; q[2] = z; q[3] = 1;
+		q[4] = (c >> 16 & 255) / 255.0f; q[5] = (c >> 8 & 255) / 255.0f; q[6] = (c & 255) / 255.0f; q[7] = 1;
+	}
+	M_(void, const void *, uint64_t, uint64_t)(enc, SEL_("setVertexBytes:length:atIndex:"), v, sizeof(v), 0);
+	M_(void, uint64_t, uint64_t, uint64_t)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
+}
+static id
+dz_state(id dev, uint64_t func, int write, uint64_t sfunc, uint64_t pass)
+{
+	id d = M_(id)(objc_getClass("MTLDepthStencilDescriptor"), SEL_("new")), f = M_(id)(objc_getClass("MTLStencilDescriptor"), SEL_("new"));
+	M_(void, uint64_t)(f, SEL_("setStencilCompareFunction:"), sfunc);
+	M_(void, uint64_t)(f, SEL_("setDepthStencilPassOperation:"), pass);
+	M_(void, uint64_t)(d, SEL_("setDepthCompareFunction:"), func);
+	M_(void, int)(d, SEL_("setDepthWriteEnabled:"), write);
+	M_(void, id)(d, SEL_("setFrontFaceStencil:"), f);
+	M_(void, id)(d, SEL_("setBackFaceStencil:"), f);
+	return M_(id, id)(dev, SEL_("newDepthStencilStateWithDescriptor:"), d);
+}
+static id
+dz_texture(id dev, uint64_t format, uint64_t type, uint64_t samples)
+{
+	id td = M_(id, uint64_t, uint64_t, uint64_t, int)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), format, 256, 256, 0);
+	M_(void, uint64_t)(td, SEL_("setTextureType:"), type);
+	M_(void, uint64_t)(td, SEL_("setSampleCount:"), samples);
+	M_(void, uint64_t)(td, SEL_("setUsage:"), 5);
+	return M_(id, id)(dev, SEL_("newTextureWithDescriptor:"), td);
+}
+static void
+metal_depth(struct sg_device *d, id dev)
+{
+	char t[200];
+	for (int ms = 0; ms < 2; ms++) {
+		id tex = dz_texture(dev, 80, 2, 1), color = ms ? dz_texture(dev, 80, 4, 4) : tex, z = dz_texture(dev, 260, ms ? 4 : 2, ms ? 4 : 1);
+		id pd = M_(id)(objc_getClass("MTLRenderPipelineDescriptor"), SEL_("new"));
+		M_(void, void *)(pd, SEL_("setLabel:"), CFStringCreateWithCString(0, "sweet.vertexcolor", 0x08000100));
+		id pso = M_(id, id, id *)(dev, SEL_("newRenderPipelineStateWithDescriptor:error:"), pd, 0);
+		id rp = M_(id)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+		id a0 = M_(id, uint64_t)(M_(id)(rp, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), 0);
+		id za = M_(id)(rp, SEL_("depthAttachment")), sa = M_(id)(rp, SEL_("stencilAttachment"));
+		id q = M_(id)(dev, SEL_("newCommandQueue"));
+		if (!tex || !color || !z || !pso || !a0 || !q) {
+			sg_log(d, "mtldev: depth: not set up: FAIL");
+			return;
+		}
+		MTLClearColor black = { 0, 0, 0, 1 };
+		M_(void, id)(a0, SEL_("setTexture:"), color);
+		M_(void, uint64_t)(a0, SEL_("setLoadAction:"), 2);
+		M_(void, MTLClearColor)(a0, SEL_("setClearColor:"), black);
+		if (ms) {
+			M_(void, id)(a0, SEL_("setResolveTexture:"), tex);
+			M_(void, uint64_t)(a0, SEL_("setStoreAction:"), 3);     /* store and resolve: the copy at the pass's end */
+		}
+		M_(void, id)(za, SEL_("setTexture:"), z);
+		M_(void, uint64_t)(za, SEL_("setLoadAction:"), 2);
+		M_(void, double)(za, SEL_("setClearDepth:"), 0.875);
+		M_(void, id)(sa, SEL_("setTexture:"), z);
+		M_(void, uint64_t)(sa, SEL_("setLoadAction:"), 2);
+		M_(void, uint32_t)(sa, SEL_("setClearStencil:"), 0);
+		id cb = M_(id)(q, SEL_("commandBuffer"));
+		id enc = M_(id, id)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp);
+		id less = dz_state(dev, 1, 1, 7, 2), over = dz_state(dev, 7, 0, 2, 0);
+		M_(void, id)(enc, SEL_("setRenderPipelineState:"), pso);
+		M_(void, id)(enc, SEL_("setDepthStencilState:"), less);
+		M_(void, uint32_t)(enc, SEL_("setStencilReferenceValue:"), 1);
+		dz_quad(enc, 0, 0, 192, 256, 0.25f, 0xff0000, 0);
+		M_(void, uint32_t)(enc, SEL_("setStencilReferenceValue:"), 2);
+		dz_quad(enc, 64, 0, 256, 256, 0.75f, 0x00ff00, 0);
+		M_(void, id)(enc, SEL_("setDepthStencilState:"), over);
+		M_(void, uint32_t)(enc, SEL_("setStencilReferenceValue:"), 1);
+		dz_quad(enc, 0, 0, 256, 128, 0.9f, 0x0000ff, 0);
+		M_(void, id)(enc, SEL_("setDepthStencilState:"), less);
+		M_(void, uint64_t)(enc, SEL_("setCullMode:"), 2);               /* back; clockwise is the front */
+		dz_quad(enc, 200, 200, 232, 232, 0.125f, 0xffffff, 0);
+		dz_quad(enc, 8, 200, 40, 232, 0.125f, 0xffffff, 1);
+		M_(void)(enc, SEL_("endEncoding"));
+		M_(void)(cb, SEL_("commit"));
+		M_(void)(cb, SEL_("waitUntilCompleted"));
+		uint64_t st = M_(uint64_t)(cb, SEL_("status"));
+		MTLRegion r = { 0, 0, 0, 256, 256, 1 };
+		M_(void, void *, uint64_t, MTLRegion, uint64_t)(tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pix, 1024, r, 0);
+		uint32_t bad = 0, first = 0, seen[4] = { 0 };
+		for (uint32_t i = 0; i < 65536; i++) {
+			uint32_t x = i & 255, y = i >> 8, white = x >= 200 && x < 232 && y >= 200 && y < 232;
+			uint32_t want = white ? 0xffffffffu : x >= 192 ? 0xff00ff00u : y < 128 ? 0xff0000ffu : 0xffff0000u;
+			seen[0] += pix[i] == 0xffff0000u; seen[1] += pix[i] == 0xff00ff00u; seen[2] += pix[i] == 0xff0000ffu; seen[3] += pix[i] == 0xffffffffu;
+			if (pix[i] != want && bad++ == 0) {
+				first = i;
+			}
+		}
+		snprintf(t, sizeof(t), "mtldev: depth, stencil, culling%s: st %llu, %u wrong (first %u,%u %08x), red %u green %u blue %u white %u: %s",
+		    ms ? ", multisample" : "", (unsigned long long)st, bad, first & 255, first >> 8, pix[first], seen[0], seen[1], seen[2], seen[3],
+		    st == 4 && !bad ? "PASS" : "FAIL");
+		sg_log(d, t);
+		M_(void, void *, uint64_t, MTLRegion, uint64_t)(z, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pix, 1024, r, 0);
+		uint32_t rows = 0;
+		for (uint32_t i = 0; i < 65536; i++) {
+			uint32_t x = i & 255, y = i >> 8, white = x >= 200 && x < 232 && y >= 200 && y < 232;
+			rows += pix[i] == (white ? 0x3e000000u : x < 192 ? 0x3e800000u : 0x3f400000u);
+		}
+		snprintf(t, sizeof(t), "mtldev: depth in memory: %u of 65536 where rows put them; [0] %08x [200] %08x [256*8] %08x: %s", rows, pix[0], pix[200],
+		    pix[2048], rows == 65536 ? "in rows" : "NOT IN ROWS");
+		sg_log(d, t);
+	}
+}
+
+/*
  * Step ten: textures and samplers of compiled shaders. fs_tex.ll samples
  * texture 0 through sampler 1 (mode 0), texture 3 through its own repeating
  * sampler (1), or adds both (2); then QuartzCore's uber pair with an image
@@ -1700,6 +1822,10 @@ main(int argc, char **argv)
 			metal_uvmap(&d, dev);
 			metal_texture(&d, dev);
 			metal_blend(&d, dev);
+		}
+		if (gotext[0] == 'd' && gotext[1] == 'z') {
+			metal_depth(&d, dev);
+			goto done;
 		}
 		if (gotext[0] == 'd') {
 			id v = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLFunctionConstantValues"), SEL_("new"));

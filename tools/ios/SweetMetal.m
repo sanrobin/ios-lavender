@@ -684,6 +684,11 @@ constant_key(const struct swc_constant_decl *d, uint32_t type)
 	}
 	return f;
 }
+- (id)newFunctionWithName:(id)n constantValues:(id)v pipelineLibrary:(id)p error:(id *)err
+{
+	(void)p;                /* Apple's precompiled pipelines are for its own GPUs */
+	return [self newFunctionWithName:n constantValues:v error:err];
+}
 - (void)newFunctionWithName:(id)n constantValues:(id)v completionHandler:(void (^)(id, id))done
 {
 	id e = 0;
@@ -753,7 +758,9 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	uint32_t cpp;           /* bytes a pixel */
 	uint32_t dirty;         /* the CPU wrote it since a commit used it (a view: see its parent) */
 	uint32_t type;          /* MTLTextureType: 0 1D, 2 2D, 7 3D */
-	uint32_t depth, layer;  /* 3D: slices, bytes a slice; else 0 */
+	uint32_t depth, layer;  /* 3D, array, cube: slices, bytes a slice; else 0 */
+	uint32_t samples;       /* what -sampleCount says: a multisample texture has one sample here (no antialiasing) */
+	uint32_t rows, soff, spitch;    /* depth formats: rows laid out, the stencil plane (spitch 0: none) */
 	int shared;             /* an IOSurface's memory: the handle is shared by every texture of the surface */
 	SweetMetalTexture *parent;      /* a view: its pixels are the parent's */
 }
@@ -808,9 +815,32 @@ surf_unref(uint32_t h)
 	[super dealloc];
 }
 - (id)parentTexture { return parent; }
+- (id)newTextureViewWithPixelFormat:(uint64_t)f textureType:(uint64_t)ty levels:(NSRange)lv slices:(NSRange)sl
+{
+	uint64_t have = type != 7 && depth ? depth : 1;
+	if (lv.location || sl.length == 0 || sl.location >= have || sl.length > have - sl.location) {
+		say("SweetMetal: view of a level or of slices that are not there: refused");
+		return (id)0;
+	}
+	SweetMetalTexture *v = (SweetMetalTexture *)[self newTextureViewWithPixelFormat:f];
+	if (v && type != 7) {
+		v->base += (uint32_t)sl.location * layer;
+		v->type = (uint32_t)ty;
+		v->depth = ty == 3 || ty == 5 ? (uint32_t)sl.length : 0;
+		v->layer = v->depth ? layer : 0;
+	}
+	return v;
+}
+- (id)newTextureViewWithPixelFormat:(uint64_t)f textureType:(uint64_t)ty levels:(NSRange)lv slices:(NSRange)sl swizzle:(uint32_t)sw
+{
+	if (sw != 0x05040302u) {        /* MTLTextureSwizzleChannels: red, green, blue, alpha */
+		say("SweetMetal: view with another component order: served without it");
+	}
+	return [self newTextureViewWithPixelFormat:f textureType:ty levels:lv slices:sl];
+}
 - (id)newTextureViewWithPixelFormat:(uint64_t)f
 {
-	uint32_t c = f < 256 ? swc_texture_format((uint32_t)f) : 0;
+	uint32_t c = swc_texture_format((uint32_t)f);
 	if (c != cpp) {
 		char t[120];
 		snprintf(t, sizeof(t), "SweetMetal: view of format %u as %llu: refused", format, (unsigned long long)f);
@@ -827,27 +857,37 @@ surf_unref(uint32_t h)
 	v->type = type;
 	v->depth = depth;
 	v->layer = layer;
+	v->samples = samples;
+	v->rows = rows;
+	v->soff = soff;
+	v->spitch = spitch;
 	v->format = (uint32_t)f;
 	v->parent = [(parent ? parent : self) retain];
 	return v;
 }
 - (uint64_t)width { return width; }
 - (uint64_t)height { return height; }
-- (uint64_t)depth { return depth ? depth : 1; }
+- (uint64_t)depth { return depth && type == 7 ? depth : 1; }
 - (uint64_t)pixelFormat { return format; }
 - (uint64_t)textureType { return type; }
 - (uint64_t)mipmapLevelCount { return 1; }
-- (uint64_t)sampleCount { return 1; }
-- (uint64_t)arrayLength { return 1; }
+- (uint64_t)sampleCount { return samples ? samples : 1; }
+- (uint64_t)arrayLength { return type == 3 ? depth : 1; }
 - (uint64_t)storageMode { return 0; }
 - (uint64_t)usage { return 7; }
 - (void)getBytes:(void *)out bytesPerRow:(uint64_t)bpr bytesPerImage:(uint64_t)bpi fromRegion:(MTLRegion)r mipmapLevel:(uint64_t)l
     slice:(uint64_t)sl
 {
-	if (l || sl) {
+	uint32_t b0 = base;
+	if (l || sl >= (type != 7 && depth ? depth : 1)) {
 		return;
 	}
-	uint32_t b0 = base;
+	if (type != 7) {
+		base = b0 + (uint32_t)sl * layer;
+		[self getBytes:out bytesPerRow:bpr fromRegion:r mipmapLevel:l];
+		base = b0;
+		return;
+	}
 	for (uint64_t z = 0; z < r.size.depth && r.origin.z + z < (depth ? depth : 1); z++) {
 		base = b0 + (uint32_t)(r.origin.z + z) * layer;
 		[self getBytes:(char *)out + z * bpi bytesPerRow:bpr fromRegion:r mipmapLevel:l];
@@ -872,14 +912,16 @@ surf_unref(uint32_t h)
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(uint64_t)l slice:(uint64_t)sl withBytes:(const void *)in
     bytesPerRow:(uint64_t)bpr bytesPerImage:(uint64_t)bpi
 {
-	if (sl) {
-		return;
-	}
-	if (!layer) {
-		[self replaceRegion:r mipmapLevel:l withBytes:in bytesPerRow:bpr];
-		return;
-	}
 	uint32_t b0 = base;
+	if (sl >= (type != 7 && depth ? depth : 1)) {
+		return;
+	}
+	if (type != 7) {
+		base = b0 + (uint32_t)sl * layer;
+		[self replaceRegion:r mipmapLevel:l withBytes:in bytesPerRow:bpr];
+		base = b0;
+		return;
+	}
 	for (uint64_t z = 0; z < r.size.depth && r.origin.z + z < depth; z++) {
 		base = b0 + (uint32_t)(r.origin.z + z) * layer;         /* one slice at a time (nobody else fills it meanwhile) */
 		[self replaceRegion:r mipmapLevel:l withBytes:(const char *)in + z * bpi bytesPerRow:bpr];
@@ -914,7 +956,7 @@ surf_unref(uint32_t h)
 	unsigned nkept, capkept;
 	SweetMetalTexture *shown;       /* tracing: the full-screen target to read back */
 	uint32_t frame;
-	uint64_t t0, t1;        /* made, committed */
+	uint64_t t0, t1, t2;    /* made, committed, done */
 	void *done;             /* dispatch group: left when the handlers have run */
 	void *handlers[16];     /* completed handlers (blocks) */
 	unsigned nhandlers;
@@ -973,6 +1015,7 @@ finish(void *p)
 			snprintf(t, sizeof(t), "SweetMetal: command buffer fence %u not done: %#x", cb->cb.fence, r);
 			say(t);
 		}
+		cb->t2 = sg_now_ns();
 		cb->status = r == 0 ? 4 : 5;
 		if (lenient) {
 			ws_note(r == 0);
@@ -1029,10 +1072,26 @@ make(Class c)
 	return class_createInstance(c, 0);
 }
 
+/* depth and stencil test: the registers' words (the compare functions and stencil operations have Metal's numbers) */
+@interface SweetMetalDepthState : SweetObject {
+@public
+	uint32_t depth, stencil, mask, mask_bf;
+}
+@end
+@implementation SweetMetalDepthState
+@end
+
 @interface SweetMetalRenderEncoder : SweetObject {
 @public
 	SweetMetalCommandBuffer *owner;
 	SweetMetalTexture *target;
+	uint32_t toff;          /* the slice drawn into: bytes from the target's start */
+	SweetMetalTexture *resolve;     /* where endEncoding copies the target to */
+	SweetMetalTexture *ztex;        /* depth and stencil, or 0 */
+	SweetMetalDepthState *zstate;
+	uint32_t zoff, sref, sref_bf;
+	uint64_t cull, ccw;     /* MTLCullMode, MTLWinding */
+	int nocolor;            /* a pass with depth alone */
 	const struct sg_buffer *vb;
 	uint64_t vboff;
 	uint32_t color[16 * 4];
@@ -1087,6 +1146,11 @@ make(Class c)
 }
 - (id)commandBufferWithUnretainedReferences
 {
+	return [self commandBuffer];
+}
+- (id)commandBufferWithDescriptor:(id)d
+{
+	(void)d;                /* references are always kept, errors never detailed */
 	return [self commandBuffer];
 }
 @end
@@ -1206,6 +1270,10 @@ make(Class c)
 - (void)waitUntilScheduled
 {
 }
+- (double)GPUStartTime { return (double)t1 / 1e9; }
+- (double)GPUEndTime { return (double)t2 / 1e9; }
+- (double)kernelStartTime { return (double)t1 / 1e9; }
+- (double)kernelEndTime { return (double)t2 / 1e9; }
 - (uint64_t)status
 {
 	return status;
@@ -1296,10 +1364,16 @@ target_of(SweetMetalTexture *t)
 	return g;
 }
 
-/*
- * MTLBlitCommandEncoder over sg_copy. Textures have one level and no array
- * slices here, a 3D one's planes come through the origin's z.
- */
+/* a texture's depth and stencil planes, both kept by a test that always passes and writes nothing */
+static struct sg_zs
+zs_of(SweetMetalTexture *t, uint32_t off)
+{
+	struct sg_zs z = { &t->b, t->base + off, t->base + off + t->soff, t->format == 250 ? 1 : 4, t->pitch, t->spitch, t->rows,
+		0, 0, 0, 0, 0, how_of(t) };
+	return z;
+}
+
+/* MTLBlitCommandEncoder over sg_copy. Textures have one level; a 3D one's planes come through the origin's z. */
 @implementation SweetMetalBlitEncoder
 - (void)dealloc
 {
@@ -1329,12 +1403,12 @@ target_of(SweetMetalTexture *t)
 static int
 in_texture(SweetMetalTexture *t, MTLOrigin o, MTLSize n, uint64_t slice, uint64_t level)
 {
-	uint64_t z = t->depth ? t->depth : 1;
-	return !slice && !level && o.x <= t->width && n.width <= t->width - o.x && o.y <= t->height && n.height <= t->height - o.y &&
+	uint64_t z = t->depth && t->type == 7 ? t->depth : 1;
+	return slice < (t->depth && t->type != 7 ? t->depth : 1) && !level && o.x <= t->width && n.width <= t->width - o.x && o.y <= t->height && n.height <= t->height - o.y &&
 	       o.z <= z && n.depth <= z - o.z;
 }
 static uint64_t
-texture_at(SweetMetalTexture *t, MTLOrigin o, uint64_t z)
+texture_at(SweetMetalTexture *t, MTLOrigin o, uint64_t z)       /* z: the slice, or the plane from o.z */
 {
 	return t->base + (o.z + z) * t->layer + o.y * t->pitch + o.x * t->cpp;
 }
@@ -1355,7 +1429,7 @@ ours(id t)
 	keep(owner, d);
 	uint32_t ha = how_of(a), hb = how_of(b);
 	for (uint64_t z = 0; z < n.depth; z++) {
-		[self from:&a->b at:texture_at(a, so, z) row:a->pitch how:ha to:&b->b at:texture_at(b, dof, z) row:b->pitch how:hb
+		[self from:&a->b at:texture_at(a, so, z + ss) row:a->pitch how:ha to:&b->b at:texture_at(b, dof, z + ds) row:b->pitch how:hb
 		    width:n.width * a->cpp height:n.height];
 	}
 }
@@ -1368,7 +1442,7 @@ ours(id t)
 	}
 	SweetMetalTexture *a = s;
 	const MTLOrigin o = { 0, 0, 0 };
-	const MTLSize n = { a->width, a->height, a->depth ? a->depth : 1 };
+	const MTLSize n = { a->width, a->height, a->depth && a->type == 7 ? a->depth : 1 };
 	[self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:n toTexture:d destinationSlice:ds
 	    destinationLevel:dl destinationOrigin:o];
 }
@@ -1389,7 +1463,7 @@ ours(id t)
 	keep(owner, d);
 	uint32_t hb = how_of(b);
 	for (uint64_t z = 0; z < n.depth; z++) {
-		[self from:&a->b at:so + z * bpi row:bpr how:0 to:&b->b at:texture_at(b, o, z) row:b->pitch how:hb
+		[self from:&a->b at:so + z * bpi row:bpr how:0 to:&b->b at:texture_at(b, o, z + ds) row:b->pitch how:hb
 		    width:n.width * b->cpp height:n.height];
 	}
 }
@@ -1414,7 +1488,7 @@ ours(id t)
 	keep(owner, d);
 	uint32_t ha = how_of(a);
 	for (uint64_t z = 0; z < n.depth; z++) {
-		[self from:&a->b at:texture_at(a, o, z) row:a->pitch how:ha to:&b->b at:dof + z * bpi row:bpr how:0
+		[self from:&a->b at:texture_at(a, o, z + ss) row:a->pitch how:ha to:&b->b at:dof + z * bpi row:bpr how:0
 		    width:n.width * a->cpp height:n.height];
 	}
 }
@@ -1468,6 +1542,8 @@ ours(id t)
 - (void)optimizeContentsForCPUAccess:(id)t { (void)t; }
 - (void)updateFence:(id)f { (void)f; }                  /* a copy is complete before the next command starts */
 - (void)waitForFence:(id)f { (void)f; }
+- (void)updateFence:(id)f afterStages:(uint64_t)s { (void)f; (void)s; }
+- (void)waitForFence:(id)f beforeStages:(uint64_t)s { (void)f; (void)s; }
 - (void)insertDebugSignpost:(id)s { (void)s; }
 - (void)pushDebugGroup:(id)s { (void)s; }
 - (void)popDebugGroup { }
@@ -1479,21 +1555,71 @@ ours(id t)
 {
 	id atts = MSG(id)(desc, sel_registerName("colorAttachments"));
 	id a0 = MSG(id, uint64_t)(atts, sel_registerName("objectAtIndexedSubscript:"), 0);
-	SweetMetalTexture *tex = a0 ? MSG(id)(a0, sel_registerName("texture")) : 0;
+	SweetMetalTexture *tex = a0 ? MSG(id)(a0, sel_registerName("texture")) : 0, *into = 0;
+	id za = MSG(id)(desc, sel_registerName("depthAttachment")), sa = MSG(id)(desc, sel_registerName("stencilAttachment"));
+	SweetMetalTexture *zt = za ? MSG(id)(za, sel_registerName("texture")) : 0, *st = sa ? MSG(id)(sa, sel_registerName("texture")) : 0;
+	int nocolor = 0;
+	uint64_t slice = 0, zslice = 0, load = tex ? MSG(uint64_t)(a0, sel_registerName("loadAction")) : 0;
+	if (zt && (!ours(zt) || !zt->rows)) {
+		say("SweetMetal: a depth texture that is not ours: the pass goes without");
+		zt = 0;
+	}
+	if (st && st != zt) {
+		if (!zt && ours(st) && st->rows && st->spitch) {
+			zt = st;
+			za = 0;
+		} else {
+			say("SweetMetal: a stencil texture apart from the depth one: the pass goes without");
+		}
+		st = zt == st ? st : 0;
+	}
+	if (zt) {
+		zslice = MSG(uint64_t)(za ? za : sa, sel_registerName("slice"));
+		if (zslice >= (zt->depth ? zt->depth : 1)) {
+			zslice = 0;
+		}
+	}
+	if (tex == 0 && zt && zt->cpp == 4) {
+		tex = zt;               /* depth alone: a colour target the size of it, never written */
+		nocolor = 1;
+		load = 0;
+	}
+	if (tex && ours(tex) && !nocolor) {
+		slice = MSG(uint64_t)(a0, sel_registerName(tex->type == 7 ? "depthPlane" : "slice"));
+		if (slice >= (tex->depth ? tex->depth : 1) || MSG(uint64_t)(a0, sel_registerName("level"))) {
+			say("SweetMetal: render pass into a level or slice that is not there: refused");
+			cb->ok = lenient;
+			return (id)0;
+		}
+		uint64_t store = MSG(uint64_t)(a0, sel_registerName("storeAction"));
+		SweetMetalTexture *r = store == 2 || store == 3 ? MSG(id)(a0, sel_registerName("resolveTexture")) : 0;
+		if (r && ours(r) && r != tex) {
+			uint64_t rs = MSG(uint64_t)(a0, sel_registerName("resolveSlice"));
+			if (r->width != tex->width || r->height != tex->height || r->cpp != tex->cpp || rs >= (r->depth ? r->depth : 1) ||
+			    MSG(uint64_t)(a0, sel_registerName("resolveLevel"))) {
+				say("SweetMetal: a resolve texture of another size: not filled");
+			} else if (store == 2 && load != 1 && (r->pitch & 63) == 0) {
+				tex = r;        /* one sample a pixel: draw where the result goes */
+				slice = rs;
+			} else if (rs == 0) {
+				into = r;
+			}
+		}
+	}
 	if (tex == 0 || object_getClass((id)tex) != (Class)[SweetMetalTexture class]) {
 		say("SweetMetal: render pass without a texture of ours: refused");
 		cb->ok = 0;
 		return (id)0;
 	}
 	struct sg_target probe;
-	if (!sg_target_format(tex->format, &probe) || (tex->pitch & 63)) {
+	if ((!nocolor && !sg_target_format(tex->format, &probe)) || (tex->pitch & 63)) {
 		char t[100];
 		snprintf(t, sizeof(t), "SweetMetal: render pass into format %u: refused", tex->format);
 		say(t);
-		cb->ok = 0;
+		cb->ok = window ? 0 : lenient;
 		return (id)0;
 	}
-	if (lenient && tex->width == 1125 && tex->height == 2436 && !cb->frame) {
+	if (window && tex->width == 1125 && tex->height == 2436 && !cb->frame) {
 		cb->frame = ++frames;
 		trace_asked(cb->frame);
 		cb->shown = tracing(cb->frame) ? tex : 0;
@@ -1509,14 +1635,27 @@ ours(id t)
 	e->owner = [cb retain];
 	e->target = tex;
 	keep(cb, tex);
+	e->toff = nocolor ? 0 : (uint32_t)slice * tex->layer;
+	e->nocolor = nocolor;
+	e->resolve = into;
+	e->ztex = zt;
+	e->zoff = zt ? (uint32_t)zslice * zt->layer : 0;
+	keep(cb, into);
+	keep(cb, zt);
+	[e raster];
 	e->ras.w = tex->width;
 	e->ras.h = tex->height;
 	e->ras.zfar = 1;
 	e->ras.sw = tex->width;
 	e->ras.sh = tex->height;
 	e->ras.mask = 15;
-	if (MSG(uint64_t)(a0, sel_registerName("loadAction")) == 2) {           /* MTLLoadActionClear */
-		MTLClearColor c = MSG(MTLClearColor)(a0, sel_registerName("clearColor"));
+	const int zclear = zt && za && MSG(uint64_t)(za, sel_registerName("loadAction")) == 2;
+	const int sclear = zt && st && zt->spitch && MSG(uint64_t)(sa, sel_registerName("loadAction")) == 2;
+	if (load == 2 || zclear || sclear) {                                    /* MTLLoadActionClear */
+		MTLClearColor c = { 0, 0, 0, 0 };
+		if (load == 2) {
+			c = MSG(MTLClearColor)(a0, sel_registerName("clearColor"));
+		}
 		const float f[4] = { (float)c.red, (float)c.green, (float)c.blue, (float)c.alpha };
 		uint32_t k[4];
 		for (int i = 0; i < 4; i++) {
@@ -1524,6 +1663,21 @@ ours(id t)
 			k[i] = x.u;
 		}
 		struct sg_target g = target_of(tex);
+		struct sg_raster ra = e->ras;
+		struct sg_zs z;
+		g.offset += e->toff;
+		if (zclear || sclear) {
+			/* depth and stencil in the same draw: every pixel at the clear depth, through tests that always pass and write */
+			ra.znear = ra.zfar = zclear ? (float)MSG(double)(za, sel_registerName("clearDepth")) : 0;
+			ra.mask = load == 2 ? 15 : 0;
+			ra.su = 0;
+			z = zs_of(zt, e->zoff);
+			z.depth = zclear ? 1u | 2u | 7u << 2 : 0;
+			z.stencil = sclear ? 1u | 7u << 8 | 2u << 11 | 2u << 14 | 2u << 17 : 0;
+			z.ref = z.ref_bf = sclear ? (MSG(uint32_t)(sa, sel_registerName("clearStencil")) & 255) | 0xffff00u : 0;
+			cb->cb.ras = &ra;
+			cb->cb.zs = &z;
+		}
 		cb->cb.blend = 0;
 		sg_draw(&cb->cb, &g, &kvs, &kfs, k, 1, &fullscreen, 0, 16, 0, 4, SG_TRISTRIP);
 	}
@@ -1534,6 +1688,47 @@ ours(id t)
 	[owner release];
 	[super dealloc];
 }
+/* cull mode, winding and depth bias to the raster state (the window server's streams stay as they are when it asks for nothing) */
+- (void)raster
+{
+	int biased = ras.bias != 0 || ras.slope != 0;
+	ras.su = cull || biased || !window ? (uint32_t)(cull & 3) | (ccw ? 0 : 4) | (biased ? 0x800 : 0) : 0;
+}
+/* the depth and stencil state of a draw; plane: swc_shader_depth */
+- (struct sg_zs)depths:(uint32_t)plane
+{
+	struct sg_zs z = zs_of(ztex, zoff);
+	if (zstate) {
+		z.depth = zstate->depth;
+		z.stencil = zstate->stencil;
+		z.ref = zstate->mask | sref;
+		z.ref_bf = zstate->mask_bf | sref_bf;
+	}
+	z.plane = plane;
+	return z;
+}
+- (void)setStencilReferenceValue:(uint32_t)v { sref = sref_bf = v & 255; }
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { sref = f & 255; sref_bf = b & 255; }
+- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c
+{
+	ras.bias = b;
+	ras.slope = s;
+	ras.clamp = c;
+	[self raster];
+}
+- (void)setDepthClipMode:(uint64_t)m { (void)m; }       /* clamping instead of clipping: not served */
+- (void)setTriangleFillMode:(uint64_t)m
+{
+	if (m) {
+		say("SweetMetal: lines for triangles: not served, filled");
+	}
+}
+- (void)setVisibilityResultMode:(uint64_t)m offset:(uint64_t)o { (void)m; (void)o; }
+- (void)updateFence:(id)f afterStages:(uint64_t)s { (void)f; (void)s; }         /* passes run one after the other */
+- (void)waitForFence:(id)f beforeStages:(uint64_t)s { (void)f; (void)s; }
+- (void)insertDebugSignpost:(id)s { (void)s; }
+- (void)pushDebugGroup:(id)s { (void)s; }
+- (void)popDebugGroup { }
 - (void)setViewport:(MTLViewport)v
 {
 	ras.x = (float)v.x;
@@ -1559,13 +1754,20 @@ ours(id t)
 	ras.blend[2] = b;
 	ras.blend[3] = a;
 }
-- (void)setDepthStencilState:(id)s { (void)s; }         /* no depth or stencil attachments (a pass with one is refused by its texture) */
-- (void)setFrontFacingWinding:(uint64_t)w { (void)w; }
+- (void)setDepthStencilState:(id)s
+{
+	keep(owner, s);
+	zstate = s && object_getClass(s) == (Class)[SweetMetalDepthState class] ? (SweetMetalDepthState *)s : 0;
+}
+- (void)setFrontFacingWinding:(uint64_t)w
+{
+	ccw = w;
+	[self raster];
+}
 - (void)setCullMode:(uint64_t)m
 {
-	if (m) {
-		say("SweetMetal: cull mode: not served, both faces drawn");
-	}
+	cull = m;
+	[self raster];
 }
 
 - (void)setRenderPipelineState:(id)p
@@ -1576,6 +1778,7 @@ ours(id t)
 	comp = c == (Class)[SweetMetalPipelineC class] ? (SweetMetalPipelineC *)p : 0;
 	keep(owner, p);
 	ras.mask = p && c != (Class)[SweetObject class] && ((SweetMetalRPipe *)p)->masked ? ((SweetMetalRPipe *)p)->mask : 15;
+	ras.mask = nocolor ? 0 : ras.mask;
 	blend = c == (Class)[SweetMetalRPipe class] || vcolor || textured || comp ? ((SweetMetalRPipe *)p)->blend : 0;
 }
 /* textures and samplers: remembered; a draw asks for what its shaders read, and refuses one that is not ours */
@@ -1752,7 +1955,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	[self textures:ftexs samplers:fsamps for:p->fs into:&fs_];
 	int fetch = swc_shader_fetch(p->fs);
 	if (fetch >= 0) {
-		fs_.tex[fetch] = (struct swc_texture){ target->b.gpu + target->base, target->width, target->height, target->pitch, target->format, 0, 0 };
+		fs_.tex[fetch] = (struct swc_texture){ target->b.gpu + target->base + toff, target->width, target->height, target->pitch, target->format, 0, 0 };
 	}
 	sg_use(cb, &border, SG_READ);
 	for (int i = 0; i < 31; i++) {
@@ -1828,6 +2031,11 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	cb->warm = (int)k.warm;
 	warm = 1;
 	cb->next = n;
+	struct sg_zs z;
+	if (ztex) {
+		z = [self depths:swc_shader_depth(p->fs)];
+		cb->zs = &z;
+	}
 	sg_draw(cb, g, &kvs2, &kfsvc, 0, 0, &fullscreen, 0, 32, 0, count, prim | SG_VCOLOR);
 }
 - (void)drawPrimitives:(uint64_t)type vertexStart:(uint64_t)first vertexCount:(uint64_t)count
@@ -1842,10 +2050,16 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		say("SweetMetal: draw of points/lines or without a vertex buffer: refused");
 		return;
 	}
-	if (ras.sw == 0 || ras.sh == 0 || ras.mask == 0) {
+	if (ras.sw == 0 || ras.sh == 0 || (ras.mask == 0 && !ztex)) {
 		return;
 	}
 	struct sg_target g = target_of(target);
+	struct sg_zs z;
+	g.offset += toff;
+	if (ztex) {
+		z = [self depths:0];
+		owner->cb.zs = &z;
+	}
 	owner->cb.ras = &ras;
 	owner->cb.blend = blend;
 	if (textured) {
@@ -1908,7 +2122,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
     length:(uint64_t)len at:(uint64_t)o wide:(int)wide bases:(const struct swc_draw *)dr
 {
 	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : type == 1 ? SG_LINES : type == 2 ? SG_LINESTRIP : 0, size = wide ? 4 : 2;
-	if (count == 0 || n == 0 || ras.sw == 0 || ras.sh == 0 || ras.mask == 0) {
+	if (count == 0 || n == 0 || ras.sw == 0 || ras.sh == 0 || (ras.mask == 0 && !ztex)) {
 		return;                 /* nothing to draw */
 	}
 	if (prim == 0 || !comp || count > 0xffffffffu || n > 0xffffffffu || (o & (size - 1)) ||
@@ -1923,6 +2137,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	}
 	struct sg_target g = target_of(target);
 	struct sg_cmdbuf *cb = &owner->cb;
+	g.offset += toff;
 	cb->blend = blend;
 	cb->instances = (uint32_t)n;
 	cb->idx = 0;
@@ -1939,6 +2154,10 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 }
 - (void)endEncoding
 {
+	if (resolve) {
+		[[owner blitCommandEncoder] copyFromTexture:(id)target toTexture:(id)resolve];
+		resolve = 0;
+	}
 }
 @end
 
@@ -1957,6 +2176,9 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		return (id)0;
 	}
 	lenient = !test;
+	if (!window && !test) {
+		swc_cache_dir("/private/var/sweet-shaders-apps");       /* apps can write there: never read by the window server */
+	}
 	self = [super init];
 	accel = port;
 	device = self;
@@ -2028,11 +2250,38 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	}
 	return (id)0;
 }
+/* one face's part of RB_STENCIL_CONTROL (at bit 8) and RB_STENCILREFMASK; no descriptor: always passes, keeps */
+static uint32_t
+stencil_face(id s, uint32_t *mask)
+{
+	*mask = 0xffff00u;
+	if (!s) {
+		return 7u << 8;
+	}
+	*mask = (MSG(uint32_t)(s, sel_registerName("readMask")) & 255) << 8 | (MSG(uint32_t)(s, sel_registerName("writeMask")) & 255) << 16;
+	return ((uint32_t)MSG(uint64_t)(s, sel_registerName("stencilCompareFunction")) & 7) << 8 |
+	    ((uint32_t)MSG(uint64_t)(s, sel_registerName("stencilFailureOperation")) & 7) << 11 |
+	    ((uint32_t)MSG(uint64_t)(s, sel_registerName("depthStencilPassOperation")) & 7) << 14 |
+	    ((uint32_t)MSG(uint64_t)(s, sel_registerName("depthFailureOperation")) & 7) << 17;
+}
 - (id)newDepthStencilStateWithDescriptor:(id)d
 {
-	(void)d;                /* kept by the caller and set again; nothing here tests depth */
-	return make([SweetObject class]);
+	SweetMetalDepthState *s = make([SweetMetalDepthState class]);
+	if (d) {
+		uint32_t f = (uint32_t)MSG(uint64_t)(d, sel_registerName("depthCompareFunction")) & 7;
+		uint32_t w = MSG(BOOL)(d, sel_registerName("isDepthWriteEnabled")) ? 2 : 0;
+		s->depth = f != 7 || w ? 1u | w | f << 2 | 0x40u : 0;   /* test, write, function, read */
+		id a = MSG(id)(d, sel_registerName("frontFaceStencil")), b = MSG(id)(d, sel_registerName("backFaceStencil"));
+		uint32_t x = stencil_face(a, &s->mask), y = stencil_face(b, &s->mask_bf);
+		if (x != 7u << 8 || y != 7u << 8) {
+			s->stencil = 7u | x | y << 12;                  /* both faces, read */
+		}
+	}
+	return s;
 }
+- (id)newFence { return make([SweetObject class]); }            /* everything runs in the order committed */
+- (id)newEvent { return make([SweetObject class]); }
+- (BOOL)supportsTextureSampleCount:(uint64_t)n { return n == 1 || n == 2 || n == 4; }  /* taken, one sample stored */
 
 - (id)newBufferWithLength:(uint64_t)n options:(uint64_t)o
 {
@@ -2064,9 +2313,11 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
 	uint64_t ty = MSG(uint64_t)(d, sel_registerName("textureType"));
 	uint64_t dz = 1;
-	uint32_t cpp = f < 256 ? swc_texture_format((uint32_t)f) : 0;
-	if (w == 0 || h == 0 || w > 8192 || h > 8192 || cpp == 0 || (ty != 2 && ty != 7 && ty != 0) ||
-	    (dz = ty == 7 ? MSG(uint64_t)(d, sel_registerName("depth")) : 1) == 0 || dz > 512) {
+	uint32_t cpp = swc_texture_format((uint32_t)f);
+	const int zf = f == 250 || f == 252 || f == 260;
+	if (w == 0 || h == 0 || w > 8192 || h > 8192 || cpp == 0 || (ty > 5 && ty != 7) || ty == 1 ||
+	    (dz = ty == 7 ? MSG(uint64_t)(d, sel_registerName("depth")) : ty == 3 ? MSG(uint64_t)(d, sel_registerName("arrayLength")) :
+	    ty == 5 ? 6 : 1) == 0 || dz > 512) {
 		char t[120];
 		snprintf(t, sizeof(t), "SweetMetal: texture %llux%llu type %llu format %llu: refused",
 		    (unsigned long long)w, (unsigned long long)h, (unsigned long long)ty, (unsigned long long)f);
@@ -2080,11 +2331,32 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	t->pitch = ((uint32_t)w * cpp + 63) & ~63u;
 	t->format = (uint32_t)f;
 	t->type = (uint32_t)ty;
-	if (ty == 7) {
-		t->depth = (uint32_t)dz;
-		t->layer = (uint32_t)((t->pitch * h + 4095) & ~4095ull);
+	uint64_t one = (uint64_t)t->pitch * h;
+	if (ty == 4) {
+		t->samples = (uint32_t)MSG(uint64_t)(d, sel_registerName("sampleCount"));
 	}
-	if (sg_buffer_new(&dev, &t->b, ty == 7 ? (uint64_t)t->layer * dz : (uint64_t)t->pitch * h) != 0) {
+	if (zf) {               /* the depth plane, then the stencil's; sides rounded up as for the unit's own tiles */
+		t->pitch = ((uint32_t)w * cpp + 255) & ~255u;
+		t->rows = ((uint32_t)h + 31) & ~31u;
+		one = (uint64_t)t->pitch * t->rows;
+		if (f == 260) {
+			t->soff = (uint32_t)((one + 4095) & ~4095ull);
+			t->spitch = ((uint32_t)w + 255) & ~255u;
+			one = t->soff + (uint64_t)t->spitch * t->rows;
+		}
+	}
+	if (ty == 7 || ty == 3 || ty == 5) {
+		t->depth = (uint32_t)dz;
+		t->layer = (uint32_t)((one + 4095) & ~4095ull);
+		one = t->layer * dz;
+	}
+	if (sg_buffer_new(&dev, &t->b, one) != 0) {
+		char m[120];
+		snprintf(m, sizeof(m), "SweetMetal: no memory for a texture %llux%llu x %llu format %llu", (unsigned long long)w,
+		    (unsigned long long)h, (unsigned long long)dz, (unsigned long long)f);
+		say(m);
+		t->b.handle = 0;
+		t->shared = 0;
 		return (id)0;
 	}
 	return t;
@@ -2115,7 +2387,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	}
 	os_unfair_lock_unlock(&surf_lock);
 	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
-	uint32_t cpp = f < 256 ? swc_texture_format((uint32_t)f) : 0;
+	uint32_t cpp = swc_texture_format((uint32_t)f);
 	if (r || (info.rowBytes & 31) || cpp == 0 || (uint64_t)info.width * cpp > info.rowBytes) {
 		snprintf(t, sizeof(t), "SweetMetal: IOSurface %u as a texture: %#x (format %llu, rows %u bytes): refused", sid, r,
 		    (unsigned long long)f, r ? 0 : info.rowBytes);
@@ -2273,6 +2545,28 @@ compiled_pipeline(id d, id *cerr)
 	return p;
 }
 
+- (id)newRenderPipelineStateWithDescriptor:(id)d options:(uint64_t)o reflection:(id *)r error:(id *)err
+{
+	(void)o;
+	if (r) {
+		*r = (id)0;             /* not made */
+	}
+	return [self newRenderPipelineStateWithDescriptor:d error:err];
+}
+- (id)newComputePipelineStateWithFunction:(id)f error:(id *)err
+{
+	(void)f;
+	if (err) {
+		*err = metal_error("SweetMetal: compiled compute pipelines are not served yet");
+	}
+	return (id)0;
+}
+- (id)newDefaultLibraryWithBundle:(id)bundle error:(id *)err
+{
+	id n = [(id)CFStringCreateWithCString(0, "default", 0x08000100) autorelease], x = [(id)CFStringCreateWithCString(0, "metallib", 0x08000100) autorelease];
+	id path = bundle ? MSG(id, id, id)(bundle, sel_registerName("pathForResource:ofType:"), n, x) : (id)0;
+	return [self newLibraryWithFile:path error:err];
+}
 - (id)newSamplerStateWithDescriptor:(id)d
 {
 	if (!d) {
@@ -2412,13 +2706,14 @@ sweetmetal_load(void)
 		{ "MTLRenderCommandEncoder", 7 }, { "MTLSamplerState", 8 }, { "MTLLibrary", 9 }, { "MTLFunction", 10 },
 		{ "MTLRenderPipelineState", 11 }, { "MTLCommandQueueSPI", 2 }, { "MTLCommandBufferSPI", 3 },
 		{ "MTLRenderCommandEncoderSPI", 7 }, { "MTLTextureSPI", 6 }, { "MTLBufferSPI", 1 }, { "MTLResourceSPI", 6 },
-		{ "MTLLibrarySPI", 9 }, { "MTLFunctionSPI", 10 }, { "MTLRenderPipelineStateSPI", 11 }, { "MTLDepthStencilState", 12 },
+		{ "MTLLibrarySPI", 9 }, { "MTLFunctionSPI", 10 }, { "MTLRenderPipelineStateSPI", 11 }, { "MTLDepthStencilState", 14 }, { "MTLFence", 12 },
 		{ "MTLBlitCommandEncoder", 13 }, { "MTLBlitCommandEncoderSPI", 13 },
 	};
-	Class cls[14] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
+	Class cls[15] = { [SweetMetalDevice class], [SweetMetalBuffer class], [SweetMetalCommandQueue class],
 		[SweetMetalCommandBuffer class], [SweetMetalComputeEncoder class], [SweetMetalPipeline class],
 		[SweetMetalTexture class], [SweetMetalRenderEncoder class], [SweetMetalSampler class], [SweetMetalLibrary class],
-		[SweetMetalFunction class], [SweetMetalRPipe class], [SweetObject class], [SweetMetalBlitEncoder class] };
+		[SweetMetalFunction class], [SweetMetalRPipe class], [SweetObject class], [SweetMetalBlitEncoder class],
+		[SweetMetalDepthState class] };
 	char t[120];
 	(void)sg_open(&dev);
 	for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {

@@ -58,6 +58,8 @@ struct swc_constant_decl {
 };
 int swc_function_constants(const void *lib, size_t size, const char *entry, struct swc_constant_decl *d, int max);
 struct swc_shader;
+/* where compiled shaders are kept (a string that stays); the default is the window server's */
+void swc_cache_dir(const char *dir);
 struct swc_shader *swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc_constant *fc,
     unsigned nfc, unsigned gpu_id, char *err, size_t errlen);
 void swc_shader_free(struct swc_shader *s);
@@ -87,7 +89,7 @@ struct swc_texture {                    /* a Metal texture binding: [[texture(n)
 	uint64_t gpu;                   /* 0: nothing bound */
 	uint32_t width, height, pitch;  /* pitch: bytes a row, a multiple of 64 */
 	uint32_t format;                /* MTLPixelFormat */
-	uint32_t depth, layer;          /* 3D: slices, and bytes a slice (a multiple of 4096); else 0 */
+	uint32_t depth, layer;          /* 3D, array, cube (6): slices, and bytes a slice (a multiple of 4096); else 0 */
 };
 struct swc_sampler {                    /* a Metal sampler binding: [[sampler(n)]], swc_sampler_state's words */
 	uint32_t samp0, samp1;
@@ -113,6 +115,8 @@ uint32_t swc_texture_format(uint32_t mtl);
 int swc_sampler_state(const struct swc_sampler_desc *d, struct swc_sampler *s);
 /* the texture slot to bind the render target to: the shader reads it ([[color(0)]]); -1 if not */
 int swc_shader_fetch(const struct swc_shader *s);
+/* for the depth registers' PLANE_CNTL: 1 the shader decides about the pixel (discard, depth), 2 and it reads its position */
+uint32_t swc_shader_depth(const struct swc_shader *s);
 /* the texture and sampler slots the optimised shader reads, a bit each */
 void swc_shader_slots(const struct swc_shader *s, uint32_t *texs, uint32_t *samps);
 /* MTLVertexFormat to vfmt/swap/isint; 0 if not served */

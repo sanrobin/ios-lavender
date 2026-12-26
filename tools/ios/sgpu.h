@@ -57,6 +57,20 @@ struct sg_raster {
 	uint32_t sx, sy, sw, sh;        /* within the target, not empty */
 	uint32_t mask;                  /* 1 red, 2 green, 4 blue, 8 alpha */
 	float blend[4];
+	uint32_t su;                    /* GRAS_SU_CNTL's cull front 1, cull back 2, front is clockwise 4, depth bias 0x800 */
+	float bias, slope, clamp;       /* the depth bias */
+};
+/* a depth and stencil buffer and its test for the next sg_draw (Mesa fd5_gmem.c emit_zs, fd5_zsa.c, MIT) */
+struct sg_zs {
+	const struct sg_buffer *buf;
+	uint64_t zoff, soff;
+	uint32_t zfmt;                  /* a5xx_depth_format: 0 none, 1 16-bit, 4 32-bit float */
+	uint32_t zpitch, spitch;        /* bytes a row; spitch 0: no stencil */
+	uint32_t rows;
+	uint32_t depth, stencil;        /* RB_DEPTH_CNTL, RB_STENCIL_CONTROL */
+	uint32_t ref, ref_bf;           /* RB_STENCILREFMASK: reference, read mask << 8, write mask << 16; front, back */
+	uint32_t plane;                 /* RB_DEPTH_PLANE_CNTL (swc_shader_depth) */
+	uint32_t how;                   /* SG_UNCHANGED or 0 */
 };
 struct sg_cmdbuf {
 	struct sg_device *dev;
@@ -74,6 +88,9 @@ struct sg_cmdbuf {
 	const uint32_t *ext;             /* compiled shaders' draw state (swcomp swc_emit_draw) for the next sg_draw: */
 	uint32_t next;                   /* replaces the built-in programs and constants; cleared by sg_draw */
 	const struct sg_raster *ras;     /* for the next sg_draw (0: the whole target, all channels); cleared by it */
+	const struct sg_zs *zs;          /* for the next sg_draw (0: no depth or stencil); cleared by it */
+	int zused;                       /* a draw had one: the depth cache is flushed with the colour cache */
+	uint32_t su;                     /* GRAS_SU_CNTL's bits as the last draw of the pass left them */
 	int warm;                        /* with ext: the draw before was one of the same pass, with ext: only what differs is written */
 	uint32_t instances;              /* with ext: 0 is 1 */
 	uint64_t idx;                    /* with ext: the first index's address (0: no indices), */

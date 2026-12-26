@@ -10,6 +10,7 @@
 #
 # Needs meson + mako (a venv: $AIR/venv), ninja, bison, flex, libdrm-dev.
 set -euo pipefail
+D=$(cd "$(dirname "$0")" && pwd)
 VERSION=25.0.7
 SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
 HAKIOS=af2c28996adea7dabcc63fe323a8170e1e8b9dd3
@@ -61,6 +62,7 @@ if [ ! -f "$SRC/.air-$HAKIOS" ]; then
 	PY
 	rm -rf "$SRC/src/compiler/air"
 	cp -r "$HK/air" "$SRC/src/compiler/air"
+	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-clip-distance.patch"
 	touch "$SRC/.air-$HAKIOS"
 fi
 [ -x venv/bin/python3 ] || { python3 -m venv venv; venv/bin/pip -q install meson mako pyyaml packaging; }

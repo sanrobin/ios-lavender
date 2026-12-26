@@ -306,6 +306,9 @@ sg_cmdbuf_reset(struct sg_cmdbuf *cb)
 	cb->dispatches = 0;
 	cb->draws = 0;
 	cb->err = 0;
+	cb->zs = 0;
+	cb->zused = 0;
+	cb->su = 0;
 	sg_use(cb, &cb->stream, SG_READ | SG_WRITE);
 	pkt7(cb, CP_EVENT_WRITE, 1); put(cb, CACHE_INVALIDATE);
 	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
@@ -428,6 +431,9 @@ ccu_flush(struct sg_cmdbuf *cb)
 {
 	uint64_t ts = cb->stream.gpu + (uint64_t)(cb->cap + 4) * 4;
 	pkt7(cb, CP_EVENT_WRITE, 4); put(cb, 0x1d); put64(cb, ts); put(cb, cb->draws);
+	if (cb->zused) {
+		pkt7(cb, CP_EVENT_WRITE, 4); put(cb, 0x1c); put64(cb, ts); put(cb, cb->draws);  /* PC_CCU_FLUSH_DEPTH_TS */
+	}
 	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
 }
 
@@ -541,8 +547,10 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
     uint32_t first, uint32_t count, uint32_t prim)
 {
 	const struct sg_raster *ras = cb->ras;
+	const struct sg_zs *zs = cb->zs;
 	cb->ras = 0;
-	int full = !room(cb, 640 + nvec4 * 4 + cb->next);
+	cb->zs = 0;
+	int full = !room(cb, 720 + nvec4 * 4 + cb->next);
 	if (full || t->width == 0 || t->height == 0 || t->width > 8192 || t->height > 8192 ||
 	    (t->pitch & 63) || t->pitch < t->width * (t->fmt ? t->cpp : 4) || count == 0 || stride == 0 || nvec4 > 16 ||
 	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || (!cb->ext && vboffset + (uint64_t)stride * (first + count) > vb->size)) {
@@ -560,6 +568,9 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 	sg_use(cb, &vs->code, SG_READ);
 	sg_use(cb, &fs->code, SG_READ);
 	sg_use(cb, vb, SG_READ);
+	if (zs) {
+		sg_use(cb, zs->buf, SG_READ | SG_WRITE | zs->how);
+	}
 	/*
 	 * A later draw of the same pass: the target, the base state and the caches
 	 * are as the draw before left them, and the GPU keeps the order of the
@@ -583,6 +594,11 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 	} else {
 		ccu_flush(cb);
 	}
+	if (zs && !cb->zused) {
+		pkt7(cb, CP_EVENT_WRITE, 1); put(cb, 0x18);     /* PC_CCU_INVALIDATE_DEPTH */
+		cb->zused = 1;
+	}
+	cb->su = 0;
 	reg1(cb, 0xe3b0, 1);                                    /* PC_POWER_CNTL */
 	reg1(cb, 0xe4f0, 1);                                    /* VFD_POWER_CNTL */
 	pkt7(cb, CP_WAIT_FOR_IDLE, 0);
@@ -606,7 +622,32 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 		reg1(cb, 0xe152, t->fmt | (t->bgra ? 1u : 0u) << 13 | t->srgb << 15);    /* RB_MRT_BUF_INFO[0] */
 		reg1(cb, 0xe5d3, t->fmt | t->srgb << 10);                                /* SP_FS_MRT_REG[0] */
 	}
+	if (zs) {
+		/* the base state has none; a later draw of the pass has the same */
+		uint64_t za = zs->zfmt ? zs->buf->gpu + zs->zoff : 0, sa = zs->spitch ? zs->buf->gpu + zs->soff : 0;
+		reg1(cb, 0xe000, 0x40);                         /* GRAS_CL_CNTL: ZERO_GB_SCALE_Z, clip z at 0 as Metal */
+		pkt4(cb, 0xe1b2, 5); put(cb, zs->zfmt); put64(cb, za);          /* RB_DEPTH_BUFFER_INFO, BASE, PITCH, ARRAY_PITCH */
+		put(cb, (zs->zfmt ? zs->zpitch : 0) >> 6); put(cb, (zs->zfmt ? zs->zpitch * zs->rows : 0) >> 6);
+		reg1(cb, 0xe098, zs->zfmt);                     /* GRAS_SU_DEPTH_BUFFER_INFO */
+		reg1(cb, 0xe100, 0);                            /* GRAS_LRZ_CNTL */
+		pkt4(cb, 0xe1c1, 5); put(cb, zs->spitch ? 1 : 0); put64(cb, sa);        /* RB_STENCIL_INFO: SEPARATE_STENCIL, BASE, PITCH.. */
+		put(cb, zs->spitch >> 6); put(cb, zs->spitch * zs->rows >> 6);
+	}
 raster:;
+	if (zs) {
+		reg1(cb, 0xe1b1, zs->zfmt ? zs->depth : 0);     /* RB_DEPTH_CNTL */
+		reg1(cb, 0xe1b0, zs->plane);                    /* RB_DEPTH_PLANE_CNTL */
+		reg1(cb, 0xe094, zs->plane);                    /* GRAS_SU_DEPTH_PLANE_CNTL */
+		reg1(cb, 0xe1c0, zs->spitch ? zs->stencil : 0); /* RB_STENCIL_CONTROL */
+		pkt4(cb, 0xe1c6, 2); put(cb, zs->ref); put(cb, zs->ref_bf);     /* RB_STENCILREFMASK, _BF */
+	}
+	if ((ras ? ras->su : 0) != cb->su || (ras && (ras->su & 0x800))) {
+		cb->su = ras ? ras->su : 0;
+		reg1(cb, 0xe090, 0x10 | cb->su);                /* GRAS_SU_CNTL (the base state's line width) */
+		if (cb->su & 0x800) {
+			pkt4(cb, 0xe095, 3); put(cb, fbits(ras->slope)); put(cb, fbits(ras->bias)); put(cb, fbits(ras->clamp));
+		}
+	}
 	uint32_t mask = ras ? ras->mask & 15 : 15;
 	if (ras) {
 		pkt4(cb, 0xe010, 6);                                    /* GRAS_CL_VPORT_X/Y/Z OFFSET/SCALE */

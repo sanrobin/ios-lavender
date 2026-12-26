@@ -1,0 +1,54 @@
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -3576,7 +3576,24 @@
+    } else if (md_key(node, "air.point_size") >= 0) {
+       location = VARYING_SLOT_PSIZ;
+    } else if (md_key(node, "air.clip_distance") >= 0) {
+-      location = VARYING_SLOT_CLIP_DIST0;
++      /* `float d [[clip_distance]] [N]`: an array, or a float for one. NIR's
++       * form after its own array lowering: a vec4 a slot, the count in the
++       * shader info (ir3's clip mask); emit_return stores the elements. */
++      unsigned n = t->kind == AIR_TYPE_ARRAY ? (unsigned)t->count : 1;
++      if (n == 0 || n > 8 || !air_type_is_float(air_type_scalar(t->kind == AIR_TYPE_ARRAY ? t->elem : t)))
++         return air_error(c, "interface: clip distances that are not 1 to 8 floats");
++      for (unsigned k = 0; k < n; k += 4) {
++         nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
++                                                 glsl_vec_type(MIN2(n - k, 4)), "clip");
++         var->data.location = VARYING_SLOT_CLIP_DIST0 + k / 4;
++         var->data.driver_location = c->nir->num_outputs++;
++         if (k == 0)
++            c->outputs[field].var = var;
++      }
++      c->outputs[field].location = VARYING_SLOT_CLIP_DIST0;
++      c->outputs[field].index = 0;
++      c->nir->info.clip_distance_array_size = n;
++      return true;
+    } else if (md_key(node, "air.render_target_array_index") >= 0) {
+       location = VARYING_SLOT_LAYER;
+    } else if (md_key(node, "air.viewport_array_index") >= 0) {
+@@ -5120,6 +5137,25 @@
+       for (unsigned i = 0; i < v->num_elems; i++) {
+          if (!c->outputs[i].var)
+             return air_error(c, "interface: field %u of the result has no output", i);
++         if (c->outputs[i].var->data.location == VARYING_SLOT_CLIP_DIST0) {
++            /* a distance nothing writes is 0: on the plane, so kept */
++            unsigned n = c->nir->info.clip_distance_array_size;
++            for (unsigned k = 0; k < n; k += 4) {
++               nir_def *d[4];
++               unsigned m = MIN2(n - k, 4);
++               for (unsigned j = 0; j < m; j++) {
++                  struct air_val *e = v->elems[i];
++                  if (e && e->kind == AIR_VAL_AGG)
++                     e = k + j < e->num_elems ? e->elems[k + j] : NULL;
++                  d[j] = e && e->kind == AIR_VAL_SSA ? nir_channel(&c->b, e->def, 0) : nir_imm_float(&c->b, 0);
++                  if (d[j]->bit_size == 16)
++                     d[j] = nir_f2f32(&c->b, d[j]);
++               }
++               nir_store_var(&c->b, k ? nir_find_variable_with_location(c->nir, nir_var_shader_out, VARYING_SLOT_CLIP_DIST1)
++                                      : c->outputs[i].var, nir_vec(&c->b, d, m), BITFIELD_MASK(m));
++            }
++            continue;
++         }
+          /* A POSITION left undefined: Metal's own specialiser makes such a vertex
+           * function of VFX's custom_mesh_vert for a mesh with no positions
+           * (has_vertex_position false) -- the 11 696 bytes it hands the driver
