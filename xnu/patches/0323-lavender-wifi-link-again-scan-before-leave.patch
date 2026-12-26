@@ -1,0 +1,221 @@
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -3857,6 +3857,7 @@
+ #define WMI_EV_MGMT_RX      0x7001
+ #define WMI_CMD_INIT        0x1
+ #define CMD_START_SCAN      0x3001
++#define CMD_STOP_SCAN       0x3002
+ #define CMD_SCAN_CHAN_LIST  0x3003
+ #define CMD_VDEV_CREATE     0x5001
+ #define TAG_ARRAY_UINT32    0x10
+@@ -3872,6 +3873,7 @@
+ #define TAG_RESOURCE_CONFIG 0x4B
+ #define TAG_HOST_MEM_CHUNK  0x4C
+ #define TAG_START_SCAN_CMD  0x4D
++#define TAG_STOP_SCAN_CMD   0x4E
+ #define TAG_SCAN_CHAN_LIST_CMD 0x4F
+ #define TAG_CHANNEL         0x50
+ #define TAG_VDEV_CREATE_CMD 0x56
+@@ -4118,6 +4120,18 @@
+ 	memset(c, 0xFF, 6);
+ 	p = wmi_put_tlv(c + 8, TAG_ARRAY_BYTE, 0);
+ 	return wmi_send(CMD_START_SCAN, m, (uint32_t)(p - m));
++}
++
++/* 0323: end the scan that runs (the firmware answers with the scan's last event) */
++static bool
++scan_send_stop(void)
++{
++	uint8_t m[20], *c = wmi_put_tlv(m, TAG_STOP_SCAN_CMD, 16);
++	c = put32(c, 0xA000 | 1);                   /* scan_req_id */
++	c = put32(c, 0xA000 | (scans + 1));         /* scan_id */
++	c = put32(c, 0);                            /* this one */
++	c = put32(c, 0);                            /* vdev */
++	return wmi_send(CMD_STOP_SCAN, m, sizeof(m));
+ }
+ 
+ static void
+@@ -4981,6 +4995,14 @@
+  * BSS_CHANGED_ASSOC that makes ath10k send VDEV_DOWN, so: keys, PEER_DELETE,
+  * 300 ms, VDEV_DOWN, 100 ms, VDEV_STOP.
+  */
++/*
++ * 0323: the same assert again when a scan began in the millisecond of the teardown: off the
++ * network's channel the peer is not gone after 300 ms. So a scan is stopped first, no scan begins
++ * during a teardown, and VDEV_DOWN waits for the firmware's own word (HTT message 4, peer unmap)
++ * for up to 2 s. Without that word it is left out: VDEV_STOP alone did not crash (boot 149).
++ */
++static bool s_td_scan_asked;
++static uint32_t s_td_unmaps, s_td_deleted;
+ enum { TD_NONE, TD_DRAIN, TD_DOWN, TD_STOP, TD_WAIT };
+ static unsigned s_td_step, s_td_from;
+ static bool s_td_keys;
+@@ -5520,6 +5542,7 @@
+ 		s_td_t0 = g_ms;
+ 		s_td_step = TD_DRAIN;
+ 		s_td_at = g_ms + 200;
++		s_td_scan_asked = false;
+ 		if (s_state >= S_ASSOC && !(s_td_mask & 1)) {
+ 			uint8_t f[26];
+ 			uint8_t *q = w_mgmt_hdr(f, FC_DEAUTH);
+@@ -5758,6 +5781,13 @@
+ 	}
+ 	switch (s_td_step) {
+ 	case TD_DRAIN:
++		if (scanning && g_ms - s_td_t0 < 2000) {
++			if (!s_td_scan_asked) {
++				s_td_scan_asked = true;
++				LOG("t=%u ms: teardown: a scan runs: stop %s", g_ms, scan_send_stop() ? "asked" : "FAILED");
++			}
++			break;
++		}
+ 		if (tx_sent != tx_done && (int32_t)(g_ms - s_td_at) < 0) {
+ 			break;                              /* the data frames still out, up to 200 ms */
+ 		}
+@@ -5773,14 +5803,23 @@
+ 		    tx_sent - tx_done);
+ 		s_td_step = TD_DOWN;
+ 		s_td_at = g_ms + 300;
++		s_td_deleted = g_ms;
++		s_td_unmaps = htt_type_count[4];
+ 		break;
+ 	case TD_DOWN:
+ 		if ((int32_t)(g_ms - s_td_at) < 0) {
+ 			break;
+ 		}
+ 		if (s_td_from >= S_4WAY && !(s_td_mask & 2)) {
+-			w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
+-			LOG("t=%u ms: teardown: +%u ms: vdev down", g_ms, g_ms - s_td_t0);
++			uint32_t gone = htt_type_count[4] - s_td_unmaps;
++			if (gone == 0 && g_ms - s_td_deleted < 2000) {
++				break;
++			}
++			if (gone != 0) {
++				w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
++			}
++			LOG("t=%u ms: teardown: +%u ms: %u peer unmaps, vdev down%s", g_ms, g_ms - s_td_t0, gone,
++			    gone != 0 ? "" : " LEFT OUT");
+ 		}
+ 		s_td_step = TD_STOP;
+ 		s_td_at = g_ms + 100;
+@@ -6191,7 +6230,7 @@
+ 			}
+ 		}
+ 	}
+-	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP)) {
++	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP) && s_td_step == TD_NONE) {
+ 		api_scan_asked = false;
+ 		next_scan_ms = 0;
+ 		scanning = scan_send_start();
+@@ -6203,7 +6242,7 @@
+ 		next_scan_ms = 0;                       /* joined: no more background scans (off-channel) */
+ 		LOG("t=%u ms: scan: periodic scans stopped (joined)", g_ms);
+ 	}
+-	if (scan_started && !scanning && next_scan_ms != 0 && g_ms >= next_scan_ms) {
++	if (scan_started && !scanning && next_scan_ms != 0 && g_ms >= next_scan_ms && s_td_step == TD_NONE) {
+ 		next_scan_ms = 0;
+ 		scanning = scan_send_start();
+ 		LOG("t=%u ms: scan: passive scan %u %s", g_ms, scans + 1, scanning ? "requested" : "FAILED");
+--- a/iokit/Kernel/arm/SweetWlanController.cpp
++++ b/iokit/Kernel/arm/SweetWlanController.cpp
+@@ -16,7 +16,10 @@
+ #include <IOKit/network/IOEthernetInterface.h>
+ #include <IOKit/network/IONetworkMedium.h>
+ #include <IOKit/network/IOOutputQueue.h>          /* kIOReturnOutputSuccess */
++#include <kern/thread_call.h>
+ #include <sys/kpi_mbuf.h>
++#include <net/if.h>                            /* ifmediareq */
++#include <sys/proc.h>                          /* proc_selfname */
+ #include <net/kpi_interface.h>                 /* IFNET_SUBFAMILY_WIFI */
+ #include <pexpert/pexpert.h>
+ 
+@@ -65,6 +68,17 @@
+ {
+ 	if (cmd == SIOCGA80211 || cmd == SIOCSA80211) {
+ 		return redwood_apple80211_ioctl(cmd, arg1);
++	}
++	if ((cmd & 0xffff) == (('i' << 8) | 56)) {              /* 0323: SIOCGIFMEDIA: who looks at the link, and when */
++		static unsigned said;
++		SInt32 r = super::performCommand(controller, cmd, arg0, arg1);
++		if (said < 60) {
++			char who[32] = "?";
++			said++;
++			proc_selfname(who, sizeof(who));
++			WC_LOG("%s reads the link: status %#x (%d)", who, arg1 != NULL ? ((struct ifmediareq *)arg1)->ifm_status : 0, r);
++		}
++		return r;
+ 	}
+ 	return super::performCommand(controller, cmd, arg0, arg1);
+ }
+@@ -310,6 +324,56 @@
+ 	wc = c;
+ }
+ 
++/*
++ * 0323: after a join from Settings configd noticed the link once after 5 s (then DHCP ran at once)
++ * and three times not at all, although KEV_DL_LINK_ON had been posted when the link came up: iOS
++ * sent nothing and Settings kept its spinner. Why is not known. So while iOS sends nothing the
++ * link is announced again: the event alone at first, then a short down and up.
++ */
++static thread_call_t wc_again;
++static uint32_t wc_again_n, wc_again_out;
++/* IONetworkLinkEventData of the family's IONetworkControllerPrivate.h */
++struct wc_link_event { uint64_t linkSpeed; uint32_t linkStatus, linkType; };
++
++static void
++wc_again_in(uint32_t ms)
++{
++	uint64_t at;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &at);
++	thread_call_enter_delayed(wc_again, at);
++}
++
++static void
++wc_again_fn(thread_call_param_t, thread_call_param_t)
++{
++	if (wc == NULL || !wc->link) {
++		return;
++	}
++	if (wc->out_count != wc_again_out) {
++		WC_LOG("iOS uses the link (announced again %u times)", wc_again_n);
++		return;
++	}
++	if (++wc_again_n > 20) {
++		return;
++	}
++	bool flap = wc_again_n > 2;
++	WC_LOG("joined, but iOS sends nothing: the link once more, %s (%u; interface %s)", flap ? "down and up" : "the event",
++	    wc_again_n, wc->enabled ? "on" : "OFF");
++	if (!flap) {
++		struct wc_link_event d;
++		bzero(&d, sizeof(d));
++		d.linkStatus = kIONetworkLinkValid | kIONetworkLinkActive;
++		d.linkType = wc->medium->getType();
++		d.linkSpeed = 433000000ULL;
++		wc->netif->inputEvent(kIONetworkEventTypeLinkUp, &d);
++	} else {
++		wc->setLinkStatus(kIONetworkLinkValid, NULL);
++		IOSleep(300);
++		wc->updateLink();
++	}
++	wc_again_in(wc_again_n < 6 ? 2000 : 10000);
++}
++
+ extern "C" void
+ sweet_wlanc_link(bool up)
+ {
+@@ -319,6 +383,14 @@
+ 	wc->link = up;
+ 	WC_LOG("link %s", up ? "up" : "down");
+ 	wc->updateLink();
++	if (wc_again == NULL) {
++		wc_again = thread_call_allocate(wc_again_fn, NULL);
++	}
++	if (up && wc_again != NULL) {
++		wc_again_n = 0;
++		wc_again_out = wc->out_count;
++		wc_again_in(1500);
++	}
+ }
+ 
+ /* frames from the radio, on sweet_wlan.c's rx thread (one thread: inputPacket is serialized) */
