@@ -1,0 +1,22 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0309: rows of a surface as its maker asked
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -539,9 +539,14 @@
+ 	 * wants 64; CoreAnimation then left the picture out: a black background.
+ 	 * Only a size that is that automatic padding is widened, never memory the
+ 	 * caller laid out itself.
++	 * 0309: off (sweetsurfwiden=1: on). Maps computes its rows itself (1952)
++	 * and writes them so whatever the surface says: pictures came out slanted.
++	 * SweetMetal samples such surfaces from an aligned copy instead.
+ 	 */
++	uint32_t widen = 0;
++	(void)PE_parse_boot_argn("sweetsurfwiden", &widen, sizeof(widen));
+ 	uint64_t tight = (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement;
+-	if (s->bytesPerElement == 4 && s->elementWidth == 1 && (s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) != 0 &&
++	if (widen != 0 && s->bytesPerElement == 4 && s->elementWidth == 1 && (s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) != 0 &&
+ 	    s->bytesPerRow == ((tight + 31) & ~31ull) &&
+ 	    props->getObject("IOSurfaceAddress") == NULL && props->getObject("IOSurfacePlaneInfo") == NULL) {
+ 		static uint32_t told;
