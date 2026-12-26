@@ -1,0 +1,31 @@
+lavender: network link events carry the interface again
+
+struct kern_event_msg ends before event_data on this XNU, so the unit
+overwrote the family and the name moved up by a word: configd got link
+events of an interface without a name and ignored them.
+
+--- a/iokit/Families/IONetworking/IONetworkInterface.cpp
++++ b/iokit/Families/IONetworking/IONetworkInterface.cpp
+@@ -999,10 +999,12 @@
+     bool      success = true;
+ 
+     struct {
+-        kern_event_msg  header;
++        kern_event_msg  header;         /* 0326: no event_data word in it on this XNU */
++        uint32_t        family;
+         uint32_t        unit;
+         char            if_name[IFNAMSIZ];
+     } event;
++    static_assert(sizeof(event) == KEV_MSG_HEADER_SIZE + 2 * sizeof(uint32_t) + IFNAMSIZ, "net_event_data");
+ 
+     const IONetworkLinkEventData * linkData;
+ 
+@@ -1039,7 +1041,7 @@
+                 event.header.kev_subclass  = KEV_DL_SUBCLASS;
+                 event.header.event_code    = (type == kIONetworkEventTypeLinkUp) ?
+                                              KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
+-				event.header.event_data[0] = ifnet_family(_backingIfnet);
++                event.family               = ifnet_family(_backingIfnet);
+                 event.unit                 = ifnet_unit(_backingIfnet);
+                 strncpy(&event.if_name[0], ifnet_name(_backingIfnet), IFNAMSIZ);
+ 
