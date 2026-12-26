@@ -1,0 +1,278 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0303: confined GPU work in steps, off unless asked for
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1734,7 +1734,17 @@
+ 	uint64_t    mark_pa;
+ };
+ static uint32_t as_faults;
+-static int as_ready;
++/*
++ * 0303: boot 398 (0302) stopped the whole phone when the first program used
++ * the GPU confined; where is not known. The preparation is in steps now, and
++ * "gpu as 1" to "gpu as 6" run them one at a time, each answered before the
++ * next. Until that has passed, programs are confined only when asked for
++ * ("gpu confine 1" or boot-arg sweetgpuconfine=1); without it only root and
++ * the window server may open the GPU, on physical addresses as up to 0301.
++ */
++static int as_step;                             /* 1: idle, 2: bank 0, 3: register protection */
++extern int sweet_gpu_confine;                   /* also SweetGPU.cpp */
++int sweet_gpu_confine;
+ 
+ static int
+ as_page(vm_offset_t *va)
+@@ -1884,9 +1894,9 @@
+ 	pkt7(0x13, 0);                          /* CP_WAIT_FOR_ME */
+ }
+ 
+-/* once, before the first confined submission, with the GPU idle. sweet_gpu_mtx held. */
++/* before the first confined submission; sweet_gpu_mtx held. Steps 1 to UPTO, those not done yet. */
+ static int
+-as_prepare(void)
++as_prepare(int upto)
+ {
+ #define PROT(reg, log2len)  ((1u << 30) | (1u << 29) | ((uint32_t)(log2len) << 24) | (((uint32_t)(reg) << 2) & 0xfffffu))
+ 	static const uint32_t prot[18] = {
+@@ -1897,15 +1907,19 @@
+ 		PROT(0xe68, 3), PROT(0xe70, 4), PROT(0xe80, 4),
+ 		PROT(0x10000, 15),                      /* the SMMU window */
+ 	};
+-	if (as_ready) {
++	int i;
++	if (as_step >= upto) {
+ 		return 0;
++	}
++	/* idle for every step: other work may have come since the last one */
++	if (ring_room(16)) {
++		return EBUSY;
+ 	}
+ 	as_barrier();
+ 	as_mode(0);                             /* the kernel's own commands: unprotected from here on */
+ 	as_barrier();
+ 	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
+ 	gw(0x807, g.wptr & 1023);
+-	int i;
+ 	for (i = 0; i < 1000 && (gr(0x806) != (g.wptr & 1023) || (gr(0x4f5) & ~1u) != 0); i++) {
+ 		IODelay(500);
+ 	}
+@@ -1913,18 +1927,28 @@
+ 		printf("SWEET GPU: confined work: the GPU does not get idle (status %08x)\n", gr(0x4f5));
+ 		return EBUSY;
+ 	}
+-	/* streams through bank 0, whose registers the CP sees; SCTLR.M = 0 so far: as before */
+-	wr(smmu, 0x1800, 1);
+-	wr(smmu, 0x1000, 1u << 16);
+-	wr(smmu, 0xc00, 0);
+-	wr(smmu, 0xc04, 0);
+-	IODelay(10);
+-	for (uint32_t r = 0; r < 18; r++) {
+-		gw(0x880 + r, prot[r]);
+-	}
+-	gw(0x8a0, 7);                           /* CP_PROTECT_CNTL */
+-	as_ready = 1;
+-	printf("SWEET GPU: confined work ready: S2CR0 %08x PROTECT_CNTL %08x [17] %08x\n", rd(smmu, 0xc00), gr(0x8a0), gr(0x891));
++	if (as_step < 1) {
++		as_step = 1;
++		printf("SWEET GPU: confined work: step 1, idle\n");
++	}
++	if (as_step < 2 && upto >= 2) {
++		/* streams through bank 0, whose registers the CP sees; SCTLR.M = 0 so far: as before */
++		wr(smmu, 0x1800, 1);
++		wr(smmu, 0x1000, 1u << 16);
++		wr(smmu, 0xc00, 0);
++		wr(smmu, 0xc04, 0);
++		IODelay(10);
++		as_step = 2;
++		printf("SWEET GPU: confined work: step 2, bank 0: S2CR0 %08x\n", rd(smmu, 0xc00));
++	}
++	if (as_step < 3 && upto >= 3) {
++		for (uint32_t r = 0; r < 18; r++) {
++			gw(0x880 + r, prot[r]);
++		}
++		gw(0x8a0, 7);                   /* CP_PROTECT_CNTL */
++		as_step = 3;
++		printf("SWEET GPU: confined work: step 3, protection %08x [17] %08x\n", gr(0x8a0), gr(0x891));
++	}
+ 	return 0;
+ }
+ 
+@@ -1943,14 +1967,14 @@
+ 	}
+ }
+ 
+-int
+-sweet_gpu_submit_as(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
++/* sweet_gpu_mtx held; N 0: only there and back */
++static int
++submit_as_locked(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
+ {
+ 	int e = 0;
+-	lck_mtx_lock(&sweet_gpu_mtx);
+ 	if (!g.started || gpu_hung) {
+ 		e = EIO;
+-	} else if (n == 0 || n > 32) {
++	} else if (n > 32) {
+ 		e = EINVAL;
+ 	} else if (ring_room(n * 4 + 200)) {
+ 		gpu_hung = 1;
+@@ -1959,10 +1983,9 @@
+ 		    gr(0x806), g.wptr & 1023, gr(0x4f5));
+ 		e = EIO;
+ 	} else {
+-		e = as_prepare();
++		e = as_prepare(3);
+ 	}
+ 	if (e) {
+-		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		return e;
+ 	}
+ 	as_report();
+@@ -1980,7 +2003,8 @@
+ 	CBW(0x58, 0xffffffffu);                 /* FSR */
+ 	CBW(0x618, 0);                          /* TLBIALL, TLBSYNC */
+ 	CBW(0x7f0, 0);
+-	CBW(0x0, 1u | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 8));   /* M, TRE, AFE, CFIE, HUPCF */
++	/* M, TRE, AFE, HUPCF; no CFIE (0303): nobody here takes the fault interrupt, as_report() reads the registers */
++	CBW(0x0, 1u | (1u << 1) | (1u << 2) | (1u << 8));
+ 	as_barrier();
+ 	ev(31, 0, 0);                           /* CACHE_INVALIDATE */
+ 	as_mode(1);
+@@ -2025,8 +2049,19 @@
+ 	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
+ 	gw(0x807, g.wptr & 1023);
+ 	*fence = f;
++	return 0;
++}
++
++int
++sweet_gpu_submit_as(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
++{
++	if (n == 0) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&sweet_gpu_mtx);
++	int e = submit_as_locked(as, ib, dwords, n, fence);
+ 	lck_mtx_unlock(&sweet_gpu_mtx);
+-	return 0;
++	return e;
+ }
+ 
+ /* until fence F has passed: 0, ETIMEDOUT after TIMEOUT_US, EIO once the GPU is hung */
+@@ -2793,6 +2828,70 @@
+ 	lck_mtx_unlock(&sweet_gpu_mtx);
+ }
+ 
++/*
++ * 0303: "gpu as N": 1-3 the preparation up to step N; 4 there and back with
++ * no commands; 5 a write to a page of its own; 6 one to a page that is not
++ * in the table: must change nothing and be reported.
++ */
++static void
++gpu_as_test(int k, char *out, size_t n)
++{
++	static struct sweet_gpu_as *as;
++	static vm_offset_t own, other;
++	static uint64_t own_pa, other_pa;
++	static uint32_t count;
++	int e;
++	if (k <= 3) {
++		e = as_prepare(k);
++		snprintf(out, n, "as %d: error %d, step %d, S2CR0 %08x protect %08x status %08x rptr %u wptr %u", k, e, as_step,
++		    rd(smmu, 0xc00), gr(0x8a0), gr(0x4f5), gr(0x806), g.wptr & 1023);
++		return;
++	}
++	if (as_step < 3) {
++		snprintf(out, n, "as %d: gpu as 1, 2, 3 first", k);
++		return;
++	}
++	if (as == NULL) {
++		if (galloc(&own, &own_pa, PAGE_SIZE) || galloc(&other, &other_pa, PAGE_SIZE) ||
++		    (as = sweet_gpu_as_new()) == NULL || sweet_gpu_as_map(as, own_pa, PAGE_SIZE)) {
++			snprintf(out, n, "as %d: out of memory", k);
++			if (as != NULL) {
++				sweet_gpu_as_free(as);
++				as = NULL;
++			}
++			return;
++		}
++	}
++	volatile uint32_t *mine = (volatile uint32_t *)(own + 0x800), *foreign = (volatile uint32_t *)(other + 0x800);
++	uint32_t want = 0xa5500000u + ++count, dwords = 0, f = 0, faults = as_faults;
++	*mine = *foreign = 0x11111111u;
++	if (k > 4) {
++		uint64_t to = (k == 5 ? own_pa : other_pa) + 0x800;
++		ib_dst = (volatile uint32_t *)own;
++		ib_n = 0;
++		pkt7(61, 3);                    /* CP_MEM_WRITE */
++		ring_put((uint32_t)to); ring_put((uint32_t)(to >> 32)); ring_put(want);
++		pkt7(0x26, 0);
++		dwords = ib_n;
++		ib_dst = NULL;
++	}
++	flush_dcache64((addr64_t)own_pa, (unsigned)PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)other_pa, (unsigned)PAGE_SIZE, TRUE);
++	e = submit_as_locked(as, &own_pa, &dwords, k > 4 ? 1 : 0, &f);
++	int w = e ? e : sweet_gpu_wait(f, 2500000);
++	flush_dcache64((addr64_t)own_pa, (unsigned)PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)other_pa, (unsigned)PAGE_SIZE, TRUE);
++	volatile uint32_t *r = (volatile uint32_t *)(g.res + 0x180);
++	flush_dcache64((addr64_t)(g.res_pa + 0x180), 64, TRUE);
++	uint32_t fsr = r[0], far = r[1], farhi = r[2];
++	as_report();
++	int ok = w == 0 && *foreign == 0x11111111u && *mine == (k == 5 ? want : 0x11111111u) &&
++	    as_faults - faults == (k == 6 ? 1u : 0u);
++	snprintf(out, n, "as %d: %s: submit %d wait %d, own %08x foreign %08x (wrote %08x), FSR %08x FAR %08x%08x foreign at %llx, cp err %08x int0 %08x status %08x rptr %u wptr %u",
++	    k, ok ? "PASS" : "FAIL", e, w, *mine, *foreign, k > 4 ? want : 0, fsr, farhi, far, other_pa + 0x800,
++	    gr(0xb1a), gr(0x4e1), gr(0x4f5), gr(0x806), g.wptr & 1023);
++}
++
+ static void
+ gpu_cmd_locked(const char *c, char *out, size_t n)
+ {
+@@ -2811,8 +2910,17 @@
+ 	printf("SWEET GPU: command \"%s\"\n", c);
+ 	if (strcmp(c, "gpu as") == 0 && g.started) {            /* 0302 */
+ 		as_report();
+-		snprintf(out, n, "as: ready %d faults %u, last confined %u, protect status %08x int %08x",
+-		    as_ready, as_faults, ((volatile uint32_t *)(g.res + 0x180))[3], gr(0xb1c), gr(0xb1a));
++		snprintf(out, n, "as: confine %d step %d faults %u, last confined %u, protect status %08x int %08x",
++		    sweet_gpu_confine, as_step, as_faults, ((volatile uint32_t *)(g.res + 0x180))[3], gr(0xb1c), gr(0xb1a));
++		return;
++	}
++	if (strncmp(c, "gpu as ", 7) == 0 && c[7] >= '1' && c[7] <= '6' && g.started && !gpu_hung) {   /* 0303 */
++		gpu_as_test(c[7] - '0', out, n);
++		return;
++	}
++	if (strncmp(c, "gpu confine ", 12) == 0) {              /* 0303: for programs that open the GPU from now on */
++		sweet_gpu_confine = c[12] == '1';
++		snprintf(out, n, "confine: %d", sweet_gpu_confine);
+ 		return;
+ 	}
+ 	if (strcmp(c, "gpu status") == 0) {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -33,6 +33,7 @@
+ int sweet_gpu_wait(uint32_t f, uint64_t timeout_us);
+ struct sweet_gpu_as;                                    /* 0302: the memory one program's GPU work may reach */
+ struct sweet_gpu_as *sweet_gpu_as_new(void);
++extern int sweet_gpu_confine;                          /* 0303: "gpu confine 1" */
+ void sweet_gpu_as_free(struct sweet_gpu_as *as);
+ int sweet_gpu_as_map(struct sweet_gpu_as *as, uint64_t pa, uint64_t len);
+ void sweet_gpu_as_unmap(struct sweet_gpu_as *as, uint64_t pa, uint64_t len);
+@@ -189,10 +190,11 @@
+ 	 * 0302: only the window server works on physical addresses. Everyone else
+ 	 * is confined to its own buffers; programs that are not root only with
+ 	 * boot-arg sweetgpuapps=1 (they can still keep the GPU busy for ever).
+-	 * sweetgpuconfine=0: root as before, on physical addresses.
++	 * Without confinement (0303: the default for now) root only, on
++	 * physical addresses.
+ 	 */
+ 	bool window = hg_window_server(fName);
+-	int apps = 0, confine = 1;
++	int apps = 0, confine = sweet_gpu_confine;      /* 0303: off unless asked for */
+ 	(void)PE_parse_boot_argn("sweetgpuapps", &apps, sizeof(apps));
+ 	(void)PE_parse_boot_argn("sweetgpuconfine", &confine, sizeof(confine));
+ 	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
