@@ -1,0 +1,319 @@
+lavender: a test tone from the earpiece
+
+ADSP command "ear": INT0_MI2S_RX, the digital codec's RX1, the PM660L's ear
+amplifier, 2 s of the AFE's tone, all off again. Programs do not use it yet.
+
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1465,6 +1465,9 @@
+ static void mic_read_done(uint32_t token, const uint8_t *pl);
+ static void mic_status(char *out, size_t n);
+ static volatile bool mic_cmd;
++static void ear_tick(void);
++static bool ear_answer(uint32_t token, uint32_t status);
++static uint32_t ear_step;       /* 0328 */
+ static bool snd_quiet;          /* no line per packet while playing */
+ static bool mic_quiet;          /* 0320: nor while recording */
+ static void sa_answer(uint32_t token, uint32_t status);
+@@ -1989,6 +1992,7 @@
+ 		}
+ 		sa_tick();
+ 		mic_tick();
++		ear_tick();
+ 		dg_tick(t);
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+@@ -3135,7 +3139,7 @@
+ static void
+ sa_answer(uint32_t token, uint32_t status)
+ {
+-	if (mic_answer(token, status)) {
++	if (mic_answer(token, status) || ear_answer(token, status)) {
+ 		return;
+ 	}
+ 	if (sa.step != 0 && token == 3000 + sa.step) {
+@@ -3174,6 +3178,9 @@
+ static unsigned
+ sa_ms(unsigned t)
+ {
++	if (ear_step != 0) {
++		return 2;
++	}
+ 	if ((mic.step != 0 && mic.step != MIC_REC) || (mic.step == 0 && (mic.want || mic_cmd) && mic.fails == 0)) {
+ 		return 2;
+ 	}
+@@ -3817,7 +3824,7 @@
+ 	bool want = mic.want || mic_cmd;
+ 	uint32_t s = mic.step;
+ 	if (s == 0) {
+-		if (!want || !afe_go || mic.va == 0 || mic.fails != 0) {
++		if (!want || !afe_go || mic.va == 0 || mic.fails != 0 || ear_step != 0) {
+ 			return;
+ 		}
+ 		if (!sa_setup()) {
+@@ -3883,6 +3890,251 @@
+ 	default: break;
+ 	}
+ 	mic_go(s + 1);
++}
++
++/*
++ * ---- 0328: the earpiece, a test tone ("ear") ----
++ * As Android's path "handset": INT0_MI2S_RX -> digital codec RX1 -> both headphone DACs -> the
++ * PM660L's ear amplifier (msm-digital-cdc.c, msm-analog-cdc.c; the order is DAPM's). The tone is
++ * the AFE's own, so no stream is needed. The codec's clock and base are the microphone's: only
++ * one of the two at a time. Amplifier gain: the lowest, +1.5 dB.
++ */
++#define EAR_CMD         3200u
++#define EAR_PORT        0x102Eu                 /* INT0_MI2S_RX */
++#define EAR_IBIT        0x10Fu
++#define EAR_OFF         10u
++static struct {
++	volatile bool rsp;
++	volatile uint32_t status;
++	uint64_t until, wait;
++	bool ibit, up, analog, ok;
++} ear;
++static volatile bool ear_cmd;
++
++static bool
++ear_answer(uint32_t token, uint32_t status)
++{
++	if (token < EAR_CMD || token >= EAR_CMD + 100) {
++		return false;
++	}
++	if (ear_step != 0 && token == EAR_CMD + ear_step) {
++		ear.status = status;
++		ear.rsp = true;
++	}
++	return true;
++}
++
++struct ear_reg { uint16_t a; uint8_t mask, v; };
++
++static int
++ear_regs(const struct ear_reg *r, unsigned n)
++{
++	int e = 0;
++	for (unsigned i = 0; i < n; i++) {
++		e |= lavender_codec_bits(r[i].a, r[i].mask, r[i].v);
++	}
++	return e;
++}
++#define EAR_REGS(t) ear_regs(t, sizeof(t) / sizeof(t[0]))
++
++static const struct ear_reg ear_init[] = {              /* cajon2p0_wcd_reg_defaults, codec_reg_init_val */
++	{ 0xf1c0, 0xff, 0xa2 }, { 0xf183, 0xff, 0xa8 }, { 0xf185, 0xff, 0xa4 }, { 0xf1a1, 0xff, 0x10 },
++	{ 0xf1c2, 0xff, 0x18 }, { 0xf194, 0xff, 0xfa }, { 0xf191, 0xff, 0x12 }, { 0xf192, 0xff, 0xff },
++	{ 0xf193, 0x06, 0x06 },                         /* gain +1.5 dB */
++	{ 0xf052, 0x03, 0x02 },                         /* RDAC2 from RX1 */
++};
++static const struct ear_reg ear_supply[] = {
++	{ 0xf193, 0x80, 0x80 }, { 0xf193, 0x01, 0x01 },                                 /* RX_BIAS */
++	{ 0xf04a, 0x80, 0x80 },                                                         /* EAR CP */
++	{ 0xf1c3, 0xdf, 0x5f }, { 0xf04a, 0x20, 0x00 },                                 /* boost off */
++	{ 0xf04a, 0x20, 0x20 }, { 0xf1c2, 0x20, 0x20 },                                 /* bypass on */
++	{ 0xf180, 0x10, 0x10 },
++};
++static const struct ear_reg ear_dacs[] = {
++	{ 0xf197, 0x08, 0x08 }, { 0xf197, 0x08, 0x00 },
++	{ 0xf19b, 0x02, 0x02 }, { 0xf04a, 0x01, 0x01 }, { 0xf049, 0x02, 0x02 },
++	{ 0xf19d, 0x02, 0x02 }, { 0xf04a, 0x02, 0x02 }, { 0xf049, 0x01, 0x01 },
++	{ 0xf19b, 0x08, 0x08 }, { 0xf19d, 0x08, 0x08 },
++	{ 0xf19b, 0x02, 0x00 }, { 0xf19d, 0x02, 0x00 },
++	{ 0xf19e, 0x80, 0x80 }, { 0xf193, 0x08, 0x00 }, { 0xf19a, 0x04, 0x04 }, { 0xf19c, 0x04, 0x04 },
++};
++static const struct ear_reg ear_down[] = {              /* the amplifier is off already */
++	{ 0xf193, 0x08, 0x08 },
++	{ 0xf19b, 0x08, 0x00 }, { 0xf19d, 0x08, 0x00 },
++	{ 0xf049, 0x03, 0x00 }, { 0xf04a, 0x03, 0x00 },
++	{ 0xf180, 0x10, 0x00 },
++};
++static const struct ear_reg ear_down2[] = {
++	{ 0xf04a, 0x80, 0x00 }, { 0xf1c2, 0x20, 0x00 }, { 0xf04a, 0x20, 0x00 },
++	{ 0xf19e, 0x80, 0x00 },
++	{ 0xf193, 0x01, 0x00 }, { 0xf193, 0x80, 0x00 },
++};
++
++static void
++ear_done(int e, uint32_t ms)
++{
++	ear.status = e != 0;
++	ear.wait = sa_in_ms(ms);
++	ear.rsp = true;
++}
++
++static void
++ear_go(uint32_t step)
++{
++	uint32_t port = EAR_PORT, token = EAR_CMD + step;
++	int e = 0;
++	ear_step = step;
++	ear.rsp = false;
++	ear.status = 0;
++	ear.wait = 0;
++	ear.until = sa_in_ms(1000);
++	switch (step) {
++	case 1:
++		afe_clk(token, 0x305, 9600000, 1);
++		break;
++	case 2:
++		e = mic_codec_on() ? 0 : 1;
++		e |= EAR_REGS(ear_init);
++		ear_done(e, 10);
++		break;
++	case 3:
++		afe_clk(token, EAR_IBIT, 1536000, 1);
++		break;
++	case 4:
++		afe_i2s(token, EAR_PORT, 0);
++		break;
++	case 5:                                         /* RX1: 48 kHz, 16 bits, muted, 0 dB */
++		mic_dig_bits(0x0c, 0x2f, 0x23);
++		mic_dig_bits(0x50, 0xf0, 0x60);
++		mic_dig_bits(0x54, 1, 1);
++		mic_dig_bits(0x180, 0x3f, 3);           /* input 1: I2S RX1 */
++		mic_dig_bits(0x20, 1, 1);
++		mic_dig_bits(0x5c, 0xff, 0);
++		ear_done(0, 2);
++		break;
++	case 6:
++		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, token, &port, 4);
++		break;
++	case 7:
++		ear.analog = true;
++		e = EAR_REGS(ear_supply);
++		delay(1000);
++		e |= EAR_REGS(ear_dacs);
++		ear_done(e, 20);
++		break;
++	case 8:
++		ear_done(lavender_codec_bits(0xf19e, 0x40, 0x40), 8);
++		break;
++	case 9: {                                       /* AFE_PORTS_CMD_DTMF_CTL, as in 0315: 2 s, 1336 + 770 Hz */
++		uint32_t d[5] = { 2000, 0, 1336 | (770u << 16), 0x1000 | (1u << 16), EAR_PORT };
++		mic_dig_bits(0x54, 1, 0);
++		printf("SWEET EAR: tone: 2 s\n");
++		apr_send_svc(APR_SVC_AFE, 0x00010102u, token, d, sizeof(d));
++		ear.wait = sa_in_ms(2100);
++		break;
++	}
++	case EAR_OFF: {
++		uint8_t v[6] = { 0 };
++		static const uint16_t r[6] = { 0xf193, 0xf19b, 0xf19e, 0xf1a1, 0xf180, 0xf04a };
++		if (mic_dig && mic.mclk) {
++			mic_dig_bits(0x54, 1, 1);
++		}
++		for (unsigned i = 0; i < 6 && ear.analog; i++) {
++			(void)lavender_codec_read(r[i], &v[i]);
++		}
++		printf("SWEET EAR: bias %02x dac %02x ear %02x ear status %02x pump %02x clocks %02x\n", v[0], v[1], v[2], v[3], v[4], v[5]);
++		ear_done(0, 20);
++		break;
++	}
++	case 11:
++		if (ear.analog) {
++			e = lavender_codec_bits(0xf19a, 0x04, 0) | lavender_codec_bits(0xf19c, 0x04, 0);
++			e |= lavender_codec_bits(0xf19e, 0x40, 0);
++			delay(7000);
++			e |= EAR_REGS(ear_down);
++			delay(1000);
++			e |= EAR_REGS(ear_down2);
++			ear.analog = false;
++		}
++		ear_done(e, 1);
++		break;
++	case 12:
++		if (ear.up) {
++			apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, token, &port, 4);
++		} else {
++			ear.rsp = true;
++		}
++		break;
++	case 13:
++		if (ear.ibit) {
++			afe_clk(token, EAR_IBIT, 1536000, 0);
++		} else {
++			ear.rsp = true;
++		}
++		break;
++	case 14:
++		if (mic_dig && mic.mclk) {
++			mic_dig_bits(0x20, 1, 0);
++			mic_dig_bits(0x00, 1, 1);
++			mic_dig_bits(0x00, 1, 0);
++			mic_dig_bits(0x180, 0x3f, 0);
++			mic_dig_bits(0x54, 1, 0);
++		}
++		mic_codec_off();
++		ear.rsp = true;
++		break;
++	case 15:
++		if (mic.mclk) {
++			afe_clk(token, 0x305, 9600000, 0);
++		} else {
++			ear.rsp = true;
++		}
++		break;
++	default:
++		ear_step = 0;
++		break;
++	}
++}
++
++static void
++ear_tick(void)
++{
++	static const char *const what[] = { "", "codec clock", "codec on", "clock on", "i2s config", "digital part", "port start",
++		                            "analog part", "amplifier", "tone", "mute", "analog off", "port stop", "clock off",
++		                            "codec off", "codec clock off" };
++	uint32_t s = ear_step;
++	if (s == 0) {
++		if (!ear_cmd || !afe_go || mic.step != 0) {
++			return;
++		}
++		ear_cmd = false;
++		ear.ok = sa_setup();
++		if (ear.ok) {
++			ear_go(1);
++		}
++		return;
++	}
++	if (ear.rsp ? mach_absolute_time() < ear.wait : mach_absolute_time() < ear.until) {
++		return;
++	}
++	bool ok = ear.rsp && ear.status == 0;
++	if (!ok) {
++		printf("SWEET EAR: %s: %s status 0x%x\n", what[s], ear.rsp ? "answered," : "NO ANSWER,", ear.status);
++		ear.ok = false;
++	}
++	switch (s) {
++	case 1: mic.mclk = ok; break;
++	case 3: ear.ibit = ok; break;
++	case 6: ear.up = ok; break;
++	case 12: ear.up = false; break;
++	case 13: ear.ibit = false; break;
++	case 15:
++		mic.mclk = false;
++		printf("SWEET EAR: done, %s\n", ear.ok ? "every step ok" : "with errors");
++		break;
++	default: break;
++	}
++	ear_go(!ok && s < EAR_OFF ? EAR_OFF : s + 1);
+ }
+ 
+ static void
+@@ -4304,6 +4556,13 @@
+ 		mic.fails = 0;
+ 		mic_cmd = c[5] == 'n';
+ 		snprintf(out, n, "ok");
++	} else if (strcmp(c, "ear") == 0) {             /* 0328: 2 s of tone from the earpiece */
++		if (ear_step != 0 || mic.step != 0) {
++			snprintf(out, n, "busy");
++		} else {
++			ear_cmd = true;
++			snprintf(out, n, "ok");
++		}
+ 	} else if (strcmp(c, "crash") == 0) {
+ 		char why[80];
+ 		adsp_crash_reason(why, sizeof(why));
