@@ -1,0 +1,169 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0312: IOSurfaceLock shows what the GPU drew; who makes odd rows; GPU switches on
+
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -47,9 +47,12 @@
+ 	uint32_t                  cleanSeed;    /* 0290: the seed at the last cache clean for the GPU */
+ 	bool                      cleaned;      /* 0290: cleaned once */
+ 	bool                      gpuDrawn;     /* 0290: a render target: only the GPU writes it, or a CPU that locks it */
++	bool                      gpuStale;     /* 0312: the GPU wrote it since the CPU's cache was last emptied of it */
++	uint32_t                  gpuFence;     /* 0312: the last submission that did */
++	uint64_t                  gpuPa, gpuLen; /* 0312: where */
+ 	bool                      wrapped;      /* memory is a prepared range of a task (IOSurfaceWrapClient*) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; cleanSeed = 0; cleaned = false; gpuDrawn = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; cleanSeed = 0; cleaned = false; gpuDrawn = false; gpuStale = false; gpuFence = 0; gpuPa = gpuLen = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -329,6 +329,48 @@
+ }
+ 
+ extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
++extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern "C" uint32_t sweet_gpu_fence_done(void);
++extern "C" unsigned int backtrace_user(uintptr_t *bt, unsigned int max, const struct backtrace_control *ctl, struct backtrace_user_info *info);
++
++/*
++ * 0312: the GPU writes memory behind the CPU's cache. Before a program looks
++ * at a surface (IOSurfaceLock) the lines cached from earlier go: mtldev's
++ * surface_test read 2 old lines of 64 bytes once in some runs. Not waited
++ * for: who locks a surface that is still being drawn gets it as it is, and
++ * the next lock empties the cache again.
++ */
++static void
++sweet_surface_for_cpu(SweetSurface *s)
++{
++	if (!s->gpuStale) {
++		return;
++	}
++	uint32_t f = s->gpuFence;
++	bool done = (int32_t)(sweet_gpu_fence_done() - f) >= 0;
++	if (done) {
++		s->gpuStale = false;            /* before the flush: a submission from now on sets it again */
++	}
++	flush_dcache64((addr64_t)s->gpuPa, (unsigned)s->gpuLen, TRUE);
++}
++
++/* 0312: who makes tall surfaces with rows the GPU cannot read (the program's own calls; the shared cache's slide is in "gpu sample") */
++static void
++sweet_surface_odd_rows(SweetSurface *s, const char *name)
++{
++	static uint32_t told;
++	if (s->height < 1000 || (s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) == 0 || told >= 12) {
++		return;
++	}
++	told++;
++	uintptr_t bt[20] = { 0 };
++	unsigned int n = backtrace_user(bt, 20, NULL, NULL);
++	IOLog("SWEET SURF: %s id %u %ux%u rows of %u:\n", name, s->id, s->width, s->height, s->bytesPerRow);
++	for (unsigned int i = 0; i < n && i < 20; i += 5) {
++		IOLog("SWEET SURF:  bt%u %#lx %#lx %#lx %#lx %#lx\n", i, bt[i], i + 1 < 20 ? bt[i + 1] : 0, i + 2 < 20 ? bt[i + 2] : 0,
++		    i + 3 < 20 ? bt[i + 3] : 0, i + 4 < 20 ? bt[i + 4] : 0);
++	}
++}
+ 
+ void
+ sweet_surface_clean(SweetSurface *s, uint64_t pa, uint64_t len)
+@@ -774,7 +816,7 @@
+ /*
+  * A lookup by number, or a port made from one. Real iOS allows a foreign
+  * surface only when it was made global. For now only logged, to see who
+- * does it; boot-arg sweetsurfstrict=1 refuses it (not to root).
++ * does it; refused, not to root (0312; sweetsurfstrict=0: not refused).
+  */
+ IOReturn
+ IOSurfaceRootUserClient::mayUse(SweetSurface *s)
+@@ -785,7 +827,7 @@
+ 		return kIOReturnSuccess;
+ 	}
+ 	if (strict < 0) {
+-		int v = 0;
++		int v = 1;      /* 0312: on */
+ 		(void)PE_parse_boot_argn("sweetsurfstrict", &v, sizeof(v));
+ 		strict = v == 1;
+ 	}
+@@ -1186,6 +1228,11 @@
+ 		s->release();
+ 		return ret;
+ 	}
++	{
++		char who[32];
++		proc_selfname(who, sizeof(who));
++		sweet_surface_odd_rows(s, who);
++	}
+ 	ret = returnSurface(s, args);   /* takes the creator's user count */
+ 	s->release();
+ 	return ret;
+@@ -1683,6 +1730,7 @@
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	sweet_surface_for_cpu(s);
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -193,12 +193,12 @@
+ 	/*
+ 	 * 0302: only the window server works on physical addresses. Everyone else
+ 	 * is confined to its own buffers; programs that are not root only with
+-	 * boot-arg sweetgpuapps=1 (they can still keep the GPU busy for ever).
++	 * the default since 0312, sweetgpuapps=0: not (they can still keep the GPU busy for ever).
+ 	 * Without confinement root only, on
+ 	 * physical addresses.
+ 	 */
+ 	bool window = hg_window_server(fName);
+-	int apps = 0, confine = sweet_gpu_confine;      /* 0307: on */
++	int apps = 1, confine = sweet_gpu_confine;      /* 0307: on */
+ 	(void)PE_parse_boot_argn("sweetgpuapps", &apps, sizeof(apps));
+ 	(void)PE_parse_boot_argn("sweetgpuconfine", &confine, sizeof(confine));
+ 	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+@@ -466,7 +466,21 @@
+ 		    sweet_gpu_submit(ib, dw, a->nr_cmds, &f));
+ 		if (ret == kIOReturnSuccess) {
+ 			for (uint32_t i = 0; i < a->nr_bos; i++) {
+-				bo(bos[i].handle)->lastFence = f;
++				Bo *b = bo(bos[i].handle);
++				b->lastFence = f;
++				if (b->surface == 0 || !(bos[i].flags & HG_BO_WRITE)) {
++					continue;
++				}
++				SweetSurface *s = sweet_surface_copy(b->surface);
++				if (s != NULL && s->memory == b->md) {  /* 0312: IOSurfaceLock empties the CPU's cache of it */
++					s->gpuPa = b->pa;
++					s->gpuLen = b->size;
++					s->gpuFence = f;
++					s->gpuStale = true;
++				}
++				if (s != NULL) {
++					s->release();
++				}
+ 			}
+ 			a->fence = f;
+ 			fLast = f;
+@@ -655,7 +669,7 @@
+  * 0310: CoreAnimation, in every program, takes the row alignment of its
+  * surfaces from BaseAddressAlignmentRequirement of the AGXAccelerator
+  * service and pads to 32 bytes without one; this GPU reads rows of multiples
+- * of 64 only. Nothing but that property is here. sweetagx=1: published.
++ * of 64 only. Nothing but that property is here. sweetagx=0: not published.
+  */
+ class AGXAccelerator : public IOService
+ {
+@@ -666,7 +680,7 @@
+ static void
+ sweet_agx_publish(IOService *root)
+ {
+-	uint32_t on = 0;
++	uint32_t on = 1;        /* 0312 */
+ 	(void)PE_parse_boot_argn("sweetagx", &on, sizeof(on));
+ 	AGXAccelerator *agx = on ? OSTypeAlloc(AGXAccelerator) : NULL;
+ 	if (agx == NULL || !agx->init()) {
