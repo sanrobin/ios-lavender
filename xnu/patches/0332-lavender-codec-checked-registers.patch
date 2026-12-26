@@ -1,0 +1,187 @@
+lavender: codec registers: check what is read and written
+
+Some reads over SPMI return a wrong value without an error. Two reads must
+agree, writes are read back. ADSP command "codec" counts wrong reads.
+
+--- a/bsd/dev/lavender_wled.c
++++ b/bsd/dev/lavender_wled.c
+@@ -313,6 +313,8 @@
+ int lavender_codec_read(unsigned addr, uint8_t *out);
+ static struct wl_chan wl_codec[2];
+ static bool codec_ok;
++static IOLock *codec_lock;
++void lavender_codec_check(char *out, size_t n);
+ 
+ int
+ lavender_codec_open(void)
+@@ -331,40 +333,129 @@
+ 			return -1;
+ 		}
+ 	}
++	if (codec_lock == NULL && (codec_lock = IOLockAlloc()) == NULL) {
++		return -1;
++	}
+ 	codec_ok = true;
+ 	return 0;
+ }
+ 
++/*
++ * 0332: now and then a read gives a wrong value without an error (0xf19b: 0x89 for 0x28), and a
++ * read-modify-write then keeps it. So: a value counts when two reads agree, and a changed register is
++ * read back and written again if it differs.
++ */
++static uint32_t codec_eio, codec_differ, codec_rewritten, codec_kept;
++
++static int
++codec_read_locked(unsigned addr, uint8_t *out)
++{
++	struct wl_chan *c = &wl_codec[(addr >> 8) - 0xf0];
++	uint8_t v = 0, last = 0;
++	bool have = false;
++	int e = 0;
++	for (unsigned t = 0; t < 8; t++) {
++		e = wl_read(c, addr, &v);
++		if (e) {
++			codec_eio++;
++			have = false;
++			delay(10);
++			continue;
++		}
++		if (have && v == last) {
++			*out = v;
++			return 0;
++		}
++		if (have) {
++			codec_differ++;
++			printf("SWEET CODEC: %#x read %02x, then %02x\n", addr, last, v);
++		}
++		last = v;
++		have = true;
++	}
++	return e ? e : EIO;
++}
++
+ int
+ lavender_codec_read(unsigned addr, uint8_t *out)
+ {
++	if (!codec_ok || (addr >> 8) - 0xf0 > 1) {
++		return -1;
++	}
++	IOLockLock(codec_lock);
++	int e = codec_read_locked(addr, out);
++	IOLockUnlock(codec_lock);
++	return e;
++}
++
++/* mask 0xff: a plain write (the reset registers must directly follow their unlock) */
++int
++lavender_codec_bits(unsigned addr, uint8_t mask, uint8_t val)
++{
+ 	unsigned p = (addr >> 8) - 0xf0;
++	uint8_t v = 0, now = 0;
++	int e = 0;
+ 	if (!codec_ok || p > 1) {
+ 		return -1;
+ 	}
+-	int e = wl_read(&wl_codec[p], addr, out);
+-	for (unsigned t = 0; e == EIO && t < 3; t++) {          /* 0330: as for writes: one now and then fails */
+-		delay(10);
+-		e = wl_read(&wl_codec[p], addr, out);
+-	}
++	IOLockLock(codec_lock);
++	if (mask != 0xff) {
++		e = codec_read_locked(addr, &v);
++	}
++	v = (uint8_t)((v & ~mask) | (val & mask));
++	if (e == 0) {
++		e = wl_write(&wl_codec[p], addr, v);
++	}
++	if (e == 0 && (addr & 0xffu) < 0xd0u) {         /* not the unlock and reset registers */
++		for (unsigned t = 0; t < 3 && codec_read_locked(addr, &now) == 0 && now != v; t++) {
++			if (t == 2) {                   /* the hardware's own bits, perhaps: not an error */
++				codec_kept++;
++				printf("SWEET CODEC: %#x: wrote %02x, stays %02x\n", addr, v, now);
++				break;
++			}
++			codec_rewritten++;
++			(void)wl_write(&wl_codec[p], addr, v);
++		}
++	}
++	IOLockUnlock(codec_lock);
+ 	return e;
+ }
+ 
+-/* mask 0xff: a plain write (the reset registers must directly follow their unlock) */
+-int
+-lavender_codec_bits(unsigned addr, uint8_t mask, uint8_t val)
+-{
+-	unsigned p = (addr >> 8) - 0xf0;
+-	uint8_t v = 0;
+-	if (!codec_ok || p > 1) {
+-		return -1;
+-	}
+-	if (mask != 0xff) {
+-		int e = lavender_codec_read(addr, &v);
+-		if (e) {
+-			return e;
+-		}
+-	}
+-	return wl_write(&wl_codec[p], addr, (uint8_t)((v & ~mask) | (val & mask)));
++/* reads only: registers that do not change, one plain read each time */
++void
++lavender_codec_check(char *out, size_t n)
++{
++	static const uint16_t r[4] = { 0xf105, 0xf104, 0xf005, 0xf1c0 };
++	uint8_t want[4] = { 0 }, v = 0, prev = 0;
++	uint32_t bad = 0, err = 0, late = 0;
++	if (lavender_codec_open() != 0) {
++		snprintf(out, n, "no codec");
++		return;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		if (lavender_codec_read(r[i], &want[i]) != 0) {
++			snprintf(out, n, "%#x: no steady value", r[i]);
++			return;
++		}
++	}
++	for (unsigned i = 0; i < 8000; i++) {
++		unsigned k = i & 3;
++		IOLockLock(codec_lock);
++		int e = wl_read(&wl_codec[(r[k] >> 8) - 0xf0], r[k], &v);
++		IOLockUnlock(codec_lock);
++		if (e == ETIMEDOUT) {
++			late++;
++		} else if (e) {
++			err++;
++		} else {
++			if (v != want[k] && bad++ < 12) {
++				printf("SWEET CODEC: check %u: %#x read %02x, expected %02x, the read before gave %02x\n", i, r[k], v,
++				    want[k], prev);
++			}
++			prev = v;
++		}
++	}
++	snprintf(out, n, "8000 reads (%02x %02x %02x %02x): %u wrong, %u errors, %u late; since the start: %u errors, %u differed, %u rewritten, %u kept",
++	    want[0], want[1], want[2], want[3], bad, err, late, codec_eio, codec_differ, codec_rewritten, codec_kept);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -4015,6 +4015,7 @@
+ 	{ 0xf193, 0x06, 0x06 },                         /* gain +1.5 dB */
+ 	{ 0xf19e, 0xff, 0x12 },                         /* 0329: whole values here: it read 0xc1 where 0xd2 was expected */
+ 	{ 0xf052, 0x03, 0x02 },                         /* RDAC2 from RX1 */
++	{ 0xf19b, 0xff, 0x20 }, { 0xf19d, 0xff, 0x20 }, /* 0332: the values before, whole */
+ };
+ static const struct ear_reg ear_supply[] = {
+ 	{ 0xf193, 0x80, 0x80 }, { 0xf193, 0x01, 0x01 },                                 /* RX_BIAS */
+@@ -4664,6 +4665,9 @@
+ 	} else if (strcmp(c, "route 0") == 0 || strcmp(c, "route 1") == 0) {     /* 0330 */
+ 		snd_route = c[6] == '1';
+ 		snprintf(out, n, "programs' sound: %s", snd_route ? "earpiece" : "speaker");
++	} else if (strcmp(c, "codec") == 0) {           /* 0332: how often a read goes wrong */
++		extern void lavender_codec_check(char *out, size_t n);
++		lavender_codec_check(out, n);
+ 	} else if (strcmp(c, "ear") == 0) {             /* 0328: 2 s of tone from the earpiece */
+ 		if (ear_step != 0 || !mic_steady()) {
+ 			snprintf(out, n, "busy");
