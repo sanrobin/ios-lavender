@@ -9,6 +9,7 @@
 #include <CoreAudioTypes/CoreAudioTypes.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -51,7 +52,7 @@ struct Host {
 	void *copyStorage, *writeStorage, *deleteStorage, *requestChange;
 };
 
-enum { kPlugIn = 1, kDevice = 2, kStream = 3 };
+enum { kPlugIn = 1, kDevice = 2, kStream = 3, kInput = 4, kMute = 5, kVolume = 6, kSource = 7, kClock = 8 };   /* kInput: silence; VirtualAudio wants a microphone on "Codec" */
 #define UID     "Codec"                 /* the name VirtualAudio.plugin knows the built-in sound device by */
 #define RATE    48000.0
 #define RING    16384u                  /* frames; also the period of the zero time stamps */
@@ -68,6 +69,11 @@ static int16_t *_Atomic gRing;
 static _Atomic int gWriting;
 static UInt32 gRunning;
 static _Atomic UInt64 gZero, gSeed;
+/* the speaker's volume: done here, on the samples. VirtualAudio numbers a codec's outputs by element: 1 headphones, 3 receiver, 4 speaker */
+#define SPEAKER 4
+#define DBMIN   -60.0f
+static _Atomic UInt32 gMute;
+static _Atomic float gDb;
 static double gTicks;                   /* per frame */
 static _Atomic UInt32 gRefs = 1;
 
@@ -204,12 +210,98 @@ list(const void *v, UInt32 n, UInt32 each, UInt32 room, UInt32 *size, void *out)
 	return 0;
 }
 
+static float scalar_of(float db) { return db <= DBMIN ? 0 : db >= 0 ? 1 : 1 - db / DBMIN; }
+static float db_of(float x) { return x <= 0 ? DBMIN : x >= 1 ? 0 : DBMIN * (1 - x); }
+
+static int
+is_control(ObjID o)
+{
+	return o >= kMute && o <= kClock;
+}
+
+/* the controls: the HAL turns a device's "mute", "volm", "ssrc" and "csrc" into these */
+static OSStatus
+control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *size, void *out)
+{
+	UInt32 item = o == kSource ? 'ispk' : 'i2sM';
+	switch (a->sel) {
+	case 'bcls':
+		PUT(UInt32, o == kMute ? 'togl' : o == kVolume ? 'levl' : 'slct');
+	case 'clas':
+		PUT(UInt32, o == kMute ? 'mute' : o == kVolume ? 'vlme' : o == kSource ? 'dsrc' : 'clck');
+	case 'stdv':
+		PUT(ObjID, kDevice);
+	case 'ownd':
+		return list(NULL, 0, sizeof(ObjID), room, size, out);
+	case 'cscp':
+		PUT(UInt32, o == kClock ? 'glob' : 'outp');
+	case 'celm':
+		PUT(UInt32, o == kMute || o == kVolume ? SPEAKER : 0);
+	}
+	if (o == kMute && a->sel == 'bcvl') {
+		PUT(UInt32, gMute);
+	}
+	if (o == kVolume) {
+		AudioValueRange r = { DBMIN, 0 };
+		float in = 0;
+		if (out && (a->sel == 'lcsd' || a->sel == 'lcds')) {
+			if (room < sizeof(in)) {
+				return kBadSize;
+			}
+			memcpy(&in, out, sizeof(in));
+		}
+		switch (a->sel) {
+		case 'lcsv':
+			PUT(float, scalar_of(gDb));
+		case 'lcdv':
+			PUT(float, gDb);
+		case 'lcdr':
+			PUT(AudioValueRange, r);
+		case 'lcsd':
+			PUT(float, db_of(in));
+		case 'lcds':
+			PUT(float, scalar_of(in));
+		}
+	}
+	if (o == kSource || o == kClock) {
+		switch (a->sel) {
+		case 'scci':
+		case 'scai':
+			return list(&item, 1, sizeof(item), room, size, out);
+		case 'scin':
+			if (o == kClock) {
+				PUTSTR("Internal");
+			}
+			PUTSTR("Speaker");
+		}
+	}
+	return kUnknown;
+}
+
+static void
+set_volume(ObjID o, float db, UInt32 mute)
+{
+	Addr a[2] = { { o == kMute ? 'bcvl' : 'lcsv', 'glob', 0 }, { 'lcdv', 'glob', 0 } };
+	if (o == kMute) {
+		gMute = mute != 0;
+	} else {
+		gDb = db != db || db < DBMIN ? DBMIN : db > 0 ? 0 : db;
+	}
+	fprintf(stderr, "SWEETVOL %d.%d dB, mute %u\n", (int)gDb, (int)(-gDb * 10) % 10, gMute);
+	if (gHost && gHost->changed) {
+		gHost->changed(gHost, o, o == kMute ? 1 : 2, a);
+	}
+}
+
 static OSStatus
 value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *size, void *out)
 {
-	static const ObjID dev = kDevice, str = kStream;
-	int input = a->scope == 'inpt';
-	if (o != kPlugIn && o != kDevice && o != kStream) {
+	static const ObjID dev = kDevice, strs[2] = { kStream, kInput };
+	int input = a->scope == 'inpt' || o == kInput, all = a->scope == 'glob';
+	if (is_control(o)) {
+		return control(o, a, qsize, q, room, size, out);
+	}
+	if (o != kPlugIn && o != kDevice && o != kStream && o != kInput) {
 		return kBadObject;
 	}
 	switch (a->sel) {
@@ -240,10 +332,12 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		return kUnknown;
 	}
 	if (o == kDevice) {
+		static const ObjID own[] = { kInput, kStream, kMute, kVolume, kSource, kClock };
 		switch (a->sel) {
 		case 'ownd':
+			return list(own + (a->scope == 'outp'), all ? 6 : input ? 1 : 4, sizeof(ObjID), room, size, out);
 		case 'stm#':
-			return list(&str, input ? 0 : 1, sizeof(str), room, size, out);
+			return list(strs + (input ? 1 : 0), all ? 2 : 1, sizeof(ObjID), room, size, out);
 		case 'lnam':
 			PUTSTR("Speaker");
 		case 'uid ':
@@ -262,13 +356,13 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 			PUT(UInt32, gRunning != 0);
 		case 'dflt':
 		case 'sflt':
-			PUT(UInt32, !input);
+			PUT(UInt32, 1);
 		case 'ltnc':
 			PUT(UInt32, input ? 0 : LATENCY);
 		case 'saft':
 			PUT(UInt32, input ? 0 : 256);
 		case 'ctrl':
-			return list(NULL, 0, sizeof(ObjID), room, size, out);
+			return list(own + 2, 4, sizeof(ObjID), room, size, out);
 		case 'nsrt':
 			PUT(Float64, RATE);
 		case 'nsr#': {
@@ -300,13 +394,16 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 	case 'ownd':
 		return list(NULL, 0, sizeof(ObjID), room, size, out);
 	case 'lnam':
+		if (input) {
+			PUTSTR("Microphone");
+		}
 		PUTSTR("Speaker Output");
 	case 'sact':
 		PUT(UInt32, 1);
 	case 'sdir':
-		PUT(UInt32, 0);
+		PUT(UInt32, input);
 	case 'term':
-		PUT(UInt32, 'spkr');
+		PUT(UInt32, input ? 'micr' : 'spkr');
 	case 'schn':
 		PUT(UInt32, 1);
 	case 'ltnc':
@@ -323,11 +420,36 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 	return kUnknown;
 }
 
+/* prints each property the plug-in does not have once, with the call that wanted it */
+static void
+missing(const char *call, ObjID o, const Addr *a)
+{
+	static struct { ObjID o; Addr a; char c; } seen[128];
+	static int n;
+	for (int i = 0; i < n; i++) {
+		if (seen[i].o == o && seen[i].c == call[0] && !memcmp(&seen[i].a, a, sizeof(*a))) {
+			return;
+		}
+	}
+	if (n < 128) {
+		seen[n].o = o;
+		seen[n].a = *a;
+		seen[n++].c = call[0];
+	}
+#define CC(x) (char)((x) >> 24), (char)((x) >> 16), (char)((x) >> 8), (char)(x)
+	fprintf(stderr, "SWEETMISS %s object %u '%c%c%c%c' scope '%c%c%c%c' element %u\n", call, (unsigned)o,
+	    CC(a->sel), CC(a->scope), (unsigned)a->elem);
+}
+
 static Boolean
 has_property(void *s, ObjID o, pid_t p, const Addr *a)
 {
 	UInt32 n;
-	return a && value(o, a, 0, NULL, 0, &n, NULL) == 0;
+	int ok = a && value(o, a, 0, NULL, 0, &n, NULL) == 0;
+	if (a && !ok) {
+		missing("has", o, a);
+	}
+	return ok;
 }
 
 static OSStatus
@@ -338,20 +460,32 @@ is_settable(void *s, ObjID o, pid_t p, const Addr *a, Boolean *yes)
 		return kIllegal;
 	}
 	OSStatus r = value(o, a, 0, NULL, 0, &n, NULL);
-	*yes = r == 0 && ((o == kDevice && a->sel == 'nsrt') || (o == kStream && (a->sel == 'sfmt' || a->sel == 'pft ' || a->sel == 'sact')));
+	if (r == kUnknown) {
+		missing("canset", o, a);
+	}
+	*yes = r == 0 && (is_control(o) ? a->sel == 'bcvl' || a->sel == 'lcsv' || a->sel == 'lcdv' || a->sel == 'scci' :
+	    (o == kDevice && a->sel == 'nsrt') || ((o == kStream || o == kInput) && (a->sel == 'sfmt' || a->sel == 'pft ' || a->sel == 'sact')));
 	return r;
 }
 
 static OSStatus
 get_size(void *s, ObjID o, pid_t p, const Addr *a, UInt32 qs, const void *q, UInt32 *size)
 {
-	return a && size ? value(o, a, qs, q, 0, size, NULL) : kIllegal;
+	OSStatus r = a && size ? value(o, a, qs, q, 0, size, NULL) : kIllegal;
+	if (r == kUnknown) {
+		missing("size", o, a);
+	}
+	return r;
 }
 
 static OSStatus
 get_data(void *s, ObjID o, pid_t p, const Addr *a, UInt32 qs, const void *q, UInt32 room, UInt32 *size, void *out)
 {
-	return a && size && out ? value(o, a, qs, q, room, size, out) : kIllegal;
+	OSStatus r = a && size && out ? value(o, a, qs, q, room, size, out) : kIllegal;
+	if (r == kUnknown) {
+		missing("get", o, a);
+	}
+	return r;
 }
 
 /* there is one rate and one format: setting them is allowed, to themselves */
@@ -362,6 +496,21 @@ set_data(void *s, ObjID o, pid_t p, const Addr *a, UInt32 qs, const void *q, UIn
 	OSStatus r = is_settable(s, o, p, a, &yes);
 	if (r || !yes || !v) {
 		return r ? r : kIllegal;
+	}
+	if (is_control(o)) {
+		float x;
+		UInt32 w;
+		if (n != 4) {
+			return kBadSize;
+		}
+		memcpy(&x, v, 4);
+		memcpy(&w, v, 4);
+		if (o == kMute || o == kVolume) {
+			set_volume(o, a->sel == 'lcsv' ? db_of(x) : x, w);
+		} else {
+			fprintf(stderr, "SWEETSEL object %u item %08x\n", (unsigned)o, (unsigned)w);
+		}
+		return 0;
 	}
 	if (a->sel == 'nsrt') {
 		return n == sizeof(Float64) && *(const Float64 *)v == RATE ? 0 : kIllegal;
@@ -436,7 +585,7 @@ static OSStatus
 will_do(void *s, ObjID o, UInt32 c, UInt32 op, Boolean *will, Boolean *inplace)
 {
 	if (will) {
-		*will = op == 'rite';
+		*will = op == 'rite' || op == 'read';
 	}
 	if (inplace) {
 		*inplace = 1;
@@ -448,6 +597,10 @@ static OSStatus io_edge(void *s, ObjID o, UInt32 c, UInt32 op, UInt32 n, const C
 static OSStatus
 do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo *i, void *buf, void *buf2)
 {
+	if (op == 'read' && buf) {
+		memset(buf, 0, n * 8);
+		return 0;
+	}
 	if (op != 'rite' || !buf || !i || i->out.mSampleTime < 0) {
 		return 0;
 	}
@@ -457,15 +610,17 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 		gWriting--;
 		return 0;
 	}
-	const float *f = buf;
+	static float now = 1;                   /* the gain in use: moves to the wanted one without a click */
+	const float *f = buf, want = gMute || gDb <= DBMIN ? 0 : powf(10, gDb / 20);
 	UInt64 at = (UInt64)i->out.mSampleTime;
 	if (n > RING) {
 		n = RING;
 	}
 	for (UInt32 k = 0; k < n; k++) {
+		now += (want - now) * 0.005f;
 		int16_t *p = ring + 2 * ((at + k) % RING);
 		for (int ch = 0; ch < 2; ch++) {
-			float x = f[2 * k + (UInt32)ch] * 32767.0f;
+			float x = f[2 * k + (UInt32)ch] * now * 32767.0f;
 			p[ch] = x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : x == x ? (int16_t)x : 0;
 		}
 	}
