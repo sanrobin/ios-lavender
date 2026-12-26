@@ -55,6 +55,9 @@ extern const char *ivar_getName(void *);
 extern const char *ivar_getTypeEncoding(void *);
 extern long ivar_getOffset(void *);
 extern void *IOSurfaceLookup(uint32_t);
+extern void *IOSurfaceCreate(id);
+extern int IOSurfaceLock(void *, uint32_t, uint32_t *), IOSurfaceUnlock(void *, uint32_t, uint32_t *);
+extern void *IOSurfaceGetBaseAddress(void *);
 extern int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
 extern int getpid(void);
 extern int rename(const char *, const char *);
@@ -648,6 +651,60 @@ check_pixels(struct sg_device *d, id dev, const char *what, id vf, id ff, int to
 	sg_log(d, t);
 	if (first >= 0) {
 		snprintf(t, sizeof(t), "mtldev:   first at %d,%d: %08x, wanted %08x", first & 255, first >> 8, pix[first], expect[first]);
+		sg_log(d, t);
+	}
+}
+
+/* a surface that the CPU has read (it is in its cache), drawn by the GPU, read again: is it the new picture? */
+static void
+surface_test(struct sg_device *d, id dev)
+{
+	static const char *const k[] = { "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerElement", "IOSurfaceBytesPerRow", "IOSurfacePixelFormat" };
+	static const int val[] = { 256, 256, 4, 1024, 0x42475241 };
+	static const uint32_t want[4] = { 0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffffffu };
+	id info = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSMutableDictionary"), SEL_("dictionary"));
+	char t[160];
+	for (int i = 0; i < 5; i++) {
+		id key = ((id (*)(id, SEL, const char *))objc_msgSend)(objc_getClass("NSString"), SEL_("stringWithUTF8String:"), k[i]);
+		id num = ((id (*)(id, SEL, int))objc_msgSend)(objc_getClass("NSNumber"), SEL_("numberWithInt:"), val[i]);
+		((void (*)(id, SEL, id, id))objc_msgSend)(info, SEL_("setObject:forKey:"), num, key);
+	}
+	void *s = IOSurfaceCreate(info);
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, 256, 256, 0);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(td, SEL_("setUsage:"), 5);
+	id tex = s ? ((id (*)(id, SEL, id, void *, uint64_t))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:iosurface:plane:"), td, s, 0) : 0;
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	if (!tex) {
+		snprintf(t, sizeof(t), "mtldev: surface read after the GPU: surface %d, no texture: FAIL", s != 0);
+		sg_log(d, t);
+		return;
+	}
+	for (int n = 0; n < 4; n++) {
+		uint32_t right = 0, sum = 0;
+		IOSurfaceLock(s, 1, 0);
+		for (int i = 0; i < 65536; i++) {
+			sum += ((volatile uint32_t *)IOSurfaceGetBaseAddress(s))[i];
+		}
+		IOSurfaceUnlock(s, 1, 0);
+		MTLClearColor c = { n == 0 || n == 3, n == 1 || n == 3, n >= 2, 1 };
+		id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+		id a = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
+		    SEL_("objectAtIndexedSubscript:"), 0);
+		((void (*)(id, SEL, id))objc_msgSend)(a, SEL_("setTexture:"), tex);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setLoadAction:"), 2);
+		((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a, SEL_("setClearColor:"), c);
+		id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+		((void (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp),
+		    SEL_("endEncoding"));
+		((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+		((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+		IOSurfaceLock(s, 1, 0);
+		for (int i = 0; i < 65536; i++) {
+			right += ((volatile uint32_t *)IOSurfaceGetBaseAddress(s))[i] == want[n];
+		}
+		IOSurfaceUnlock(s, 1, 0);
+		snprintf(t, sizeof(t), "mtldev: surface read after the GPU, %d: %u/65536 (%x): %s", n, right, sum & 0xffff, right == 65536 ? "PASS" : "FAIL");
 		sg_log(d, t);
 	}
 }
@@ -1914,6 +1971,7 @@ main(int argc, char **argv)
 		}
 		if (want_air) {
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");
+			surface_test(&d, dev);
 			metal_blit(&d, dev);
 			metal_compiled(&d, dev);
 			metal_textures(&d, dev);

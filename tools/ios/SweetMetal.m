@@ -1069,6 +1069,19 @@ unkeep(SweetMetalCommandBuffer *cb)
 	}
 	cb->nkept = 0;
 }
+/* the first of what happens to copies of full-size surfaces, for the log */
+static void
+copy_note(SweetMetalTexture *t, const char *what, uint32_t seed)
+{
+	static volatile int32_t told;
+	char m[140];
+	if (t->height < 1000 || __sync_fetch_and_add(&told, 1) >= 200) {
+		return;
+	}
+	snprintf(m, sizeof(m), "SweetMetal: copy of surface %u %ux%u rows %u at %#llx: %s, seed %u, had %u", IOSurfaceGetID(t->surface), t->width,
+	    t->height, t->from ? t->from : t->pitch, (unsigned long long)(t->b.gpu + t->base), what, seed, t->seed);
+	say(m);
+}
 /* what was drawn into the copies of surfaces (see refresh) to the surfaces themselves, before anybody hears that it is done */
 static void
 write_back(SweetMetalCommandBuffer *cb)
@@ -1096,6 +1109,7 @@ write_back(SweetMetalCommandBuffer *cb)
 			}
 		}
 		IOSurfaceUnlock(t->surface, 0, 0);
+		copy_note(t, "written back", IOSurfaceGetSeed(t->surface));
 		t->seed = IOSurfaceGetSeed(t->surface);
 	}
 }
@@ -1469,6 +1483,7 @@ refresh(SweetMetalTexture *t)
 		}
 	}
 	IOSurfaceUnlock(t->surface, 1, 0);
+	copy_note(t, "read again", seed);
 	t->seed = seed;
 	t->dirty = 1;
 }
@@ -2589,6 +2604,7 @@ stencil_face(id s, uint32_t *mask)
 		return (id)0;
 	}
 	x->surface = [(id)surface retain];
+	copy_note(x, x->pitch & 63 ? "wanted" : "not needed", IOSurfaceGetSeed(surface));
 	if (x->pitch & 63) {
 		SweetMetalTexture *first = 0;
 		os_unfair_lock_lock(&surf_lock);
