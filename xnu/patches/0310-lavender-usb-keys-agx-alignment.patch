@@ -1,0 +1,97 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0310: buttons over USB; the row alignment CoreAnimation asks for
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -462,6 +462,30 @@
+ 		out[k++] = hx[((const uint8_t *)snap)[i] & 15];
+ 	}
+ 	out[k] = 0;
++}
++
++/*
++ * 0310: "gpu key N [MS]": presses a button for MS ms (100): 0 power, 1 volume
++ * up, 2 volume down, 3 home. A display that iOS switched off does not wake
++ * from touches (boot 407: taken for a hang twice).
++ */
++extern void sweet_hid_key(int key, int down);
++static void
++screen_key(const char *a, char *out, size_t n)
++{
++	uint32_t k = 0, ms = 100;
++	a = parse_u(a, &k, 10);
++	if (a != NULL && *a != 0) {
++		(void)parse_u(a, &ms, 10);
++	}
++	if (k > 3 || ms == 0 || ms > 3000) {
++		snprintf(out, n, "key: 0 power, 1 volume up, 2 volume down, 3 home; 1 to 3000 ms");
++		return;
++	}
++	sweet_hid_key((int)k, 1);
++	IOSleep(ms);
++	sweet_hid_key((int)k, 0);
++	snprintf(out, n, "key: %u for %u ms", k, ms);
+ }
+ 
+ static void
+@@ -2861,6 +2885,10 @@
+ 		screen_path(c + 9, out, n);
+ 		return;
+ 	}
++	if (strncmp(c, "gpu key ", 8) == 0) {
++		screen_key(c + 8, out, n);
++		return;
++	}
+ 	if (strncmp(c, "gpu swipe ", 10) == 0) {
+ 		screen_swipe(c + 10, out, n);
+ 		return;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -650,6 +650,37 @@
+ 	IOUserClient::free();
+ }
+ 
++/*
++ * 0310: CoreAnimation, in every program, takes the row alignment of its
++ * surfaces from BaseAddressAlignmentRequirement of the AGXAccelerator
++ * service and pads to 32 bytes without one; this GPU reads rows of multiples
++ * of 64 only. Nothing but that property is here. sweetagx=1: published.
++ */
++class AGXAccelerator : public IOService
++{
++	OSDeclareDefaultStructors(AGXAccelerator);
++};
++OSDefineMetaClassAndStructors(AGXAccelerator, IOService);
++
++static void
++sweet_agx_publish(IOService *root)
++{
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("sweetagx", &on, sizeof(on));
++	AGXAccelerator *agx = on ? OSTypeAlloc(AGXAccelerator) : NULL;
++	if (agx == NULL || !agx->init()) {
++		OSSafeReleaseNULL(agx);
++		return;
++	}
++	agx->setProperty("BaseAddressAlignmentRequirement", 64ull, 32);
++	agx->setName("AGXAccelerator");
++	if (agx->attach(root)) {
++		agx->registerService();
++		IOLog("SWEET HGPU: AGXAccelerator published (rows of surfaces: 64 bytes)\n");
++	}
++	agx->release();
++}
++
+ void
+ sweet_hakios_gpu_start(void)
+ {
+@@ -669,6 +700,7 @@
+ 	gpu->setName("HakiosGPU");
+ 	if (gpu->attach(root)) {
+ 		gpu->registerService();
++		sweet_agx_publish(root);
+ 		IOLog("SWEET HGPU: HakiosGPU published (msm requests, physical GPU addresses, root only)\n");
+ 	}
+ 	gpu->release();
