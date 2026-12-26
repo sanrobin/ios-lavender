@@ -34,6 +34,10 @@ extern int CFStringGetCString(const void *, char *, long, uint32_t);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int usleep(unsigned int);
 extern int access(const char *, int);
+extern int strcmp(const char *, const char *);
+extern int strncmp(const char *, const char *, unsigned long);
+extern char *strstr(const char *, const char *);
+extern unsigned long strlen(const char *);
 extern int unlink(const char *);
 extern int open(const char *, int, ...);
 extern long read(int, void *, unsigned long);
@@ -101,6 +105,53 @@ copy(const char *from, const char *to, int mode)
 	close(b);
 	r = n < 0 ? -4 : r;
 	return r ? r : rename(tmp, to) ? -5 : 0;
+}
+
+/*
+ * Go file "wpr" (tools/sweet-wallpaper.py): /private/var/sweet-wp.txt, one a line,
+ * "put FROM TO" or "undo TO". Only inside /Library/Wallpaper, only from our own
+ * files; the first file replaced is kept as TO.sweet-orig and never overwritten.
+ */
+static void
+wallpaper(struct sg_device *d)
+{
+	static char b[4096];
+	int f = open("/private/var/sweet-wp.txt", 0);
+	long n = f < 0 ? 0 : read(f, b, sizeof(b) - 1);
+	if (f >= 0) {
+		close(f);
+	}
+	for (long i = 0; i < n;) {
+		char *l = b + i, *w[3] = { l, 0, 0 }, orig[400], t[500];
+		int k = 1, r;
+		while (i < n && b[i] != '\n') {
+			if (b[i] == ' ' && k < 3) {
+				b[i] = 0;
+				w[k++] = b + i + 1;
+			}
+			i++;
+		}
+		b[i++] = 0;
+		const int undo = strcmp(l, "undo") == 0;
+		const char *to = undo ? w[1] : w[2];
+		if ((!undo && strcmp(l, "put") != 0) || !to) {
+			continue;
+		}
+		if (strncmp(to, "/Library/Wallpaper/", 19) != 0 || strstr(to, "..") ||
+		    (!undo && strncmp(w[1], "/private/var/sweet-wp-", 22) != 0)) {
+			sg_log(d, "wpr: refused");
+			continue;
+		}
+		snprintf(orig, sizeof(orig), "%s.sweet-orig", to);
+		if (undo) {
+			r = copy(orig, to, 0644);
+		} else {
+			r = access(to, 0) == 0 && access(orig, 0) != 0 ? copy(to, orig, 0644) : 0;
+			r = r ? r - 10 : copy(w[1], to, 0644);
+		}
+		snprintf(t, sizeof(t), "wpr: %s %d: ...%s", l, r, strlen(to) > 90 ? to + strlen(to) - 90 : to);
+		sg_log(d, t);
+	}
 }
 
 #define GO "/private/var/sweet-go-compute"
@@ -2172,6 +2223,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'p' && gotext[1] == 'h' && gotext[2] == 'o') {
 		(void)sg_open(&d);
 		photo_add(&d);
+		return 0;
+	}
+	if (gotext[0] == 'w' && gotext[1] == 'p' && gotext[2] == 'r') {
+		(void)sg_open(&d);
+		wallpaper(&d);
 		return 0;
 	}
 	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {
