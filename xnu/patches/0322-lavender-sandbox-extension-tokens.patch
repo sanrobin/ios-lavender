@@ -1,0 +1,99 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -24,6 +24,8 @@
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/debug.h>
++#include <kern/kalloc.h>
++#include <os/atomic_private.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+@@ -283,13 +285,69 @@
+  * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+  * "profile not found"). SWEET runs without a sandbox: operations succeed
+  * (checks allow, profile init is accepted); the few that must return
+- * data (container paths, extension tokens) fail with ENOENT. The first
++ * data (container paths) fail with ENOENT; extension tokens: 0322. The first
+  * use of each operation number is logged.
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
+-static int
+-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++/*
++ * 0322: extension tokens. tccd answers "denied" for the microphone when it cannot issue one
++ * ("Failed to issue Sandbox Extension for kTCCServiceMicrophone"). Nothing is restricted here, so
++ * a token opens nothing: it is only a string of the usual shape that consume accepts.
++ * issue:   { class, type, data, flags, char out[2048], pid, pid version }; type 0 = file, data = its path
++ * consume: { token, its length with the 0, int64_t *handle }
++ */
++#define SWEET_EXT_TOKEN_MAX     2048
++#define SWEET_EXT_CLASS_MAX     256
++
++static int
++sweet_sandbox_ext_issue(user_addr_t arg)
++{
++	uint64_t a[7];
++	size_t got = 0;
++	int e = copyin(arg, a, sizeof(a));
++	if (e) {
++		return e;
++	}
++	if (!a[0] || !a[4]) {
++		return EINVAL;
++	}
++	char *t = kalloc_data(SWEET_EXT_TOKEN_MAX, Z_WAITOK | Z_ZERO);
++	if (!t) {
++		return ENOMEM;
++	}
++	int n = snprintf(t, SWEET_EXT_TOKEN_MAX, "%064x;00;00000000;00000000;00000000;%016x;", 0, 0);
++	e = copyinstr((user_addr_t)a[0], t + n, SWEET_EXT_CLASS_MAX, &got);
++	if (e == 0 && (uint32_t)a[1] == 0 && a[2]) {
++		n += (int)got - 1;
++		n += snprintf(t + n, SWEET_EXT_TOKEN_MAX - (size_t)n, ";01;00000000;%016x;", 0);
++		e = copyinstr((user_addr_t)a[2], t + n, SWEET_EXT_TOKEN_MAX - (size_t)n, &got);
++	}
++	if (e == 0) {
++		e = copyout(t, (user_addr_t)a[4], (size_t)n + got);
++	}
++	kfree_data(t, SWEET_EXT_TOKEN_MAX);
++	return e;
++}
++
++static int
++sweet_sandbox_ext_consume(user_addr_t arg)
++{
++	static _Atomic int64_t last;
++	uint64_t a[3];
++	int e = copyin(arg, a, sizeof(a));
++	if (e) {
++		return e;
++	}
++	if (!a[0] || a[1] < 2 || a[1] > SWEET_EXT_TOKEN_MAX || !a[2]) {
++		return EINVAL;
++	}
++	int64_t h = os_atomic_inc(&last, relaxed);
++	return copyout(&h, (user_addr_t)a[2], sizeof(h));
++}
++
++static int
++sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+@@ -299,10 +357,12 @@
+ 	}
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
++	case 5:
++		return sweet_sandbox_ext_issue(arg);
++	case 6:
++		return sweet_sandbox_ext_consume(arg);
+ 	default:
+ 		return 0;
+ 	}
