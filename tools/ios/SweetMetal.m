@@ -63,6 +63,10 @@ extern int strcmp(const char *, const char *);
 extern int strncmp(const char *, const char *, size_t);
 extern size_t strlen(const char *);
 extern uint32_t IOSurfaceGetID(void *);
+extern uint32_t IOSurfaceGetSeed(void *);       /* counts the times it was written */
+extern void *IOSurfaceGetBaseAddress(void *);
+extern int IOSurfaceLock(void *, uint32_t, uint32_t *);         /* option 1: to read only */
+extern int IOSurfaceUnlock(void *, uint32_t, uint32_t *);
 extern void *malloc(size_t);
 extern void free(void *);
 extern void *memcpy(void *, const void *, size_t);
@@ -762,6 +766,8 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	uint32_t samples;       /* what -sampleCount says: a multisample texture has one sample here (no antialiasing) */
 	uint32_t rows, soff, spitch;    /* depth formats: rows laid out, the stencil plane (spitch 0: none) */
 	int shared;             /* an IOSurface's memory: the handle is shared by every texture of the surface */
+	void *surface;          /* the IOSurface, held; 0 when made from an ID alone */
+	uint32_t from, seed;    /* the surface's row bytes when the GPU cannot take them: b is a copy as of that seed; else 0 */
 	SweetMetalTexture *parent;      /* a view: its pixels are the parent's */
 }
 @end
@@ -812,8 +818,13 @@ surf_unref(uint32_t h)
 	} else {
 		sg_buffer_free(&dev, &b);
 	}
+	if (surface) {
+		[(id)surface release];
+	}
 	[super dealloc];
 }
+- (void *)iosurface { return parent ? parent->surface : surface; }
+- (uint64_t)iosurfacePlane { return 0; }
 - (id)parentTexture { return parent; }
 - (id)newTextureViewWithPixelFormat:(uint64_t)f textureType:(uint64_t)ty levels:(NSRange)lv slices:(NSRange)sl
 {
@@ -1346,11 +1357,40 @@ make(Class c)
 }
 @end
 
+/*
+ * The sampler rounds a row up to 64 bytes (boot 406: rows of 32 and 96 bytes
+ * came out slanted), and images decoded by the CPU have rows of any multiple
+ * of 32: those are sampled from a copy, made again when the surface's seed
+ * says that it was written.
+ */
+static void
+refresh(SweetMetalTexture *t)
+{
+	uint32_t seed = IOSurfaceGetSeed(t->surface);
+	if ((t->seed == seed && t->seed) || (!t->b.cpu && sg_buffer_map(&dev, &t->b)) || IOSurfaceLock(t->surface, 1, 0)) {
+		return;
+	}
+	const char *in = IOSurfaceGetBaseAddress(t->surface);
+	for (uint32_t y = 0; in && y < t->height; y++) {
+		volatile uint64_t *dst = (volatile uint64_t *)((char *)t->b.cpu + (uint64_t)y * t->pitch);
+		const uint64_t *src = (const uint64_t *)(in + (uint64_t)y * t->from);
+		for (uint32_t i = 0; i < t->from / 8; i++) {    /* the row is a multiple of 32 bytes and the pitch larger */
+			dst[i] = src[i];
+		}
+	}
+	IOSurfaceUnlock(t->surface, 1, 0);
+	t->seed = seed;
+	t->dirty = 1;
+}
+
 /* its pixels need the cache cleaned at commit only if the CPU has written them (an IOSurface: the kernel knows) */
 static uint32_t
 how_of(SweetMetalTexture *t)
 {
 	SweetMetalTexture *o = t->parent ? t->parent : t;
+	if (o->from) {
+		refresh(o);
+	}
 	uint32_t how = o->dirty ? 0 : SG_UNCHANGED;
 	o->dirty = 0;
 	return how;
@@ -1612,7 +1652,7 @@ ours(id t)
 		return (id)0;
 	}
 	struct sg_target probe;
-	if ((!nocolor && !sg_target_format(tex->format, &probe)) || (tex->pitch & 63)) {
+	if ((!nocolor && !sg_target_format(tex->format, &probe)) || (tex->pitch & 63) || (tex->parent ? tex->parent : tex)->from) {
 		char t[100];
 		snprintf(t, sizeof(t), "SweetMetal: render pass into format %u: refused", tex->format);
 		say(t);
@@ -2228,7 +2268,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 - (uint64_t)deviceLinearTextureAlignmentBytes { return 64; }
 - (uint64_t)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
 - (uint64_t)iosurfaceTextureAlignmentBytes { return 64; }
-- (uint64_t)iosurfaceReadOnlyTextureAlignmentBytes { return 64; }
+- (uint64_t)iosurfaceReadOnlyTextureAlignmentBytes { return 32; }        /* other rows: refresh() */
 /* the half registers; QuartzCore has its fragment shaders in half precision only (fixed_frag_lph_*) */
 - (BOOL)supportsNativeHardwareFP16 { return 1; }
 - (BOOL)supportsFamily:(int64_t)f { (void)f; return 0; }
@@ -2370,7 +2410,30 @@ stencil_face(id s, uint32_t *mask)
  */
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
-	return [self sweetTextureWithDescriptor:d surfaceID:surface ? IOSurfaceGetID(surface) : 0 plane:plane];
+	SweetMetalTexture *x = [self sweetTextureWithDescriptor:d surfaceID:surface ? IOSurfaceGetID(surface) : 0 plane:plane];
+	if (!x) {
+		return (id)0;
+	}
+	x->surface = [(id)surface retain];
+	if (x->pitch & 63) {
+		struct sg_buffer n;
+		uint32_t p = (x->pitch + 63) & ~63u;
+		if (sg_buffer_new(&dev, &n, (uint64_t)p * x->height) != 0) {
+			say("SweetMetal: no memory for the copy of a surface: its rows will slant");
+			return x;
+		}
+		os_unfair_lock_lock(&surf_lock);
+		if (surf_unref(x->b.handle)) {
+			sg_buffer_free(&dev, &x->b);
+		}
+		os_unfair_lock_unlock(&surf_lock);
+		x->b = n;
+		x->shared = 0;
+		x->base = 0;
+		x->from = x->pitch;
+		x->pitch = p;
+	}
+	return x;
 }
 
 /* the same by IOSurface ID, without the IOSurface mapped in this process (mtldev: 6 MB jetsam limit) */

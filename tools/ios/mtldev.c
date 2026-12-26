@@ -1761,6 +1761,8 @@ main(int argc, char **argv)
 	for (int i = 0; i < 300 && (r = sg_buffer_new(&d, &b, 4096)) == (int)0xe00002d8; i++) {
 		usleep(1000000);
 	}
+	mkdir("/private/var/sweet-shaders-apps", 0777);         /* SweetMetal.m: the apps' compiled shaders */
+	chmod("/private/var/sweet-shaders-apps", 0777);
 	mkdir(BUNDLE, 0755);
 	int c1 = copy("/private/var/sweet-SweetMetal", BUNDLE "/SweetMetal", 0755);
 	int c2 = copy("/private/var/sweet-SweetMetal.plist", BUNDLE "/Info.plist", 0644);
