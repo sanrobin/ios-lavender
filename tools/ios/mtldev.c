@@ -74,7 +74,7 @@ extern void ls_query(struct sg_device *);
 extern void ls_rebuild(struct sg_device *);
 extern void ls_register_list(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
-extern void sound_test(struct sg_device *), hal_test(struct sg_device *), mic_test(struct sg_device *);          /* sndtest.c */
+extern void sound_test(struct sg_device *), hal_test(struct sg_device *), mic_test(struct sg_device *), receiver_test(struct sg_device *);          /* sndtest.c */
 
 #define BUNDLE "/System/Library/Extensions/SweetMetal.bundle"
 
@@ -2354,6 +2354,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 't' && gotext[1] == 'z' && gotext[2] <= ' ') {
 		(void)sg_open(&d);
 		timezone_set(&d);
+		return 0;
+	}
+	if (gotext[0] == 'r' && gotext[1] == 'c' && gotext[2] == 'v') {
+		(void)sg_open(&d);
+		receiver_test(&d);
 		return 0;
 	}
 	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {

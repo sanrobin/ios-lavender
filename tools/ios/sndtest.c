@@ -4,6 +4,8 @@
  * melody of 4 s on the default output, without the audio server. "snd": the same through an
  * AudioQueue, as any program plays sound. "mic": the kernel's microphone ring records that melody
  * from the speaker; its notes must be in the recording. Only levels are logged, nothing is kept.
+ * "rcv": the melody in a session as for a call (PlayAndRecord: iOS should take the earpiece), then
+ * in a playback session (the speaker).
  */
 #include "sgpu.h"
 extern void *dlopen(const char *, int);
@@ -256,4 +258,49 @@ mic_test(struct sg_device *d)
 	snprintf(t, sizeof(t), "mtldev: mic: play %d; quarter seconds with each note: %u %u %u (up to 4, 8, 4): %s", r, heard[0], heard[1],
 	    heard[2], heard[0] >= 2 && heard[1] >= 4 && heard[2] >= 2 ? "PASS" : "FAIL");
 	sg_log(d, t);
+}
+
+/* ---- "rcv": which output iOS chooses ---- */
+extern void *objc_msgSend(void);
+extern void *sel_registerName(const char *);
+extern void *objc_getClass(const char *);
+#define MSG(t, ...) ((t(*)(void *, void *, ##__VA_ARGS__))objc_msgSend)
+
+static void
+session(struct sg_device *d, void *av, const char *category)
+{
+	char t[300], port[80] = "none";
+	void *s = MSG(void *)(objc_getClass("AVAudioSession"), sel_registerName("sharedInstance"));
+	void **c = dlsym(av, category), *e = 0, *e2 = 0;
+	if (!s || !c) {
+		sg_log(d, "mtldev: rcv: no AVAudioSession: FAIL");
+		return;
+	}
+	uint8_t a = MSG(uint8_t, void *, void **)(s, sel_registerName("setCategory:error:"), *c, &e);
+	uint8_t b = MSG(uint8_t, uint8_t, void **)(s, sel_registerName("setActive:error:"), 1, &e2);
+	void *r = MSG(void *)(s, sel_registerName("currentRoute"));
+	void *o = r ? MSG(void *)(r, sel_registerName("outputs")) : 0;
+	void *p = o ? MSG(void *)(o, sel_registerName("firstObject")) : 0;
+	void *n = p ? MSG(void *)(p, sel_registerName("portType")) : 0;
+	if (n) {
+		CFStringGetCString(n, port, sizeof(port), 0x08000100);
+	}
+	snprintf(t, sizeof(t), "mtldev: rcv: %s: category %u (error %ld), active %u (error %ld), output: %s", category, a,
+	    e ? MSG(long)(e, sel_registerName("code")) : 0, b, e2 ? MSG(long)(e2, sel_registerName("code")) : 0, port);
+	sg_log(d, t);
+}
+
+void
+receiver_test(struct sg_device *d)
+{
+	void *av = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", 2);
+	if (!av) {
+		sg_log(d, "mtldev: rcv: no AVFAudio: FAIL");
+		return;
+	}
+	session(d, av, "AVAudioSessionCategoryPlayAndRecord");
+	sound_test(d);
+	pos = calls = 0;
+	session(d, av, "AVAudioSessionCategoryPlayback");
+	sound_test(d);
 }
