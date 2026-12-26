@@ -655,6 +655,121 @@ check_pixels(struct sg_device *d, id dev, const char *what, id vf, id ff, int to
 	}
 }
 
+/* kernel 0311: the apps' user makes, changes and renames nothing in the window server's shader folder */
+extern int seteuid(uint32_t);
+extern int chmod(const char *, int);
+enum { O_RDONLY = 0, O_RDWR = 2, O_CREAT = 0x200 };
+static void
+lock_test(struct sg_device *d)
+{
+#define SHD "/private/var/sweet-shaders"
+	char t[160];
+	int f = open(SHD "/lock-test", O_CREAT | O_RDWR, 0666);         /* root may */
+	if (f >= 0) {
+		close(f);
+	}
+	chmod(SHD "/lock-test", 0666);
+	int e = seteuid(501);
+	int a = open(SHD "/lock-test2", O_CREAT | O_RDWR, 0666), b = open(SHD "/lock-test", O_RDWR), c = rename(SHD "/lock-test", SHD "/lock-test3");
+	int g = rename(SHD, "/private/var/sweet-shaders-x");
+	int r = open(SHD "/lock-test", O_RDONLY), o = open("/private/var/sweet-shaders-apps/lock-test", O_CREAT | O_RDWR, 0666);
+	seteuid(0);
+	if (g == 0) {
+		rename("/private/var/sweet-shaders-x", SHD);
+	}
+	unlink(SHD "/lock-test");
+	unlink(SHD "/lock-test2");
+	unlink(SHD "/lock-test3");
+	unlink("/private/var/sweet-shaders-apps/lock-test");
+	snprintf(t, sizeof(t), "mtldev: shader folder: root %d, user %d: new %d, write %d, rename %d, move %d; read %d, apps' %d: %s", f >= 0, e, a >= 0,
+	    b >= 0, c == 0, g == 0, r >= 0, o >= 0, f >= 0 && e == 0 && a < 0 && b < 0 && c != 0 && g != 0 && r >= 0 && o >= 0 ? "PASS" : "FAIL");
+	sg_log(d, t);
+	int all[5] = { a, b, r, o, -1 };
+	for (int i = 0; i < 4; i++) {
+		if (all[i] >= 0) {
+			close(all[i]);
+		}
+	}
+}
+
+/*
+ * A new surface with rows of an odd number of 32 bytes (SweetMetal draws into
+ * an aligned copy of it), cleared by the GPU and at once the source of a copy
+ * in the next command buffer: SpringBoard's App Library background. Boot 409:
+ * its empty pixels were read again over what the GPU had drawn.
+ */
+static void
+odd_surface_test(struct sg_device *d, id dev)
+{
+	enum { N = 512, ROW = N * 4 + 32, TIMES = 12 };
+	static const char *const k[] = { "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerElement", "IOSurfaceBytesPerRow", "IOSurfacePixelFormat" };
+	static const int val[] = { N, N, 4, ROW, 0x42475241 };
+	static uint32_t row[N];
+	int bad_s = 0, bad_t = 0, made = 0;
+	uint32_t worst = N * N;
+	char t[160];
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+	    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, N, N, 0);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(td, SEL_("setUsage:"), 5);
+	id out = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+	id q = ((id (*)(id, SEL))objc_msgSend)(dev, SEL_("newCommandQueue"));
+	for (int n = 0; n < TIMES; n++) {
+		id info = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSMutableDictionary"), SEL_("dictionary"));
+		for (int i = 0; i < 5; i++) {
+			id key = ((id (*)(id, SEL, const char *))objc_msgSend)(objc_getClass("NSString"), SEL_("stringWithUTF8String:"), k[i]);
+			id num = ((id (*)(id, SEL, int))objc_msgSend)(objc_getClass("NSNumber"), SEL_("numberWithInt:"), val[i]);
+			((void (*)(id, SEL, id, id))objc_msgSend)(info, SEL_("setObject:forKey:"), num, key);
+		}
+		void *s = IOSurfaceCreate(info);
+		id tex = s ? ((id (*)(id, SEL, id, void *, uint64_t))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:iosurface:plane:"), td, s, 0) : 0;
+		if (!tex) {
+			break;
+		}
+		made++;
+		MTLClearColor c = { n & 1, 1, 0, 1 };
+		const uint32_t want = n & 1 ? 0xffffff00u : 0xff00ff00u;
+		id rp = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+		id a = ((id (*)(id, SEL, uint64_t))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(rp, SEL_("colorAttachments")),
+		    SEL_("objectAtIndexedSubscript:"), 0);
+		((void (*)(id, SEL, id))objc_msgSend)(a, SEL_("setTexture:"), tex);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(a, SEL_("setLoadAction:"), 2);
+		((void (*)(id, SEL, MTLClearColor))objc_msgSend)(a, SEL_("setClearColor:"), c);
+		id cb = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+		((void (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL, id))objc_msgSend)(cb, SEL_("renderCommandEncoderWithDescriptor:"), rp),
+		    SEL_("endEncoding"));
+		((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
+		id cb2 = ((id (*)(id, SEL))objc_msgSend)(q, SEL_("commandBuffer"));
+		id be = ((id (*)(id, SEL))objc_msgSend)(cb2, SEL_("blitCommandEncoder"));
+		((void (*)(id, SEL, id, id))objc_msgSend)(be, SEL_("copyFromTexture:toTexture:"), tex, out);
+		((void (*)(id, SEL))objc_msgSend)(be, SEL_("endEncoding"));
+		((void (*)(id, SEL))objc_msgSend)(cb2, SEL_("commit"));
+		((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
+		((void (*)(id, SEL))objc_msgSend)(cb2, SEL_("waitUntilCompleted"));
+		uint32_t rs = 0, rt = 0;
+		IOSurfaceLock(s, 1, 0);
+		for (int y = 0; y < N; y++) {
+			const volatile uint32_t *in = (const volatile uint32_t *)((char *)IOSurfaceGetBaseAddress(s) + y * ROW);
+			MTLRegion mr = { 0, (uint64_t)y, 0, N, 1, 1 };
+			((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))objc_msgSend)(out,
+			    SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), row, N * 4, mr, 0);
+			for (int x = 0; x < N; x++) {
+				rs += in[x] == want;
+				rt += row[x] == want;
+			}
+		}
+		IOSurfaceUnlock(s, 1, 0);
+		bad_s += rs != N * N;
+		bad_t += rt != N * N;
+		worst = rs < worst ? rs : worst;
+		worst = rt < worst ? rt : worst;
+		((void (*)(id, SEL))objc_msgSend)(tex, SEL_("release"));
+		((void (*)(id, SEL))objc_msgSend)((id)s, SEL_("release"));
+	}
+	snprintf(t, sizeof(t), "mtldev: odd rows, drawn and used at once: %d made, %d + %d wrong, worst %u/%u: %s",
+	    made, bad_s, bad_t, worst, N * N, made == TIMES && !bad_s && !bad_t ? "PASS" : "FAIL");
+	sg_log(d, t);
+}
+
 /* a surface that the CPU has read (it is in its cache), drawn by the GPU, read again: is it the new picture? */
 static void
 surface_test(struct sg_device *d, id dev)
@@ -1775,7 +1890,6 @@ extern int proc_listallpids(void *, int);
 extern int proc_name(int, void *, uint32_t);
 extern int kill(int, int);
 extern int strcmp(const char *, const char *);
-extern int chmod(const char *, int);
 static void
 restart_window_server(struct sg_device *d, int how)
 {
@@ -1972,6 +2086,8 @@ main(int argc, char **argv)
 		if (want_air) {
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");
 			surface_test(&d, dev);
+			odd_surface_test(&d, dev);
+			lock_test(&d);
 			metal_blit(&d, dev);
 			metal_compiled(&d, dev);
 			metal_textures(&d, dev);

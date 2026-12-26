@@ -769,7 +769,9 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	int shared;             /* an IOSurface's memory: the handle is shared by every texture of the surface */
 	void *surface;          /* the IOSurface, held; 0 when made from an ID alone */
 	uint32_t from, seed;    /* the surface's row bytes when the GPU cannot take them: b is a copy as of that seed; else 0 */
-	volatile uint32_t written;      /* that copy was drawn into: write_back() when the command buffer is done */
+	volatile uint32_t written;      /* that copy is drawn into by a command buffer not yet committed */
+	volatile uint32_t pending;      /* committed ones that will write_back() to the surface: until then the copy is newer */
+	uint32_t loaded;                /* the surface was read once (its seed starts at 0: not a sign of that) */
 	SweetMetalTexture *parent;      /* a view: its pixels are the parent's */
 }
 @end
@@ -1021,6 +1023,8 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 	int ok;
 	id *kept;               /* what it uses, held until it is done */
 	unsigned nkept, capkept;
+	SweetMetalTexture *back[8];     /* copies of surfaces drawn into, for write_back (kept) */
+	unsigned nback;
 	SweetMetalTexture *shown;       /* tracing: the full-screen target to read back */
 	uint32_t frame;
 	uint64_t t0, t1, t2;    /* made, committed, done */
@@ -1082,36 +1086,58 @@ copy_note(SweetMetalTexture *t, const char *what, uint32_t seed)
 	    t->height, t->from ? t->from : t->pitch, (unsigned long long)(t->b.gpu + t->base), what, seed, t->seed);
 	say(m);
 }
-/* what was drawn into the copies of surfaces (see refresh) to the surfaces themselves, before anybody hears that it is done */
+/* a copy and its surface: one goes to the other at a time */
+static os_unfair_lock copy_lock;
+
+/* at commit: which copies this command buffer draws into */
 static void
-write_back(SweetMetalCommandBuffer *cb)
+note_written(SweetMetalCommandBuffer *cb)
 {
-	for (unsigned i = 0; i < cb->nkept; i++) {
+	for (unsigned i = 0; i < cb->nkept && cb->nback < 8; i++) {
 		SweetMetalTexture *t = (SweetMetalTexture *)cb->kept[i];
 		if (object_getClass((id)t) != (Class)[SweetMetalTexture class]) {
 			continue;
 		}
 		t = t->parent ? t->parent : t;
-		if (!t->from || !__sync_lock_test_and_set(&t->written, 0)) {
-			continue;
+		if (t->from && t->written) {
+			__sync_fetch_and_add(&t->pending, 1);   /* first: refresh() must see one of the two */
+			t->written = 0;
+			cb->back[cb->nback++] = t;
 		}
-		if ((!t->b.cpu && sg_buffer_map(&dev, &t->b)) || IOSurfaceLock(t->surface, 0, 0)) {
-			say("SweetMetal: a surface drawn into through a copy: not written back");
-			continue;
-		}
-		sg_buffer_read(&dev, &t->b);
-		char *out = IOSurfaceGetBaseAddress(t->surface);
-		for (uint32_t y = 0; out && y < t->height; y++) {
-			const volatile uint64_t *src = (const volatile uint64_t *)((char *)t->b.cpu + (uint64_t)y * t->pitch);
-			uint64_t *dst = (uint64_t *)(out + (uint64_t)y * t->from);
-			for (uint32_t k = 0; k < t->from / 8; k++) {
-				dst[k] = src[k];
-			}
-		}
-		IOSurfaceUnlock(t->surface, 0, 0);
-		copy_note(t, "written back", IOSurfaceGetSeed(t->surface));
-		t->seed = IOSurfaceGetSeed(t->surface);
 	}
+}
+
+/* what was drawn into the copies of surfaces (see refresh) to the surfaces themselves, before anybody hears that it is done */
+static void
+write_back(SweetMetalCommandBuffer *cb, int drawn)
+{
+	for (unsigned i = 0; i < cb->nback; i++) {
+		SweetMetalTexture *t = cb->back[i];
+		os_unfair_lock_lock(&copy_lock);
+		if (!drawn) {
+			;
+		} else if ((!t->b.cpu && sg_buffer_map(&dev, &t->b)) || IOSurfaceLock(t->surface, 0, 0)) {
+			say("SweetMetal: a surface drawn into through a copy: not written back");
+		} else {
+			sg_buffer_read(&dev, &t->b);
+			char *out = IOSurfaceGetBaseAddress(t->surface);
+			for (uint32_t y = 0; out && y < t->height; y++) {
+				const volatile uint64_t *src = (const volatile uint64_t *)((char *)t->b.cpu + (uint64_t)y * t->pitch);
+				uint64_t *dst = (uint64_t *)(out + (uint64_t)y * t->from);
+				for (uint32_t k = 0; k < t->from / 8; k++) {
+					dst[k] = src[k];
+				}
+			}
+			IOSurfaceUnlock(t->surface, 0, 0);
+			uint32_t seed = IOSurfaceGetSeed(t->surface);
+			copy_note(t, "written back", seed);
+			t->seed = seed;
+			t->loaded = 1;
+		}
+		__sync_fetch_and_sub(&t->pending, 1);
+		os_unfair_lock_unlock(&copy_lock);
+	}
+	cb->nback = 0;
 }
 
 /* on the completion queue: wait for the GPU, tell who asked */
@@ -1128,9 +1154,7 @@ finish(void *p)
 			say(t);
 		}
 		cb->t2 = sg_now_ns();
-		if (r == 0) {
-			write_back(cb);
-		}
+		write_back(cb, r == 0);
 		cb->status = r == 0 ? 4 : 5;
 		if (lenient) {
 			ws_note(r == 0);
@@ -1311,6 +1335,7 @@ make(Class c)
 		say("SweetMetal: a draw with impossible values left out of the frame");
 		cb.err = 0;
 	}
+	note_written(self);
 	int r = ok ? sg_commit(&cb) : -1;
 	refused = ok && r && !cb.err;   /* by the kernel, not by the encoder: only that speaks against the GPU (boot 391) */
 	if (lenient) {
@@ -1320,6 +1345,9 @@ make(Class c)
 		t_draws += cb.draws;
 		t_dwords += cb.n;
 		t_bos += cb.nbos;
+	}
+	if (r) {
+		write_back(self, 0);
 	}
 	status = r == 0 ? 2 : 5;
 	if (r) {
@@ -1470,8 +1498,12 @@ make(Class c)
 static void
 refresh(SweetMetalTexture *t)
 {
+	os_unfair_lock_lock(&copy_lock);
 	uint32_t seed = IOSurfaceGetSeed(t->surface);
-	if ((t->seed == seed && t->seed) || (!t->b.cpu && sg_buffer_map(&dev, &t->b)) || IOSurfaceLock(t->surface, 1, 0)) {
+	/* with a drawing on its way back to the surface, what the surface has is the older picture */
+	if ((t->loaded && (t->seed == seed || t->written || t->pending)) || (!t->b.cpu && sg_buffer_map(&dev, &t->b)) ||
+	    IOSurfaceLock(t->surface, 1, 0)) {
+		os_unfair_lock_unlock(&copy_lock);
 		return;
 	}
 	const char *in = IOSurfaceGetBaseAddress(t->surface);
@@ -1483,9 +1515,11 @@ refresh(SweetMetalTexture *t)
 		}
 	}
 	IOSurfaceUnlock(t->surface, 1, 0);
-	copy_note(t, "read again", seed);
+	copy_note(t, "read", seed);
 	t->seed = seed;
+	t->loaded = 1;
 	t->dirty = 1;
+	os_unfair_lock_unlock(&copy_lock);
 }
 
 /* its pixels need the cache cleaned at commit only if the CPU has written them (an IOSurface: the kernel knows) */
