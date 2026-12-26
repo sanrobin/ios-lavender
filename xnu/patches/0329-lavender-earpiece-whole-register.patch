@@ -1,0 +1,100 @@
+lavender: earpiece: whole values for the amplifier's register, more log
+
+The tone was heard, but not every time; the register read 0xc1 after the first
+run instead of 0xd2.
+
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -3941,6 +3941,7 @@
+ 	{ 0xf1c0, 0xff, 0xa2 }, { 0xf183, 0xff, 0xa8 }, { 0xf185, 0xff, 0xa4 }, { 0xf1a1, 0xff, 0x10 },
+ 	{ 0xf1c2, 0xff, 0x18 }, { 0xf194, 0xff, 0xfa }, { 0xf191, 0xff, 0x12 }, { 0xf192, 0xff, 0xff },
+ 	{ 0xf193, 0x06, 0x06 },                         /* gain +1.5 dB */
++	{ 0xf19e, 0xff, 0x12 },                         /* 0329: whole values here: it read 0xc1 where 0xd2 was expected */
+ 	{ 0xf052, 0x03, 0x02 },                         /* RDAC2 from RX1 */
+ };
+ static const struct ear_reg ear_supply[] = {
+@@ -3956,7 +3957,7 @@
+ 	{ 0xf19d, 0x02, 0x02 }, { 0xf04a, 0x02, 0x02 }, { 0xf049, 0x01, 0x01 },
+ 	{ 0xf19b, 0x08, 0x08 }, { 0xf19d, 0x08, 0x08 },
+ 	{ 0xf19b, 0x02, 0x00 }, { 0xf19d, 0x02, 0x00 },
+-	{ 0xf19e, 0x80, 0x80 }, { 0xf193, 0x08, 0x00 }, { 0xf19a, 0x04, 0x04 }, { 0xf19c, 0x04, 0x04 },
++	{ 0xf19e, 0xff, 0x92 }, { 0xf193, 0x08, 0x00 }, { 0xf19a, 0x04, 0x04 }, { 0xf19c, 0x04, 0x04 },
+ };
+ static const struct ear_reg ear_down[] = {              /* the amplifier is off already */
+ 	{ 0xf193, 0x08, 0x08 },
+@@ -3966,7 +3967,7 @@
+ };
+ static const struct ear_reg ear_down2[] = {
+ 	{ 0xf04a, 0x80, 0x00 }, { 0xf1c2, 0x20, 0x00 }, { 0xf04a, 0x20, 0x00 },
+-	{ 0xf19e, 0x80, 0x00 },
++	{ 0xf19e, 0xff, 0x12 },
+ 	{ 0xf193, 0x01, 0x00 }, { 0xf193, 0x80, 0x00 },
+ };
+ 
+@@ -3976,6 +3977,26 @@
+ 	ear.status = e != 0;
+ 	ear.wait = sa_in_ms(ms);
+ 	ear.rsp = true;
++}
++
++/* 0329: every register of the path, to compare a run that is heard with one that is not */
++static void
++ear_dump(const char *when)
++{
++	static const uint16_t r[16] = { 0xf193, 0xf197, 0xf19a, 0xf19b, 0xf19c, 0xf19d, 0xf19e, 0xf1a0, 0xf1a1, 0xf180, 0xf1c2, 0xf1c3,
++		                        0xf048, 0xf049, 0xf04a, 0xf052 };
++	uint8_t v[16] = { 0 };
++	int e = 0;
++	for (unsigned i = 0; i < 16; i++) {
++		e |= lavender_codec_read(r[i], &v[i]);
++	}
++	printf("SWEET EAR: %s: 93 %02x 97 %02x 9a %02x 9b %02x 9c %02x 9d %02x 9e %02x a0 %02x a1 %02x 80 %02x c2 %02x c3 %02x; 48 %02x 49 %02x 4a %02x 52 %02x (%d)\n",
++	    when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], e);
++	if (mic_dig && mic.mclk) {
++		printf("SWEET EAR: %s: digital 0c %x 20 %x 24 %x 28 %x 50 %x 54 %x 5c %x a4 %x 180 %x\n", when, mic_dig[0x0c / 4],
++		    mic_dig[0x20 / 4], mic_dig[0x24 / 4], mic_dig[0x28 / 4], mic_dig[0x50 / 4], mic_dig[0x54 / 4], mic_dig[0x5c / 4],
++		    mic_dig[0xa4 / 4], mic_dig[0x180 / 4]);
++	}
+ }
+ 
+ static void
+@@ -4023,33 +4044,30 @@
+ 		ear_done(e, 20);
+ 		break;
+ 	case 8:
+-		ear_done(lavender_codec_bits(0xf19e, 0x40, 0x40), 8);
++		ear_done(lavender_codec_bits(0xf19e, 0xff, 0xd2), 8);
+ 		break;
+ 	case 9: {                                       /* AFE_PORTS_CMD_DTMF_CTL, as in 0315: 2 s, 1336 + 770 Hz */
+ 		uint32_t d[5] = { 2000, 0, 1336 | (770u << 16), 0x1000 | (1u << 16), EAR_PORT };
+ 		mic_dig_bits(0x54, 1, 0);
+-		printf("SWEET EAR: tone: 2 s\n");
++		ear_dump("tone");
+ 		apr_send_svc(APR_SVC_AFE, 0x00010102u, token, d, sizeof(d));
+ 		ear.wait = sa_in_ms(2100);
+ 		break;
+ 	}
+ 	case EAR_OFF: {
+-		uint8_t v[6] = { 0 };
+-		static const uint16_t r[6] = { 0xf193, 0xf19b, 0xf19e, 0xf1a1, 0xf180, 0xf04a };
++		if (ear.analog) {
++			ear_dump("after the tone");
++		}
+ 		if (mic_dig && mic.mclk) {
+ 			mic_dig_bits(0x54, 1, 1);
+ 		}
+-		for (unsigned i = 0; i < 6 && ear.analog; i++) {
+-			(void)lavender_codec_read(r[i], &v[i]);
+-		}
+-		printf("SWEET EAR: bias %02x dac %02x ear %02x ear status %02x pump %02x clocks %02x\n", v[0], v[1], v[2], v[3], v[4], v[5]);
+ 		ear_done(0, 20);
+ 		break;
+ 	}
+ 	case 11:
+ 		if (ear.analog) {
+ 			e = lavender_codec_bits(0xf19a, 0x04, 0) | lavender_codec_bits(0xf19c, 0x04, 0);
+-			e |= lavender_codec_bits(0xf19e, 0x40, 0);
++			e |= lavender_codec_bits(0xf19e, 0xff, 0x92);
+ 			delay(7000);
+ 			e |= EAR_REGS(ear_down);
+ 			delay(1000);
