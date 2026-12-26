@@ -1,0 +1,27 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0313: rows of 64 for the full-screen pictures of SpringBoard
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -584,9 +584,19 @@
+ 	 * 0309: off (sweetsurfwiden=1: on). Maps computes its rows itself (1952)
+ 	 * and writes them so whatever the surface says: pictures came out slanted.
+ 	 * SweetMetal samples such surfaces from an aligned copy instead.
++	 * 0313: on for SpringBoard's full-screen pictures (2, the default). They
++	 * are CoreMaterial's (MTIOSurfaceCreate, the App Library's background):
++	 * its row length comes from a CoreGraphics function that rounds to 32
++	 * whatever the GPU says, and only the window server's GPU draws into
++	 * them, with the rows of the surface.
+ 	 */
+-	uint32_t widen = 0;
++	uint32_t widen = 2;
+ 	(void)PE_parse_boot_argn("sweetsurfwiden", &widen, sizeof(widen));
++	if (widen == 2) {
++		char who[32];
++		proc_selfname(who, sizeof(who));
++		widen = s->height >= 1000 && strncmp(who, "SpringBoard", sizeof(who)) == 0;
++	}
+ 	uint64_t tight = (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement;
+ 	if (widen != 0 && s->bytesPerElement == 4 && s->elementWidth == 1 && (s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) != 0 &&
+ 	    s->bytesPerRow == ((tight + 31) & ~31ull) &&
