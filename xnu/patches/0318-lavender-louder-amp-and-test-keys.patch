@@ -1,0 +1,77 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0318: louder amplifier levels, key presses from the PC
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2669,8 +2669,27 @@
+ /*
+  * 0315: MAX98937 as lavender's driver sets it up (max98937_reg_channel_map[0] = mono from both
+  * channels, then max98937_reg_common_map), I2S slave, 16 bit, 48 kHz, 32 bit clocks a frame;
+- * but quieter: digital volume 0x20 (-8 dB, Android 0x38) and speaker gain 1 (Android 5).
++ * but quieter: Android's full level (volume 0x38 = -2 dB, speaker gain 5) counts on Maxim's
++ * speaker protection in the ADSP (DSM: cone travel, coil heat), which does not run here.
++ * 0318: levels of 3 dB; the highest one here is 6 dB below Android's.
+  */
++static const uint8_t amp_levels[][2] = {        /* 0x36: 0.25 dB steps from -16 dB; 0x3b: 3 dB steps, both nibbles */
++	{ 0x20, 0x11 }, { 0x2c, 0x11 }, { 0x38, 0x11 }, { 0x38, 0x22 }, { 0x38, 0x33 },
++};
++#define AMP_LEVELS (sizeof(amp_levels) / sizeof(amp_levels[0]))
++static volatile unsigned amp_level = AMP_LEVELS - 1;    /* wanted ("amp N") */
++static unsigned amp_level_set;                          /* in the amp; only the link thread talks to it */
++
++static void
++amp_apply_level(void)
++{
++	unsigned l = amp_level;
++	int e = amp_write(0x36, amp_levels[l][0]);
++	e |= amp_write(0x3b, amp_levels[l][1]);
++	amp_level_set = l;
++	printf("SWEET AMP: level %u: %d\n", l, e);
++}
++
+ static void
+ amp_init(void)
+ {
+@@ -2698,6 +2717,7 @@
+ 	bad += amp_update(0x25, 0x0f, 0x02) != 0;     /* 32 bit clocks a frame */
+ 	bad += amp_update(0x26, 0x0f, 0x08) != 0;     /* 48 kHz */
+ 	bad += amp_update(0x27, 0xff, 0x88) != 0;     /* speaker and IV ADC 48 kHz */
++	amp_apply_level();
+ 	uint8_t vol = 0xff, gain = 0xff;
+ 	(void)amp_read(0x36, &vol);
+ 	(void)amp_read(0x3b, &gain);
+@@ -3230,6 +3250,9 @@
+ 	}
+ 	if (sa.step == SA_PLAY) {
+ 		sa_pump();
++		if (amp_level != amp_level_set) {
++			amp_apply_level();
++		}
+ 		if (sa.want) {
+ 			sa.idle = 0;
+ 			return;
+@@ -3684,7 +3707,22 @@
+ 		sweet_gpu_cmd(c, out, n);
+ 		return;
+ 	}
+-	if (strcmp(c, "setup") == 0) {
++	if (strncmp(c, "amp ", 4) == 0) {               /* 0318: loudness, 0 to 4, 3 dB apart */
++		if (c[4] >= '0' && c[4] < (char)('0' + AMP_LEVELS) && c[5] == 0) {
++			amp_level = (unsigned)(c[4] - '0');
++		}
++		snprintf(out, n, "level %u of %u", amp_level, (unsigned)AMP_LEVELS - 1);
++	} else if (strncmp(c, "key ", 4) == 0) {        /* 0318: press a button: 0 power, 1 volume up, 2 down */
++		extern void sweet_hid_key(int key, int down);
++		if (c[4] < '0' || c[4] > '2' || c[5] != 0) {
++			snprintf(out, n, "key 0, 1 or 2");
++			return;
++		}
++		sweet_hid_key(c[4] - '0', 1);
++		ud_sleep_ms(100);
++		sweet_hid_key(c[4] - '0', 0);
++		snprintf(out, n, "pressed");
++	} else if (strcmp(c, "setup") == 0) {
+ 		int e = adsp_setup();
+ 		snprintf(out, n, "setup %s: mdt pa 0x%llx, region va 0x%lx", e ? "FAILED" : "ok",
+ 		    adsp.mdt_pa, (unsigned long)adsp.va);
