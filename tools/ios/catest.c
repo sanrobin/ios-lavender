@@ -189,6 +189,100 @@ ls_register_posters(struct sg_device *d)
 	}
 }
 
+/* Go file "lsq": which extensions LaunchServices knows. */
+void
+ls_query(struct sg_device *d)
+{
+	static const char *const ids[] = { "com.apple.mobileslideshow.photospicker", "com.apple.mobileslideshow.photo-picker",
+		"com.apple.mobileslideshow.PhotosReliveWidget", "com.apple.PhotosUIPrivate.PhotosPosterProvider",
+		"com.apple.WallpaperKit.CollectionsPoster", "com.apple.UIKit.ColorPicker", "com.apple.CloudDocsUI.DocumentPicker" };
+	char t[300];
+	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", 2);
+	for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+		id s = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), ids[i]);
+		id p = M(id, id)(objc_getClass("LSPlugInKitProxy"), S("pluginKitProxyForIdentifier:"), s);
+		id u = p ? M(id)(p, S("bundleURL")) : 0;
+		id w = u ? M(id)(u, S("path")) : 0;
+		snprintf(t, sizeof(t), "lsq: %s: %s %s", ids[i], p ? "known" : "NOT known", w ? M(const char *)(w, S("UTF8String")) : "");
+		sg_log(d, t);
+	}
+}
+
+/*
+ * Go file "lsr": registers what /private/var/sweet-ls.txt names, one a line:
+ * "f PATH" a framework with its extensions. (-registerPlugin: is not for
+ * this: it never returned on lavender.)
+ */
+extern long read(int, void *, unsigned long);
+void
+ls_register_list(struct sg_device *d)
+{
+	static char b[8192];
+	static struct sg_device *log;
+	char t[400];
+	int f = open("/private/var/sweet-ls.txt", 0);
+	long n = f < 0 ? 0 : read(f, b, sizeof(b) - 1);
+	log = d;
+	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", 2);
+	id ws = M(id)(objc_getClass("LSApplicationWorkspace"), S("defaultWorkspace"));
+	for (long i = 0; i < n;) {
+		char *l = b + i;
+		while (i < n && b[i] != '\n' && b[i] != '\r') {
+			i++;
+		}
+		b[i++] = 0;
+		if (l[0] != 'f' || l[1] != ' ') {
+			continue;
+		}
+		id s = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), l + 2);
+		id u = M(id, id, int)(objc_getClass("NSURL"), S("fileURLWithPath:isDirectory:"), s, 1);
+		ls_done = ls_ok = 0;
+		{
+			M(void, id, void (^)(int, id))(ws, S("rebuildDatabaseContentForFrameworkAtURL:completionHandler:"), u, ^(int ok, id e) {
+				if (!ok && e) {
+					char m[300];
+					snprintf(m, sizeof(m), "lsr: %s", M(const char *)(M(id)(e, S("description")), S("UTF8String")));
+					sg_log(log, m);
+				}
+				ls_ok = ok;
+				ls_done = 1;
+			});
+			for (int k = 0; k < 100 && !ls_done; k++) {
+				usleep(100000);
+			}
+		}
+		snprintf(t, sizeof(t), "lsr: %s: %s", !ls_done ? "no answer" : ls_ok ? "registered" : "FAILED", l + 2);
+		sg_log(d, t);
+	}
+}
+
+static unsigned long
+ls_count(id ws, const char *what)
+{
+	id a = M(id)(ws, S(what));
+	return a ? M(unsigned long)(a, S("count")) : 0;
+}
+
+/*
+ * Go file "lsR": LaunchServices reads all system apps again, with their
+ * extensions. The list on the card is from before kernel 0227, when the
+ * extension point cache (/System/Library/xpc/extensions.plist) could not be
+ * checked and every extension of an app was left out.
+ */
+void
+ls_rebuild(struct sg_device *d)
+{
+	char t[200];
+	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", 2);
+	id ws = M(id)(objc_getClass("LSApplicationWorkspace"), S("defaultWorkspace"));
+	snprintf(t, sizeof(t), "lsR: before: %lu apps, %lu extensions", ls_count(ws, "allInstalledApplications"), ls_count(ws, "installedPlugins"));
+	sg_log(d, t);
+	int ok = M(signed char, int, int, int)(ws, S("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:"), 1, 0, 0);
+	snprintf(t, sizeof(t), "lsR: %s; now %lu apps, %lu extensions", ok ? "rebuilt" : "FAILED", ls_count(ws, "allInstalledApplications"),
+	    ls_count(ws, "installedPlugins"));
+	sg_log(d, t);
+}
+
 void
 ca_test(struct sg_device *d, id dev)
 {

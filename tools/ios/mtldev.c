@@ -66,6 +66,9 @@ extern int execv(const char *, char *const *);
 extern int posix_spawn(int *, const char *, const void *, const void *, char *const *, char *const *);
 extern int waitpid(int, int *, int);
 extern void ls_register_posters(struct sg_device *);
+extern void ls_query(struct sg_device *);
+extern void ls_rebuild(struct sg_device *);
+extern void ls_register_list(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
 extern void sound_test(struct sg_device *), hal_test(struct sg_device *), mic_test(struct sg_device *);          /* sndtest.c */
 
@@ -2039,7 +2042,17 @@ run_child(struct sg_device *d, char *text)
 	char *const av[] = { "sweet-gputest", "run", text, 0 };
 	static char *const env[] = { 0 };
 	int r = posix_spawn(&pid, SELF, 0, 0, av, env);
-	if (r == 0) {
+	if (r == 0 && text[0] == 'l' && text[1] == 's') {
+		/* a LaunchServices call may never return: our own child is stopped after 4 minutes */
+		int k = 0;
+		while (waitpid(pid, &st, 1 /* WNOHANG */) == 0) {
+			if (++k == 2400) {
+				sg_log(d, "mtldev: no end after 4 minutes: stopped");
+				kill(pid, 9);
+			}
+			usleep(100000);
+		}
+	} else if (r == 0) {
 		waitpid(pid, &st, 0);
 	}
 	snprintf(t, sizeof(t), "mtldev: run over: spawn %d, status %#x", r, st);
@@ -2164,6 +2177,23 @@ main(int argc, char **argv)
 	if (gotext[0] == 's' && gotext[1] == 'n' && gotext[2] == 'd') {
 		(void)sg_open(&d);
 		sound_test(&d);
+		return 0;
+	}
+	if (gotext[0] == 'l' && gotext[1] == 's' && gotext[2] == 'r') {
+		(void)sg_open(&d);
+		ls_register_list(&d);
+		ls_query(&d);
+		return 0;
+	}
+	if (gotext[0] == 'l' && gotext[1] == 's' && gotext[2] == 'R') {
+		(void)sg_open(&d);
+		ls_rebuild(&d);
+		ls_query(&d);
+		return 0;
+	}
+	if (gotext[0] == 'l' && gotext[1] == 's' && gotext[2] == 'q') {
+		(void)sg_open(&d);
+		ls_query(&d);
 		return 0;
 	}
 	if (gotext[0] == 'l' && gotext[1] == 's') {
