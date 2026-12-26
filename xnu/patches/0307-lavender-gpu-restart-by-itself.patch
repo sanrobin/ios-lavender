@@ -1,0 +1,259 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0307: programs confined, a stopped GPU restarted
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1644,6 +1644,11 @@
+  */
+ #define SUB_FENCE_OFF   0x100u
+ static uint32_t sub_seq;
++struct sweet_gpu_as;
++static struct sweet_gpu_as *sub_owner[256];     /* 0307: whose submission fence N (low 8 bits) is; NULL: not confined */
++static uint32_t bad_fence;                      /* 0307: the submission that stopped the GPU last */
++static int rescue_locked(void);
++static int gpu_rescue(void);
+ 
+ static int
+ ring_room(uint32_t need)
+@@ -1682,7 +1687,7 @@
+ 	if (n == 0 || n > 32) {
+ 		return EINVAL;
+ 	}
+-	if (ring_room(n * 4 + 16)) {
++	if (ring_room(n * 4 + 16) && (rescue_locked() || ring_room(n * 4 + 16))) {
+ 		gpu_hung = 1;
+ 		gpu_present_on = 0;
+ 		printf("SWEET GPU: submit: the ring did not drain (rptr %u wptr %u status %08x), GPU marked hung\n",
+@@ -1694,6 +1699,7 @@
+ 		ring_put((uint32_t)ib[i]); ring_put((uint32_t)(ib[i] >> 32)); ring_put(dwords[i]);
+ 	}
+ 	uint32_t f = ++sub_seq;
++	sub_owner[f & 255] = NULL;
+ 	ev(29, g.res_pa + 64, 1);               /* PC_CCU_FLUSH_COLOR_TS */
+ 	pkt7(0x46, 4);                          /* CP_EVENT_WRITE CACHE_FLUSH_TS: the fence */
+ 	ring_put(4);
+@@ -1737,6 +1743,7 @@
+ #define AS_RO           ((1ull << 10) | (3ull << 6) | 3ull)     /* AF, read-only, page */
+ struct sweet_gpu_as {
+ 	uint32_t    ntables, npages, seq;
++	uint32_t    bad;                        /* 0307: stopped the GPU: gets no more work done */
+ 	uint64_t    pa[AS_TABLES];              /* [0]: level 1 */
+ 	vm_offset_t va[AS_TABLES];
+ 	vm_offset_t page[AS_TABLES];            /* what the tables were cut from */
+@@ -1752,10 +1759,15 @@
+  * ("gpu confine 1" or boot-arg sweetgpuconfine=1); without it only root and
+  * the window server may open the GPU, on physical addresses as up to 0301.
+  */
+-static uint32_t as_prot_cntl = 7;               /* 0305: Linux's value; "gpu protcntl N" */
++/*
++ * 0307: 5, not Linux's 7: with bit 1 the CP stops at a forbidden register
++ * access, without it the access is only dropped (boot 402: SCTLR written by a
++ * program, also after CP_SET_PROTECTED_MODE 0 in its commands: no effect).
++ */
++static uint32_t as_prot_cntl = 5;
+ static int as_step;                             /* 1: idle, 2: bank 0, 3: register protection */
+ extern int sweet_gpu_confine;                   /* also SweetGPU.cpp */
+-int sweet_gpu_confine;
++int sweet_gpu_confine = 1;                      /* 0307: on; "gpu confine 0" or sweetgpuconfine=0 */
+ 
+ static int
+ as_page(vm_offset_t *va)
+@@ -1992,7 +2004,9 @@
+ 		e = EIO;
+ 	} else if (n > 32) {
+ 		e = EINVAL;
+-	} else if (ring_room(n * 4 + 200)) {
++	} else if (as->bad) {
++		e = EIO;
++	} else if (ring_room(n * 4 + 200) && (rescue_locked() || ring_room(n * 4 + 200))) {
+ 		gpu_hung = 1;
+ 		gpu_present_on = 0;
+ 		printf("SWEET GPU: confined work: the ring did not drain (rptr %u wptr %u status %08x), GPU marked hung\n",
+@@ -2050,6 +2064,7 @@
+ 	as_barrier();
+ 	ev(31, 0, 0);
+ 	uint32_t f = ++sub_seq;
++	sub_owner[f & 255] = as;
+ 	for (uint32_t i = 0; i < 3; i++) {
+ 		uint64_t to = g.res_pa + 0x180 + 4 * i;
+ 		pkt7(62, 3);                    /* CP_REG_TO_MEM */
+@@ -2088,7 +2103,7 @@
+ 	uint32_t rp0 = gr(0x806);
+ 	for (uint32_t spin = 0;; spin++) {
+ 		if ((int32_t)(sweet_gpu_fence_done() - f) >= 0) {
+-			return 0;
++			return bad_fence != 0 && f == bad_fence ? EIO : 0;
+ 		}
+ 		if (gpu_hung) {
+ 			return EIO;
+@@ -2096,11 +2111,14 @@
+ 		uint64_t us = us_since(t0);
+ 		if (us >= timeout_us) {
+ 			if (us >= 2000000 && gr(0x806) == rp0) {
+-				gpu_hung = 1;
+-				gpu_present_on = 0;
+-				printf("SWEET GPU: fence %u not done after %llu ms, rptr stuck at %u (status %08x): GPU marked hung\n",
++				printf("SWEET GPU: fence %u not done after %llu ms, rptr stuck at %u (status %08x)\n",
+ 				    f, us / 1000, rp0, gr(0x4f5));
+-				return EIO;
++				if (gpu_rescue()) {
++					return EIO;
++				}
++				if ((int32_t)(sweet_gpu_fence_done() - f) >= 0) {
++					return bad_fence != 0 && f == bad_fence ? EIO : 0;
++				}
+ 			}
+ 			return ETIMEDOUT;
+ 		}
+@@ -2474,8 +2492,11 @@
+ {
+ 	uint64_t t0 = mach_absolute_time();
+ 	while (((g.wptr - gr(0x806)) & 1023) > 600) {
+-		if (gpu_hung || us_since(t0) > 2000000) {
++		if (gpu_hung) {
+ 			return -1;
++		}
++		if (us_since(t0) > 2000000) {
++			return rescue_locked() || ((g.wptr - gr(0x806)) & 1023) > 600 ? -1 : 0;
+ 		}
+ 		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		IOSleep(1);
+@@ -2496,8 +2517,12 @@
+ {
+ 	uint64_t t0 = mach_absolute_time();
+ 	for (uint32_t spin = 0; present_fence() != fence; spin++) {
+-		if (gpu_hung || us_since(t0) > 2000000) {
++		if (gpu_hung) {
+ 			return present_fence() == fence;
++		}
++		if (us_since(t0) > 2000000) {
++			/* 0307: after a restart this copy is lost: the next one is on its way */
++			return gpu_rescue() == 0 || present_fence() == fence;
+ 		}
+ 		if (spin < 30) {
+ 			IODelay(10);
+@@ -2962,6 +2987,10 @@
+ 		return -1;
+ 	}
+ 	/* what was in the ring is lost: its waiters may go on */
++	bad_fence = sweet_gpu_fence_done() != sub_seq ? sweet_gpu_fence_done() + 1 : 0;
++	if (bad_fence != 0 && sub_owner[bad_fence & 255] != NULL) {
++		sub_owner[bad_fence & 255]->bad = 1;    /* not freed: its submission was not done until the next line */
++	}
+ 	((volatile uint32_t *)(g.res + SUB_FENCE_OFF))[0] = sub_seq;
+ 	flush_dcache64((addr64_t)(g.res_pa + SUB_FENCE_OFF), 64, TRUE);
+ 	gw(0xb79, 0x1234abcdu);
+@@ -2986,6 +3015,52 @@
+ 		printf("SWEET GPU: %s\n", level == 0 ? out : "recover: power cycle");
+ 		(void)recover_try(2, out, n);
+ 	}
++}
++
++/*
++ * 0307: somebody waited 2 s in vain. Is the GPU stopped, it is restarted with
++ * a power cycle and everything queued counts as done, but the submission it
++ * stopped at: that one's owner gets an error, and no more GPU in this
++ * opening. sweet_gpu_mtx held, so that nobody submits. 0: the GPU runs.
++ */
++#define RESCUES_MAX     30
++static uint32_t rescues;
++
++static int
++rescue_locked(void)
++{
++	char t[240];
++	uint32_t rp = gr(0x806), done = sweet_gpu_fence_done();
++	if (gpu_hung || gpu_off || !gpu_users_ok) {
++		return EIO;
++	}
++	for (int i = 0; i < 50; i++) {
++		if (gr(0x806) != rp || sweet_gpu_fence_done() != done ||
++		    (rp == (g.wptr & 1023) && (gr(0x4f5) & ~1u) == 0)) {
++			return 0;               /* it moves, or has nothing to do: somebody else restarted it */
++		}
++		IOSleep(2);
++	}
++	uint32_t bad = done != sub_seq ? done + 1 : 0;
++	struct sweet_gpu_as *as = bad ? sub_owner[bad & 255] : NULL;
++	printf("SWEET GPU: stopped at submission %u%s (last %u, rptr %u wptr %u status %08x): restart %u\n",
++	    bad, as ? " of a confined program" : "", sub_seq, rp, g.wptr & 1023, gr(0x4f5), rescues + 1);
++	if (++rescues > RESCUES_MAX || recover_try(2, t, sizeof(t))) {
++		gpu_hung = 1;
++		gpu_present_on = 0;
++		printf("SWEET GPU: no restart (%u so far): GPU marked hung\n", rescues);
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++gpu_rescue(void)
++{
++	lck_mtx_lock(&sweet_gpu_mtx);
++	int e = rescue_locked();
++	lck_mtx_unlock(&sweet_gpu_mtx);
++	return e;
+ }
+ 
+ /*
+@@ -3070,8 +3145,8 @@
+ 	printf("SWEET GPU: command \"%s\"\n", c);
+ 	if (strcmp(c, "gpu as") == 0 && g.started) {            /* 0302 */
+ 		as_report();
+-		snprintf(out, n, "as: confine %d step %d faults %u, last confined %u, protect status %08x int %08x",
+-		    sweet_gpu_confine, as_step, as_faults, ((volatile uint32_t *)(g.res + 0x180))[3], gr(0xb1c), gr(0xb1a));
++		snprintf(out, n, "as: restarts %u confine %d step %d faults %u, last confined %u, protect status %08x int %08x",
++		    rescues, sweet_gpu_confine, as_step, as_faults, ((volatile uint32_t *)(g.res + 0x180))[3], gr(0xb1c), gr(0xb1a));
+ 		return;
+ 	}
+ 	if (strncmp(c, "gpu as ", 7) == 0 && c[7] >= '1' && c[7] <= '6' && g.started && !gpu_hung) {   /* 0303 */
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -190,11 +190,11 @@
+ 	 * 0302: only the window server works on physical addresses. Everyone else
+ 	 * is confined to its own buffers; programs that are not root only with
+ 	 * boot-arg sweetgpuapps=1 (they can still keep the GPU busy for ever).
+-	 * Without confinement (0303: the default for now) root only, on
++	 * Without confinement root only, on
+ 	 * physical addresses.
+ 	 */
+ 	bool window = hg_window_server(fName);
+-	int apps = 0, confine = sweet_gpu_confine;      /* 0303: off unless asked for */
++	int apps = 0, confine = sweet_gpu_confine;      /* 0307: on */
+ 	(void)PE_parse_boot_argn("sweetgpuapps", &apps, sizeof(apps));
+ 	(void)PE_parse_boot_argn("sweetgpuconfine", &confine, sizeof(confine));
+ 	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+@@ -239,6 +239,13 @@
+ 	}
+ 	int64_t left = t.seconds * 1000000000ll + t.nanoseconds - hg_now_ns();
+ 	return hg_err(sweet_gpu_wait(fence, left > 0 ? (uint64_t)left / 1000 : 0));
++}
++
++/* 0307: may the GPU still work on submission F? Not after a restart, though the wait then gives an error */
++static bool
++hg_busy(uint32_t f)
++{
++	return f != 0 && sweet_gpu_wait(f, 2500000) != 0 && (int32_t)(sweet_gpu_fence_done() - f) < 0;
+ }
+ 
+ IOReturn
+@@ -308,7 +315,7 @@
+ 	b->md = NULL;
+ 	b->surface = 0;
+ 	IOLockUnlock(fLock);
+-	if (f != 0 && sweet_gpu_wait(f, 2000000) != 0) {
++	if (hg_busy(f)) {
+ 		/* the GPU may still write it: keep the memory rather than hand it back */
+ 		IOLog("SWEET HGPU: %s closes a buffer of a submission still running (fence %u): kept\n", fName, f);
+ 		return kIOReturnSuccess;
+@@ -622,7 +629,7 @@
+ 		fLock = NULL;
+ 	}
+ 	if (fSpace != NULL) {
+-		if (fLast == 0 || sweet_gpu_wait(fLast, 2000000) == 0) {
++		if (!hg_busy(fLast)) {
+ 			sweet_gpu_as_free(fSpace);
+ 		} else {
+ 			IOLog("SWEET HGPU: %s: its tables are kept, the GPU may still use them\n", fName);
