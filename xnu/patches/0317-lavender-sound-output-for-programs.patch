@@ -1,0 +1,1072 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0317: sound output for programs, ADSP started from the card
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -23,6 +23,9 @@
+ #include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/locks.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/fcntl.h>
+ #include <sys/kpi_mbuf.h>
+ #include <sys/kpi_socket.h>
+ #include <sys/sockio.h>
+@@ -1359,8 +1362,7 @@
+ #define AFE_PARAM_ID_CLOCK_SET  0x00010290u
+ #define AFE_PORT_PRI_MI2S_RX    0x1000
+ #define AFE_CLK_PRI_MI2S_IBIT   0x100
+-static unsigned afe_step, afe_wait;
+-static bool afe_rsp, afe_go;
++static volatile bool afe_go;    /* the audio services are there */
+ /*
+  * 0182: boot 66: amp found (MAX98937 rev 0x43), but the ADSP took all 6 AFE packets
+  * (RX_DONE_W_REUSE) without any response. q6core: GET_STATE 1 = AVS up, 5 = all modules
+@@ -1457,24 +1459,13 @@
+ static void qr_ctrl(uint32_t cmd, const uint32_t *w4);
+ static uint32_t apr_last_state;
+ static unsigned apr_vers_t, apr_poll_n;
+-static void afe_tick(void);
+-static uint32_t afe_status[8];
+-/*
+- * 0316: sound from memory: an ASM stream (48 kHz, 16 bit, stereo) from a ring of SND_N buffers,
+- * through one ADM device (COPP) to the AFE port. Opcodes and payloads as Linux q6asm.c, q6adm.c.
+- * The ADSP reads memory as stream ID 1 of the LPASS SMMU (iommus = <&lpass_smmu 1>); addresses
+- * carry the stream ID in bits 32 up.
+- */
+-#define SND_N           16u
+-#define SND_SZ          4096u           /* 1024 frames, 21.3 ms */
+-#define SND_TOTAL       188u            /* buffers of the test melody: 4 s */
+-static unsigned snd_step, snd_wait, snd_sent, snd_done, snd_bad;
+-static bool snd_rsp, snd_quiet;
+-static uint32_t snd_status, snd_handle, snd_copp;
+-static vm_offset_t snd_va;
+-static uint64_t snd_pa;
+-static void snd_tick(void);
+-static void snd_write(unsigned i);
++static void sa_tick(void);
++static bool snd_quiet;          /* no line per packet while playing */
++static void sa_answer(uint32_t token, uint32_t status);
++static void sa_write_done(uint32_t token, uint32_t status);
++static void sa_handle(uint32_t token, uint32_t handle);
++static void sa_copp(uint32_t token, uint32_t status, uint32_t copp);
++static unsigned sa_ms(unsigned t);
+ 
+ static vm_offset_t adsp_hwlock, adsp_apcs;
+ static volatile uint32_t *gl_desc;
+@@ -1925,8 +1916,13 @@
+ 	} else {
+ 		gl_desc = NULL;
+ 	}
+-	for (unsigned t = 0; t <= 6000; t++) {          /* 60 s, 10 ms steps */
+-		uint32_t sig = sm_items(p, psize, cl, items, sizeof(items), &off, SMP2P_IN_ADSP);
++	for (unsigned t = 0; ; t++) {                   /* 0317: for ever */
++		bool look = t <= 6000 || (t % 100) == 0;        /* 0317: not at every step for ever */
++		uint32_t sig = last;
++		off = 0;
++		if (look) {
++			sig = sm_items(p, psize, cl, items, sizeof(items), &off, SMP2P_IN_ADSP);
++		}
+ 		if (sig != last) {
+ 			printf("SWEET ADSP: t=%u ms items:%s\n", t * 10, items);
+ 			last = sig;
+@@ -1982,12 +1978,10 @@
+ 			apr_send(AVCS_GET_STATE, 3000 + apr_poll_n, NULL, 0);
+ 		}
+ 		if (apr_vers && !afe_go && (apr_last_state == 5 || t - apr_vers_t >= 300)) {
+-			static const uint8_t svcs[3] = { APR_SVC_AFE, 7, 8 };
+-			printf("SWEET AFE: t=%u ms, AVCS state %u: starting AFE\n", t * 10, apr_last_state);
+-			(void)svcs;
++			printf("SWEET AFE: t=%u ms, AVCS state %u: ready to play\n", t * 10, apr_last_state);
+ 			afe_go = true;
+ 		}
+-		afe_tick();
++		sa_tick();
+ 		dg_tick(t);
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+@@ -2003,10 +1997,8 @@
+ 				gl_rx_advance(used);
+ 			}
+ 		}
+-		ud_sleep_ms(10);        /* 0316: was delay(), which kept a CPU busy for the whole minute */
+-	}
+-	printf("SWEET ADSP: link watch done: %u glink commands, APR tx %u rx %u, QRTR rx %u servers %u\n", gl_cmds,
+-	    apr_tx, apr_rx, qr_rx, qr_servers);
++		ud_sleep_ms(sa_ms(t));  /* 0316: was delay(), which kept a CPU busy for the whole minute */
++	}
+ }
+ 
+ /* QRTR v1 DATA from apps port QR_MY_PORT to the ADSP node */
+@@ -2518,13 +2510,7 @@
+ 	if (opcode == 0x00010D99u && plen >= 16) {      /* WRITE_DONE {address, address, handle, status} */
+ 		uint32_t st;
+ 		memcpy(&st, pl + 12, 4);
+-		snd_done++;
+-		if (st != 0 && snd_bad++ < 4) {
+-			printf("SWEET SND: buffer %u: status 0x%x\n", token - 4000, st);
+-		}
+-		if (snd_step == 7 && snd_sent < SND_TOTAL) {
+-			snd_write(snd_sent++);
+-		}
++		sa_write_done(token, st);
+ 		return;
+ 	}
+ 	if (!snd_quiet) printf("SWEET ADSP: APR rx opcode 0x%08x token %u size %u hdr %u src %u/%u dst %u/%u payload %u\n", opcode, token,
+@@ -2553,25 +2539,13 @@
+ 	} else if (opcode == APR_BASIC_RSP && plen >= 8) {
+ 		memcpy(w, pl, 8);
+ 		if (!snd_quiet || w[1]) printf("SWEET ADSP: APR basic response: opcode 0x%08x status 0x%x\n", w[0], w[1]);
+-		if (token == 3000 + snd_step && snd_step != 0) {
+-			snd_status = w[1];
+-			snd_rsp = true;
+-		} else if (token >= 4000 && w[1] != 0) {
+-			snd_bad++;
+-		}
+-		if (token >= 2001 && token <= 2008 && afe_step == token - 2000) {
+-			afe_status[token - 2001] = w[1];
+-			afe_rsp = true;
+-		}
++		sa_answer(token, w[1]);
+ 	} else if (opcode == 0x00010D93u && plen >= 4) {        /* memory map handle */
+-		memcpy(&snd_handle, pl, 4);
+-		snd_status = 0;
+-		snd_rsp = token == 3000 + snd_step;
++		memcpy(w, pl, 4);
++		sa_handle(token, w[0]);
+ 	} else if (opcode == 0x00010329u && plen >= 8) {        /* ADM open: status, copp id */
+ 		memcpy(w, pl, 8);
+-		snd_status = w[0];
+-		snd_copp = w[1] & 0xffff;
+-		snd_rsp = token == 3000 + snd_step;
++		sa_copp(token, w[0], w[1] & 0xffff);
+ 	} else {
+ 		gl_hex("payload", pl, MIN(plen, 32));
+ 	}
+@@ -2963,6 +2937,90 @@
+ }
+ #undef R
+ 
++/*
++ * 0317: the sound driver. A ring of SA_N buffers (48 kHz, 16 bit, stereo) shared with the audio
++ * server's plug-in (iokit/Kernel/arm/SweetAudio.cpp, tools/ios/SweetAudio.c). start() sets the
++ * time of frame 0; from then on the plug-in writes frame n at n modulo the ring before its time
++ * comes, and the link thread hands each buffer to the ADSP once its time is over, behind SA_PRIME
++ * silent ones. The clock is the 19.2 MHz counter; the I2S clock comes from the same crystal.
++ * The ADSP's stream is built when somebody plays and taken down 3 s after the last one stopped.
++ */
++#define SA_N            32u
++#define SA_FRAMES       512u                    /* 10.7 ms */
++#define SA_SZ           (SA_FRAMES * 4)
++#define SA_RING         (SA_N * SA_SZ)          /* 64 KB; one silent buffer lies behind it */
++#define SA_PRIME        4u
++#define SA_TOKEN        0x10000000u
++#define SA_PLAY         10u
++
++int sweet_audio_attach(vm_offset_t va, uint64_t pa, uint32_t size);
++uint64_t sweet_audio_start(void);
++void sweet_audio_stop(void);
++void sweet_audio_state(uint32_t *st, uint32_t n);
++
++static struct {
++	vm_offset_t va;
++	uint64_t pa;
++	volatile uint32_t want, gen;
++	volatile uint64_t t0;
++	uint32_t seen, step, fails, smmu, handle, copp, status;
++	bool rsp, mapped, up, stream, dev;
++	uint64_t until, idle, base, next, tpb;  /* tpb: ticks per buffer */
++	uint32_t sent, done, bad, late, skipped;
++} sa;
++
++static uint64_t
++sa_in_ms(uint32_t ms)
++{
++	uint64_t t;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &t);
++	return t;
++}
++
++int
++sweet_audio_attach(vm_offset_t va, uint64_t pa, uint32_t size)
++{
++	if (size < SA_RING + SA_SZ || (pa & 0xfff) || (pa + size) >> 32) {
++		return EINVAL;
++	}
++	uint64_t second;
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
++	sa.tpb = second * SA_FRAMES / 48000;
++	sa.pa = pa;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	sa.va = va;
++	return 0;
++}
++
++uint64_t
++sweet_audio_start(void)
++{
++	if (sa.va == 0) {
++		return 0;
++	}
++	bzero((void *)sa.va, SA_RING);
++	sa.fails = 0;
++	uint64_t t0 = mach_absolute_time();
++	sa.t0 = t0;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	sa.gen++;
++	sa.want = 1;
++	return t0;
++}
++
++void
++sweet_audio_stop(void)
++{
++	sa.want = 0;
++}
++
++void
++sweet_audio_state(uint32_t *st, uint32_t n)
++{
++	uint32_t v[8] = { afe_go, sa.step, sa.sent, sa.done, sa.bad, sa.late, sa.skipped, sa.fails };
++	memcpy(st, v, MIN(n, 8u) * 4);
++}
++
+ static void
+ snd_cmd(uint8_t svc, uint32_t op, uint16_t sport, uint16_t dport, uint32_t token, const void *pl, uint32_t len)
+ {
+@@ -2972,225 +3030,256 @@
+ 	apr_sport = apr_dport = 0;
+ }
+ 
+-/* the test melody, eight notes of 0.5 s that fade out: fill ring buffer i % SND_N with part i */
+-static void
+-snd_fill(unsigned i)
+-{
+-	static const int32_t note[8][2] = {             /* 2 cos w in Q28, first sample * 256 */
+-		{ 535612086, 157685 },
+-		{ 535612086, 157685 },
+-		{ 534046312, 236031 },
+-		{ 534046312, 236031 },
+-		{ 533312943, 264815 },
+-		{ 533312943, 264815 },
+-		{ 534046312, 236031 },
+-		{ 534046312, 236031 },
+-	};
+-	static int64_t s1, s2;
+-	int16_t *p = (int16_t *)(snd_va + (i % SND_N) * SND_SZ);
+-	for (unsigned f = 0; f < SND_SZ / 4; f++) {
+-		uint32_t pos = i * (SND_SZ / 4) + f, k = pos / 24000, q = pos % 24000;
+-		int64_t v = 0;
+-		if (k < 8) {
+-			if (q == 0) {
+-				s1 = note[k][1];
+-				s2 = 0;
+-			} else {
+-				int64_t s0 = ((note[k][0] * s1) >> 28) - s2;
+-				s2 = s1;
+-				s1 = s0;
+-			}
+-			v = (s2 * (int64_t)(24000 - q) / 24000) >> 8;
+-		}
+-		p[2 * f] = p[2 * f + 1] = (int16_t)v;
+-	}
+-	flush_dcache((vm_offset_t)p, SND_SZ, FALSE);
+-}
+-
+-static void
+-snd_write(unsigned i)
+-{
+-	uint64_t a = snd_pa + (i % SND_N) * SND_SZ;
+-	uint32_t m[8] = { (uint32_t)a, 1, snd_handle, SND_SZ, i, 0, 0, 0 };
+-	snd_fill(i);
+-	snd_cmd(7, 0x00010DABu, 0x0101, 0x0101, 4000 + i, m, sizeof(m));
+-}
+-
+-/* the stream, one command at a time; every 10 ms while the AFE port runs */
+-static void
+-snd_tick(void)
+-{
+-	static const char *const what[] = { "", "map memory", "open stream", "open device", "route", "format", "run", "play",
+-		                            "close stream", "close device", "unmap memory" };
+-	if (snd_step == 0 || snd_step > 10) {
+-		return;
+-	}
+-	snd_wait++;
+-	if (snd_step == 7) {
+-		if (snd_done < SND_TOTAL && snd_wait < 800) {
+-			return;
+-		}
++/* answers, from apr_handle() */
++static void
++sa_answer(uint32_t token, uint32_t status)
++{
++	if (sa.step != 0 && token == 3000 + sa.step) {
++		sa.status = status;
++		sa.rsp = true;
++	} else if (token >= SA_TOKEN && status != 0) {
++		sa.bad++;
++	}
++}
++
++static void
++sa_handle(uint32_t token, uint32_t handle)
++{
++	sa.handle = handle;
++	sa_answer(token, 0);
++}
++
++static void
++sa_copp(uint32_t token, uint32_t status, uint32_t copp)
++{
++	sa.copp = copp;
++	sa_answer(token, status);
++}
++
++/* how long the link loop may sleep in round t */
++static unsigned
++sa_ms(unsigned t)
++{
++	return sa.step == SA_PLAY ? 5 : t > 6000 && sa.step == 0 && !sa.want ? 50 : 10;
++}
++
++static void
++sa_write_done(uint32_t token, uint32_t status)
++{
++	uint32_t slot = token & 0xff;
++	sa.done++;
++	if (status != 0) {
++		sa.bad++;
++	}
++	if (slot < SA_N) {                              /* never play a buffer twice */
++		bzero((void *)(sa.va + slot * SA_SZ), SA_SZ);
++	}
++}
++
++static void
++sa_write(uint32_t slot)                                 /* SA_N: the silent one */
++{
++	uint32_t m[8] = { (uint32_t)sa.pa + slot * SA_SZ, 1, sa.handle, SA_SZ, sa.sent, 0, 0, 0 };
++	flush_dcache(sa.va + slot * SA_SZ, SA_SZ, FALSE);
++	sa.sent++;
++	snd_cmd(7, 0x00010DABu, 0x0101, 0x0101, SA_TOKEN | slot, m, sizeof(m));
++}
++
++static void
++sa_pump(void)
++{
++	uint64_t now = mach_absolute_time();
++	if (sa.seen != sa.gen) {
++		sa.seen = sa.gen;
++		__asm__ volatile ("dmb ish" ::: "memory");
++		sa.base = sa.t0;
++		sa.next = (now - sa.base) / sa.tpb;
++		for (uint32_t i = 0; i < SA_PRIME; i++) {
++			sa_write(SA_N);
++		}
++	}
++	while (sa.want && now >= sa.base + (sa.next + 1) * sa.tpb) {
++		if (now - (sa.base + (sa.next + 1) * sa.tpb) > 8 * sa.tpb) {
++			sa.late++;
++			sa.next = (now - sa.base) / sa.tpb;
++			break;
++		}
++		if (sa.sent - sa.done >= SA_N * 3 / 4) {
++			sa.skipped++;
++		} else {
++			sa_write((uint32_t)(sa.next % SA_N));
++		}
++		sa.next++;
++	}
++}
++
++static void
++sa_go(uint32_t step)
++{
++	uint32_t port = AFE_PORT_PRI_MI2S_RX, token = 3000 + step;
++	sa.step = step;
++	sa.rsp = false;
++	sa.status = 0;
++	sa.until = sa_in_ms(1000);
++	switch (step) {
++	case 1:
++		afe_clock(token, 1);
++		break;
++	case 2:
++		afe_i2s_config(token);
++		break;
++	case 3:
++		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, token, &port, 4);
++		break;
++	case 4: {       /* ASM_CMD_SHARED_MEM_MAP_REGIONS: 4K pool, 1 region; the stream ID in the high word */
++		uint32_t m[5] = { 3 | (1u << 16), 0, (uint32_t)sa.pa, 1, SA_RING + PAGE_SIZE };
++		snd_cmd(7, 0x00010D92u, 0, 0, token, m, sizeof(m));
++		break;
++	}
++	case 5: {       /* ASM_STREAM_CMD_OPEN_WRITE_V3: matrix, 16 bit, no post processing, PCM */
++		uint32_t m[4] = { 0, 16u << 16, 0x00010C68, 0x00010DA5 };
++		snd_cmd(7, 0x00010DB3u, 0x0101, 0x0101, token, m, sizeof(m));
++		break;
++	}
++	case 6: {       /* ADM_CMD_DEVICE_OPEN_V5: playback, port, null topology, stereo 16 bit 48 kHz */
++		uint32_t m[7] = { 1u << 16, AFE_PORT_PRI_MI2S_RX | (0xffffu << 16), 0x00010312, 2 | (16u << 16), 48000, 0x0201, 0 };
++		snd_cmd(8, 0x00010326u, AFE_PORT_PRI_MI2S_RX, AFE_PORT_PRI_MI2S_RX, token, m, sizeof(m));
++		break;
++	}
++	case 7: {       /* ADM_CMD_MATRIX_MAP_ROUTINGS_V5: session 1 -> this copp */
++		uint32_t m[4] = { 0, 1, 1 | (1u << 16), sa.copp };
++		snd_cmd(8, 0x00010325u, 0, 0, token, m, sizeof(m));
++		break;
++	}
++	case 8: {       /* ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2 */
++		uint32_t m[6] = { 20, 2 | (16u << 16), 48000, 1, 0x0201, 0 };
++		snd_cmd(7, 0x00010D98u, 0x0101, 0x0101, token, m, sizeof(m));
++		break;
++	}
++	case 9: {       /* ASM_SESSION_CMD_RUN_V2 */
++		uint32_t m[3] = { 0, 0, 0 };
++		snd_cmd(7, 0x00010DAAu, 0x0101, 0x0101, token, m, sizeof(m));
++		break;
++	}
++	case SA_PLAY:
++		sa.sent = sa.done = sa.bad = sa.late = sa.skipped = 0;
++		sa.seen = sa.gen - 1;
++		sa.idle = 0;
++		amp_init();
++		amp_enable(true);
++		snd_quiet = true;
++		break;
++	case 11:
+ 		snd_quiet = false;
+-		printf("SWEET SND: played: %u sent, %u done, %u bad, %u ms\n", snd_sent, snd_done, snd_bad, snd_wait * 10);
+-		snd_smmu_faults();
+-	} else {
+-		if (!snd_rsp && snd_wait < 200) {
+-			return;
+-		}
+-		printf("SWEET SND: %s: %s status 0x%x\n", what[snd_step], snd_rsp ? "answered," : "NO ANSWER,", snd_status);
+-		if ((!snd_rsp || snd_status) && snd_step < 7) {
+-			snd_quiet = false;
+-			snd_smmu_faults();
+-			snd_step = 7;           /* close what is open */
+-		}
+-	}
+-	snd_step++;
+-	snd_wait = 0;
+-	snd_rsp = false;
+-	snd_status = 0;
+-	switch (snd_step) {
+-	case 2: {       /* ASM_STREAM_CMD_OPEN_WRITE_V3: matrix, 16 bit, no post processing, PCM */
+-		uint32_t m[4] = { 0, 16u << 16, 0x00010C68, 0x00010DA5 };
+-		printf("SWEET SND: memory handle 0x%x\n", snd_handle);
+-		snd_cmd(7, 0x00010DB3u, 0x0101, 0x0101, 3002, m, sizeof(m));
++		if (sa.up) {
++			amp_enable(false);
++		}
++		if (sa.stream) {
++			snd_cmd(7, 0x00010BCDu, 0x0101, 0x0101, token, NULL, 0);
++		} else {
++			sa.rsp = true;
++		}
+ 		break;
+-	}
+-	case 3: {       /* ADM_CMD_DEVICE_OPEN_V5: playback, port, null topology, stereo 16 bit 48 kHz */
+-		uint32_t m[7] = { 1u << 16, AFE_PORT_PRI_MI2S_RX | (0xffffu << 16), 0x00010312, 2 | (16u << 16), 48000, 0x0201, 0 };
+-		snd_cmd(8, 0x00010326u, AFE_PORT_PRI_MI2S_RX, AFE_PORT_PRI_MI2S_RX, 3003, m, sizeof(m));
++	case 12:
++		if (sa.dev) {
++			snd_cmd(8, 0x00010327u, AFE_PORT_PRI_MI2S_RX, (uint16_t)sa.copp, token, NULL, 0);
++		} else {
++			sa.rsp = true;
++		}
+ 		break;
+-	}
+-	case 4: {       /* ADM_CMD_MATRIX_MAP_ROUTINGS_V5: session 1 -> this copp */
+-		uint32_t m[4] = { 0, 1, 1 | (1u << 16), snd_copp };
+-		printf("SWEET SND: copp %u\n", snd_copp);
+-		snd_cmd(8, 0x00010325u, 0, 0, 3004, m, sizeof(m));
++	case 13:
++		if (sa.up) {
++			apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, token, &port, 4);
++		} else {
++			sa.rsp = true;
++		}
+ 		break;
+-	}
+-	case 5: {       /* ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2 */
+-		uint32_t m[6] = { 20, 2 | (16u << 16), 48000, 1, 0x0201, 0 };
+-		snd_cmd(7, 0x00010D98u, 0x0101, 0x0101, 3005, m, sizeof(m));
+-		break;
+-	}
+-	case 6: {       /* fill the ring, then ASM_SESSION_CMD_RUN_V2 */
+-		uint32_t m[3] = { 0, 0, 0 };
+-		for (snd_sent = 0; snd_sent < SND_N; snd_sent++) {
+-			snd_write(snd_sent);
+-		}
+-		snd_cmd(7, 0x00010DAAu, 0x0101, 0x0101, 3006, m, sizeof(m));
+-		break;
+-	}
+-	case 7:
+-		snd_quiet = true;
+-		while (snd_sent < SND_TOTAL && snd_sent < snd_done + SND_N) {
+-			snd_write(snd_sent++);
+-		}
+-		break;
+-	case 8:
+-		snd_cmd(7, 0x00010BCDu, 0x0101, 0x0101, 3008, NULL, 0);
+-		break;
+-	case 9:
+-		snd_cmd(8, 0x00010327u, AFE_PORT_PRI_MI2S_RX, (uint16_t)snd_copp, 3009, NULL, 0);
+-		break;
+-	case 10:
+-		snd_cmd(7, 0x00010D94u, 0, 0, 3010, &snd_handle, 4);
++	case 14:
++		afe_clock(token, 0);
+ 		break;
+ 	default:
++		sa.step = 0;
+ 		break;
+ 	}
+ }
+ 
+-static void
+-snd_start(void)
+-{
+-	if (snd_va == 0 && kmem_alloc_contig(kernel_map, &snd_va, SND_N * SND_SZ, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		snd_va = 0;
+-		printf("SWEET SND: no memory\n");
+-		return;
+-	}
+-	snd_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)snd_va));
+-	if (!snd_smmu()) {
+-		printf("SWEET SND: the SMMU did not take the entry\n");
+-		return;
+-	}
+-	/* ASM_CMD_SHARED_MEM_MAP_REGIONS: 4K pool, 1 region; the stream ID in the high word */
+-	uint32_t m[5] = { 3 | (1u << 16), 0, (uint32_t)snd_pa, 1, SND_N * SND_SZ };
+-	printf("SWEET SND: ring at pa 0x%llx\n", snd_pa);
+-	snd_step = 1;
+-	snd_wait = 0;
+-	snd_rsp = false;
+-	snd_cmd(7, 0x00010D92u, 0, 0, 3001, m, sizeof(m));
+-}
+-
+-/* called every 10 ms from the link loop once the AVCS service list is in */
+-static void
+-afe_tick(void)
+-{
+-	static const char *const what[] = { "", "clock on", "i2s config", "device start", "running",
+-		                            "device stop", "clock off" };
+-	uint32_t port = AFE_PORT_PRI_MI2S_RX;
+-	if (!afe_go || afe_step >= 7) {
+-		return;
+-	}
+-	if (afe_step == 0) {
+-		lpass_votes();
+-		amp_probe();
+-		mi2s_pins();
+-		printf("SWEET AFE: PRI_MI2S_RX bring-up\n");
+-		afe_step = 1;
+-		afe_wait = 0;
+-		afe_rsp = false;
+-		afe_clock(2001, 1);
+-		return;
+-	}
+-	afe_wait++;
+-	if (afe_step == 4) {
+-		snd_tick();
+-		if (afe_wait == 100) {
++/* from the link loop, every 5 to 50 ms, once the ADSP's audio services are there */
++static void
++sa_tick(void)
++{
++	static const char *const what[] = { "", "clock on", "i2s config", "port start", "map memory", "open stream",
++		                            "open device", "route", "format", "run", "play", "close stream", "close device",
++		                            "port stop", "clock off" };
++	if (sa.step == 0) {
++		if (!sa.want || sa.va == 0 || sa.fails >= 3) {
++			return;
++		}
++		if (!sa.smmu) {
++			lpass_votes();
++			amp_probe();
++			mi2s_pins();
++			if (!snd_smmu()) {
++				printf("SWEET SND: the SMMU did not take the entry\n");
++				sa.fails = 3;
++				return;
++			}
++			sa.smmu = 1;
++		}
++		sa_go(1);
++		return;
++	}
++	if (sa.step == SA_PLAY) {
++		sa_pump();
++		if (sa.want) {
++			sa.idle = 0;
++			return;
++		}
++		if (sa.idle == 0) {
++			sa.idle = sa_in_ms(3000);
++			return;
++		}
++		if (mach_absolute_time() < sa.idle) {
++			return;
++		}
++		printf("SWEET SND: played: %u sent, %u done, %u bad, %u late, %u skipped\n", sa.sent, sa.done, sa.bad, sa.late,
++		    sa.skipped);
++		sa_go(11);
++		return;
++	}
++	if (!sa.rsp && mach_absolute_time() < sa.until) {
++		return;
++	}
++	bool ok = sa.rsp && sa.status == 0;
++	if (!ok) {
++		printf("SWEET SND: %s: %s status 0x%x\n", what[sa.step], sa.rsp ? "answered," : "NO ANSWER,", sa.status);
++	}
++	uint32_t s = sa.step;
++	if (s < SA_PLAY) {
++		sa.up |= ok && s == 3;
++		sa.mapped |= ok && s == 4;
++		sa.stream |= ok && s == 5;
++		sa.dev |= ok && s == 6;
++		if (!ok) {
++			sa.fails++;
++			snd_smmu_faults();
++			sa_go(11);
++			return;
++		}
++		sa_go(s == 3 && sa.mapped ? 5 : s + 1);
++		if (sa.step == SA_PLAY) {
++			printf("SWEET SND: playing\n");
+ 			amp_log();
+ 		}
+-	}
+-	if (afe_step == 4 ? (snd_step != 0 && snd_step <= 10 && afe_wait < 2500) : afe_step >= 7 ? afe_wait < 200 : (!afe_rsp && afe_wait < 100)) {
+-		return;
+-	}
+-	if (afe_step != 4 && afe_step < 7 && !afe_rsp) {
+-		printf("SWEET AFE: %s: no response in 1 s\n", what[afe_step]);
+-	}
+-	afe_step++;
+-	afe_rsp = false;
+-	afe_wait = 0;
+-	switch (afe_step) {
+-	case 2:
+-		afe_i2s_config(2002);
+-		break;
+-	case 3:
+-		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, 2003, &port, 4);
+-		break;
+-	case 4:
+-		printf("SWEET AFE: port 0x1000 started (status 0x%x 0x%x 0x%x): opening a stream\n", afe_status[0], afe_status[1],
+-		    afe_status[2]);
+-		if (afe_status[0] || afe_status[1] || afe_status[2]) {
+-			break;
+-		}
+-		amp_init();
+-		amp_enable(true);
+-		amp_log();
+-		snd_start();            /* 0316: was the AFE's own tone (0315) */
+-		break;
+-	case 5:
+-		amp_enable(false);
+-		apr_send_svc(APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, 2005, &port, 4);
+-		break;
+-	case 6:
+-		afe_clock(2006, 0);
+-		break;
+-	case 7:
+-		printf("SWEET AFE: done: clock on 0x%x, i2s 0x%x, start 0x%x, tone 0x%x, stop 0x%x, clock off 0x%x\n", afe_status[0],
+-		    afe_status[1], afe_status[2], afe_status[3], afe_status[4], afe_status[5]);
+-		break;
+-	default:
+-		break;
+-	}
++		return;
++	}
++	if (s == 11) {
++		sa.stream = false;
++	} else if (s == 12) {
++		sa.dev = false;
++	} else if (s == 13) {
++		sa.up = false;
++	}
++	sa_go(s + 1);
+ }
+ 
+ static void
+@@ -3657,6 +3746,109 @@
+ 	}
+ }
+ 
++/*
++ * 0317: start the ADSP without the PC. tools/sweet-adsp.py --card writes its firmware (from this
++ * phone's own modem partition; never in git) to /private/var/sweet-adsp-N.bin: "SADP", number of
++ * files, image bytes in all of them, then records {region, offset, length} + data as the USB
++ * protocol's, padded to 8; the metadata (region 1) first.
++ */
++extern vnode_t rootvnode;
++static volatile bool adsp_card;         /* the card start is at work: the PC keeps out */
++
++static int
++adsp_card_read(vnode_t vp, uint8_t *b, uint32_t want, off_t off)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	int resid = 0;
++	int e = vn_rdwr(UIO_READ, vp, (caddr_t)b, (int)want, off, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++	    vfs_context_proc(ctx));
++	return e ? e : resid ? EIO : 0;
++}
++
++static void
++adsp_card_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	enum { CHUNK = 65536 };
++	static char out[300];
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t files = 1, total = 0, h[3];
++	const char *why = NULL;
++	ud_sleep_ms(30000);                     /* after the GPU's start (20 s) */
++	for (int i = 0; i < 60 && rootvnode == NULLVP; i++) {
++		ud_sleep_ms(1000);
++	}
++	if (rootvnode == NULLVP || adsp.state != 0) {
++		return;
++	}
++	uint8_t *b = kalloc_data(CHUNK, Z_WAITOK);
++	if (b == NULL) {
++		return;
++	}
++	adsp_card = true;
++	adsp_cmd("setup", out, sizeof(out));
++	for (uint32_t f = 0; f < files && why == NULL; f++) {
++		char path[64];
++		vnode_t vp = NULLVP;
++		off_t size = 0, o = 12;
++		snprintf(path, sizeof(path), "/private/var/sweet-adsp-%u.bin", f);
++		if (vnode_open(path, FREAD, 0, 0, &vp, ctx) != 0) {
++			why = "no file";
++			break;
++		}
++		(void)vnode_size(vp, &size, ctx);
++		if (adsp_card_read(vp, (uint8_t *)h, 12, 0) || h[0] != 0x50444153u || h[1] > 8 || (f && (h[1] != files || h[2] != total))) {
++			why = "bad header";
++		}
++		files = h[1];
++		total = h[2];
++		while (why == NULL && o + 12 <= size) {
++			if (adsp_card_read(vp, (uint8_t *)h, 12, o)) {
++				why = "read error";
++				break;
++			}
++			o += 12;
++			if (h[0] > 1 || h[2] > size - o) {
++				why = "bad record";
++				break;
++			}
++			if (h[0] == 0 && adsp.state == 0) {
++				adsp_cmd("init", out, sizeof(out));
++				printf("SWEET ADSP: card: %s\n", out);
++				if (adsp.state != 1) {
++					why = "init";
++					break;
++				}
++			}
++			for (uint32_t p = 0; p < h[2];) {
++				uint32_t n = MIN(h[2] - p, (uint32_t)CHUNK);
++				if (adsp_card_read(vp, b, n, o + p) || adsp_write(h[0], h[1] + p, b, n)) {
++					why = "copy";
++					break;
++				}
++				p += n;
++			}
++			o += h[2];
++		}
++		vnode_close(vp, FREAD, ctx);
++	}
++	kfree_data(b, CHUNK);
++	if (why == NULL && (adsp.state != 1 || adsp.bytes != total)) {
++		why = "incomplete";
++	}
++	if (why == NULL) {
++		adsp_cmd("auth", out, sizeof(out));
++		printf("SWEET ADSP: card: %s\n", out);
++	} else {
++		printf("SWEET ADSP: card: not started: %s\n", why);
++		if (adsp.state == 1) {
++			adsp_cmd("shutdown", out, sizeof(out));
++		}
++		adsp.state = 0;
++		adsp.mdt_len = 0;
++	}
++	adsp_card = false;
++}
++
+ /* UDP 5142: "SFW1" region off len data -> "SFWA" region off status; "SCMD" text -> "SCMA" text */
+ static void
+ ud_fw_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -3699,7 +3891,7 @@
+ 		if (memcmp(buf, "SFW1", 4) == 0 && got >= 16) {
+ 			uint32_t h[3];
+ 			memcpy(h, buf + 4, 12);
+-			int st = (h[2] <= got - 16) ? adsp_write(h[0], h[1], buf + 16, h[2]) : EINVAL;
++			int st = adsp_card && h[0] < 2 ? EBUSY : (h[2] <= got - 16) ? adsp_write(h[0], h[1], buf + 16, h[2]) : EINVAL;
+ 			memcpy(reply, "SFWA", 4);
+ 			uint32_t r[3] = { h[0], h[1], (uint32_t)st };
+ 			memcpy(reply + 4, r, 12);
+@@ -3718,7 +3910,11 @@
+ 		} else if (memcmp(buf, "SCMD", 4) == 0) {
+ 			buf[got] = 0;
+ 			memcpy(reply, "SCMA", 4);
+-			adsp_cmd((const char *)buf + 4, reply + 4, sizeof(reply) - 4);
++			if (adsp_card && strncmp((const char *)buf + 4, "gpu", 3) != 0) {
++				snprintf(reply + 4, sizeof(reply) - 4, "busy: the ADSP is being started from the card");
++			} else {
++				adsp_cmd((const char *)buf + 4, reply + 4, sizeof(reply) - 4);
++			}
+ 			if (strncmp((const char *)buf + 4, "gpu fread ", 10) != 0 && strncmp((const char *)buf + 4, "gpu snapread ", 13) != 0) {
+ 				printf("SWEET ADSP: %s -> %s\n", (const char *)buf + 4, reply + 4);
+ 			}
+@@ -3910,6 +4106,9 @@
+ 	}
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
++	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (ud.ifp != NULL && kernel_thread_start(ud_fw_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -45,6 +45,7 @@
+ void clean_dcache64(addr64_t addr, unsigned count, int phys);
+ void proc_selfname(char *buf, int size);
+ void sweet_hakios_gpu_start(void);
++void sweet_audio_publish(void);                         /* 0317: SweetAudio.cpp */
+ uint64_t mach_continuous_time(void);
+ }
+ 
+@@ -700,6 +701,7 @@
+ sweet_hakios_gpu_start(void)
+ {
+ 	uint32_t on = 0;
++	sweet_audio_publish();                          /* 0317 */
+ 	(void)PE_parse_boot_argn("sweetgpu", &on, sizeof(on));
+ 	if (!on) {
+ 		return;
+diff --git a/iokit/conf/files b/iokit/conf/files
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -165,3 +165,4 @@
+ iokit/Kernel/arm/SweetWlanController.cpp		optional iokitcpp
+ iokit/Kernel/arm/SweetCamIn.cpp			optional iokitcpp
+ iokit/Kernel/arm/SweetGPU.cpp			optional iokitcpp
++iokit/Kernel/arm/SweetAudio.cpp			optional iokitcpp
+diff --git a/iokit/Kernel/arm/SweetAudio.cpp b/iokit/Kernel/arm/SweetAudio.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetAudio.cpp
+@@ -0,0 +1,196 @@
++/*
++ * lavender 0317: the sound output for the audio server's plug-in (tools/ios/SweetAudio.c).
++ * Struct methods: 0 start -> {time of frame 0, ticks per second}, 1 stop, 2 state (8 words,
++ * sweet_audio_state()), 3 a line for the kernel log. Client memory 0 is the ring of 16384
++ * frames (48 kHz, 16 bit, stereo), see bsd/dev/sweet_usb.c. One client at a time.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/OSAtomic.h>
++#include <kern/clock.h>
++
++extern "C" {
++int sweet_audio_attach(vm_offset_t va, uint64_t pa, uint32_t size);
++uint64_t sweet_audio_start(void);
++void sweet_audio_stop(void);
++void sweet_audio_state(uint32_t *st, uint32_t n);
++void proc_selfname(char *buf, int size);
++void sweet_audio_publish(void);
++}
++
++static IOBufferMemoryDescriptor *saRing;
++static volatile SInt32 saClients;
++
++class SweetAudio : public IOService {
++	OSDeclareDefaultStructors(SweetAudio);
++};
++OSDefineMetaClassAndStructors(SweetAudio, IOService);
++
++class SweetAudioUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetAudioUserClient);
++	char fName[32];
++	bool fCounted;
++	bool fRuns;
++	void leave(void);
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetAudioUserClient, IOUserClient);
++
++bool
++SweetAudioUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	proc_selfname(fName, sizeof(fName));
++	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
++	if (!root && strncmp(fName, "mediaserverd", sizeof(fName)) != 0) {
++		IOLog("SWEET SND: %s: refused\n", fName);
++		return false;
++	}
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	if (OSIncrementAtomic(&saClients) != 0) {
++		OSDecrementAtomic(&saClients);
++		IOLog("SWEET SND: %s: refused, the sound output is in use\n", fName);
++		return false;
++	}
++	fCounted = true;
++	IOLog("SWEET SND: %s opens the sound output\n", fName);
++	return true;
++}
++
++void
++SweetAudioUserClient::leave(void)
++{
++	if (fRuns) {
++		fRuns = false;
++		sweet_audio_stop();
++	}
++	if (fCounted) {
++		fCounted = false;
++		OSDecrementAtomic(&saClients);
++		IOLog("SWEET SND: %s closes the sound output\n", fName);
++	}
++}
++
++IOReturn
++SweetAudioUserClient::clientClose(void)
++{
++	leave();
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++SweetAudioUserClient::free(void)
++{
++	leave();
++	IOUserClient::free();
++}
++
++IOReturn
++SweetAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	if (type != 0 || saRing == NULL) {
++		return kIOReturnBadArgument;
++	}
++	saRing->retain();
++	*memory = saRing;
++	*options = 0;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
++{
++	switch (selector) {
++	case 0: {
++		if (args->structureOutput == NULL || args->structureOutputSize < 16) {
++			return kIOReturnBadArgument;
++		}
++		uint64_t r[2];
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &r[1]);
++		r[0] = sweet_audio_start();
++		if (r[0] == 0) {
++			return kIOReturnNotReady;
++		}
++		fRuns = true;
++		memcpy(args->structureOutput, r, sizeof(r));
++		args->structureOutputSize = sizeof(r);
++		return kIOReturnSuccess;
++	}
++	case 1:
++		fRuns = false;
++		sweet_audio_stop();
++		return kIOReturnSuccess;
++	case 2: {
++		uint32_t st[8];
++		if (args->structureOutput == NULL || args->structureOutputSize < sizeof(st)) {
++			return kIOReturnBadArgument;
++		}
++		sweet_audio_state(st, 8);
++		memcpy(args->structureOutput, st, sizeof(st));
++		args->structureOutputSize = sizeof(st);
++		return kIOReturnSuccess;
++	}
++	case 3: {
++		char line[200];
++		if (args->structureInput == NULL || args->structureInputSize == 0) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t n = args->structureInputSize < sizeof(line) - 1 ? args->structureInputSize : (uint32_t)sizeof(line) - 1;
++		memcpy(line, args->structureInput, n);
++		line[n] = 0;
++		for (uint32_t i = 0; i < n && line[i]; i++) {
++			if (line[i] < 0x20 || line[i] > 0x7e) {
++				line[i] = '.';
++			}
++		}
++		IOLog("SWEET SND: [%s] %s\n", fName, line);
++		return kIOReturnSuccess;
++	}
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
++void
++sweet_audio_publish(void)
++{
++	IOService *root = IOService::getResourceService();
++	IOByteCount len = 0;
++	const uint32_t size = 65536 + PAGE_SIZE;        /* the ring, then silence */
++	saRing = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared, size, 0xfffff000ull);
++	if (saRing == NULL || root == NULL || saRing->prepare() != kIOReturnSuccess) {
++		IOLog("SWEET SND: no memory for the ring\n");
++		return;
++	}
++	bzero(saRing->getBytesNoCopy(), size);
++	uint64_t pa = saRing->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++	int e = len < size ? -1 : sweet_audio_attach((vm_offset_t)saRing->getBytesNoCopy(), pa, size);
++	SweetAudio *s = e == 0 ? OSTypeAlloc(SweetAudio) : NULL;
++	if (s == NULL || !s->init()) {
++		IOLog("SWEET SND: not published (%d)\n", e);
++		OSSafeReleaseNULL(s);
++		return;
++	}
++	s->setProperty(kIOUserClientClassKey, "SweetAudioUserClient");
++	s->setName("SweetAudio");
++	if (s->attach(root)) {
++		s->registerService();
++		IOLog("SWEET SND: SweetAudio published, ring at pa 0x%llx\n", pa);
++	}
++	s->release();
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
