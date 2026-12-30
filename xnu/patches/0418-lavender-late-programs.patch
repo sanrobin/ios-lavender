@@ -1,0 +1,110 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0418: programs named in the device tree start after the first picture
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3373,6 +3373,79 @@
+  *		Handle posix_spawnattr_t
+  *		Handle posix_spawn_file_actions_t
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0418: launchd starts some 70 programs within half a second and all of them wait for the card, the home screen too. The
++ * programs named in the device tree's "sweet-late" (/baseband) wait here, in launchd's helper xpcproxy, before it turns
++ * into them, until the first picture is there or the time is over; then they go on one after the other.
++ * "sweet-late-rule" {longest wait from the first one, s; time between two, ms}. Boot-arg sweetlate=0: nobody waits.
++ */
++extern int sweet_dt_lists(const char *path, const char *prop, const char *name);        /* SweetBaseband.cpp */
++extern int sweet_dt_words(const char *path, const char *prop, uint32_t *out, uint32_t count);
++extern void sweet_late_release(void);
++static uint64_t sweet_late_open;                /* absolute time of the release; 0: not yet */
++static int sweet_late_chan;
++
++void
++sweet_late_release(void)
++{
++	if (os_atomic_cmpxchg(&sweet_late_open, 0, mach_absolute_time(), relaxed)) {
++		wakeup(&sweet_late_chan);
++	}
++}
++
++static void
++sweet_late_wait(proc_t p, user_addr_t upath)
++{
++	static uint64_t last;                   /* when nobody waits any more */
++	static uint32_t waiting;
++	uint32_t rule[2] = { 0, 0 }, on = 1;
++	char path[256];
++	size_t got = 0;
++
++	if (os_atomic_load(&sweet_late_open, relaxed) != 0 || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0 ||
++	    copyinstr(upath, path, sizeof(path), &got) != 0) {
++		return;
++	}
++	const char *base = strrchr(path, '/');
++	base = base ? base + 1 : path;
++	(void)PE_parse_boot_argn("sweetlate", &on, sizeof(on));
++	if (on == 0 || !sweet_dt_words("IODeviceTree:/baseband", "sweet-late-rule", rule, 2) || rule[0] == 0 || rule[0] > 120 ||
++	    rule[1] > 2000 || !sweet_dt_lists("IODeviceTree:/baseband", "sweet-late", base)) {
++		return;
++	}
++	uint64_t now = mach_absolute_time(), end, mine;
++	clock_interval_to_deadline(rule[0], NSEC_PER_SEC, &end);
++	(void)os_atomic_cmpxchg(&last, 0, end, relaxed);
++	end = os_atomic_load(&last, relaxed);
++	uint32_t nr = os_atomic_inc_orig(&waiting, relaxed);
++	struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
++	while (os_atomic_load(&sweet_late_open, relaxed) == 0) {
++		if (mach_absolute_time() >= end) {
++			sweet_late_release();
++			break;
++		}
++		int e = tsleep(&sweet_late_chan, PWAIT | PCATCH, "sweetlate", hz);
++		if (e != 0 && e != EWOULDBLOCK) {
++			return;                         /* a signal */
++		}
++	}
++	nanoseconds_to_absolutetime((uint64_t)nr * rule[1] * NSEC_PER_MSEC, &mine);
++	mine += os_atomic_load(&sweet_late_open, relaxed);
++	while ((now = mach_absolute_time()) < mine) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mine - now, &ns);
++		ts.tv_sec = (long)(ns / NSEC_PER_SEC);
++		ts.tv_nsec = (long)(ns % NSEC_PER_SEC) + 1;
++		int e = msleep(&ts, NULL, PWAIT | PCATCH, "sweetlate", &ts);
++		if (e != 0 && e != EWOULDBLOCK) {
++			return;
++		}
++	}
++	printf("sweet: %s was held back (%u)\n", base, nr);
++}
++#endif
++
+ int
+ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ {
+@@ -3416,6 +3489,9 @@
+ 		struct vnode_attr origva;
+ 	} *__spawn_data;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_late_wait(p, uap->path);          /* 0418: before anything is taken that others need */
++#endif
+ 	/*
+ 	 * Allocate a big chunk for locals instead of using stack since these
+ 	 * structures are pretty big.
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2095,6 +2095,10 @@
+ 	}
+ 	if (!told) {
+ 		told = 1;
++		{
++			extern void sweet_late_release(void);
++			sweet_late_release();           /* 0418: the first picture: programs held back may start */
++		}
+ 		printf("SWEET GPU: first fitted screen copy: src %#llx pitch %u %ux%u -> %#llx pitch %u %ux%u\n",
+ 		    src_pa, spitch, sw, sh, dst_pa, dpitch, w, h);
+ 	}

@@ -3,6 +3,7 @@
 
   adt-set.py IN OUT /arm-io/wlan rssi-bounds words -90 -30 -80
   adt-set.py IN OUT /product some-name string TEXT
+  adt-set.py IN OUT /baseband sweet-late strings NAME NAME ...
 
 The images' tree has nodes that mkadt.py does not make, so the file itself is changed. Everything else stays as it is.
 """
@@ -42,7 +43,7 @@ def node_name(node):
 
 
 def main():
-    if len(sys.argv) < 7 or sys.argv[5] not in ('words', 'string'):
+    if len(sys.argv) < 7 or sys.argv[5] not in ('words', 'string', 'strings'):
         sys.exit(__doc__)
     src, dst, path, prop, kind = sys.argv[1:6]
     b = open(src, 'rb').read()
@@ -58,7 +59,7 @@ def main():
     if kind == 'words':
         data = b''.join(struct.pack('<I', int(v, 0) & 0xffffffff) for v in sys.argv[6:])
     else:
-        data = sys.argv[6].encode() + b'\0'
+        data = b''.join(v.encode() + b'\0' for v in sys.argv[6:7 if kind == 'string' else None])
     size = len(data)
     data += b'\0' * (-size % 4)
     key = prop.encode()
