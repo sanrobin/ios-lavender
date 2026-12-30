@@ -1,0 +1,103 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0419: late programs wait for the lock screen, not for the apple
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3377,8 +3377,9 @@
+ /*
+  * 0418: launchd starts some 70 programs within half a second and all of them wait for the card, the home screen too. The
+  * programs named in the device tree's "sweet-late" (/baseband) wait here, in launchd's helper xpcproxy, before it turns
+- * into them, until the first picture is there or the time is over; then they go on one after the other.
+- * "sweet-late-rule" {longest wait from the first one, s; time between two, ms}. Boot-arg sweetlate=0: nobody waits.
++ * into them, until the lock screen is there or the time is over; then they go on one after the other.
++ * "sweet-late-rule" {longest wait from the first one, s; time between two, ms; 0419: how many times the picture must have
++ * changed: the first picture is only the apple, with 4 to 6 changes in half a minute, the lock screen brings many}. Boot-arg sweetlate=0: nobody waits.
+  */
+ extern int sweet_dt_lists(const char *path, const char *prop, const char *name);        /* SweetBaseband.cpp */
+ extern int sweet_dt_words(const char *path, const char *prop, uint32_t *out, uint32_t count);
+@@ -3394,12 +3395,40 @@
+ 	}
+ }
+ 
++static bool
++sweet_late_rule(uint32_t rule[3])
++{
++	return sweet_dt_words("IODeviceTree:/baseband", "sweet-late-rule", rule, 3) && rule[0] != 0 && rule[0] <= 120 &&
++	       rule[1] <= 2000 && rule[2] != 0;
++}
++
++/* 0419: a new picture (SweetFramebuffer); one at a time */
++extern void sweet_late_frame(void);
++void
++sweet_late_frame(void)
++{
++	static uint32_t frames, need;
++	if (os_atomic_load(&sweet_late_open, relaxed) != 0) {
++		return;
++	}
++	if (need == 0) {
++		uint32_t rule[3] = { 0, 0, 0 };
++		need = sweet_late_rule(rule) ? rule[2] : UINT32_MAX;
++	}
++	if (++frames <= 40) {
++		printf("sweet: picture %u of the start\n", frames);
++	}
++	if (frames >= need) {
++		sweet_late_release();
++	}
++}
++
+ static void
+ sweet_late_wait(proc_t p, user_addr_t upath)
+ {
+ 	static uint64_t last;                   /* when nobody waits any more */
+ 	static uint32_t waiting;
+-	uint32_t rule[2] = { 0, 0 }, on = 1;
++	uint32_t rule[3] = { 0, 0, 0 }, on = 1;
+ 	char path[256];
+ 	size_t got = 0;
+ 
+@@ -3410,8 +3439,7 @@
+ 	const char *base = strrchr(path, '/');
+ 	base = base ? base + 1 : path;
+ 	(void)PE_parse_boot_argn("sweetlate", &on, sizeof(on));
+-	if (on == 0 || !sweet_dt_words("IODeviceTree:/baseband", "sweet-late-rule", rule, 2) || rule[0] == 0 || rule[0] > 120 ||
+-	    rule[1] > 2000 || !sweet_dt_lists("IODeviceTree:/baseband", "sweet-late", base)) {
++	if (on == 0 || !sweet_late_rule(rule) || !sweet_dt_lists("IODeviceTree:/baseband", "sweet-late", base)) {
+ 		return;
+ 	}
+ 	uint64_t now = mach_absolute_time(), end, mine;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2095,10 +2095,6 @@
+ 	}
+ 	if (!told) {
+ 		told = 1;
+-		{
+-			extern void sweet_late_release(void);
+-			sweet_late_release();           /* 0418: the first picture: programs held back may start */
+-		}
+ 		printf("SWEET GPU: first fitted screen copy: src %#llx pitch %u %ux%u -> %#llx pitch %u %ux%u\n",
+ 		    src_pa, spitch, sw, sh, dst_pa, dpitch, w, h);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -784,6 +784,7 @@
+  * 0407: "gpu fps": since the last time asked, how many refreshes of the panel each frame stayed (1, 2, 3, 4, 5 and more;
+  * 30 and more is a pause, not a slow frame) and how long the window server waited in a swap for the frame before.
+  */
++extern "C" void sweet_late_frame(void);   /* 0419, kern_exec.c */
+ static struct { uint32_t shown, gap[5], pauses, last, swaps, waits; uint64_t waited; } fps;
+ 
+ static void
+@@ -938,6 +939,7 @@
+ 		fShow->setTimeoutUS(1);
+ 	}
+ 	fps.swaps++;
++	sweet_late_frame();                     /* 0419 */
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
