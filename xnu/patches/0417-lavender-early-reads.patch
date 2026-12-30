@@ -1,0 +1,71 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0417: bigger reads around a missing page during the start
+
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -190,6 +190,7 @@
+ 	bool found;
+ 	uint32_t spi;
+ 	uint32_t vdd[4], io[5];                 /* RPM type, id, mA, uV (io: normal, low) */
++	uint32_t early[2];                      /* 0417: KB to read around a missing page during the start, for how many s */
+ 	uint32_t bus[2][3];                     /* 0416: RPM type, id, kHz of the buses between the host and the memory */
+ } sd_tree;
+ 
+@@ -578,6 +579,7 @@
+ 		sd_tree.found = tree_words(e, "vdd", sd_tree.vdd, 4) && tree_words(e, "vdd-io", sd_tree.io, 5);
+ 		(void)tree_words(e, "interrupt", &sd_tree.spi, 1);
+ 		(void)tree_words(e, "bus-clocks", sd_tree.bus[0], 6);
++		(void)tree_words(e, "early-reads", sd_tree.early, 2);
+ 	}
+ }
+ 
+@@ -1283,6 +1285,40 @@
+ 	began = now;
+ }
+ 
++/*
++ * 0417: a missing page is read with its neighbours, 32 KB as a rule. This card needs 1.3 ms for 48 KB and 2.6 for 128, so
++ * the start, which waits for the card alone, is better off with bigger pieces. Later they would only push others out of
++ * the memory: back to the old size. Boot-arg sweetearly=KB for tests.
++ */
++extern unsigned int preheat_min_bytes;          /* vm_object.c */
++
++static void
++sdp_early(void)
++{
++	static unsigned int before;
++	static uint64_t end;
++	static bool over;
++	if (over) {
++		return;
++	}
++	if (before == 0) {
++		uint32_t kb = sd_tree.early[0];
++		(void)PE_parse_boot_argn("sweetearly", &kb, sizeof(kb));
++		before = preheat_min_bytes;
++		if (kb * 1024 <= before || kb > 512 || sd_tree.early[1] == 0) {
++			over = true;
++			return;
++		}
++		preheat_min_bytes = kb * 1024;
++		clock_interval_to_deadline(sd_tree.early[1], NSEC_PER_SEC, &end);
++		printf("SWEET SDHC: early reads of %u KB for %u s\n", kb, sd_tree.early[1]);
++	} else if (mach_absolute_time() > end) {
++		preheat_min_bytes = before;
++		over = true;
++		printf("SWEET SDHC: reads of %u KB again\n", before / 1024);
++	}
++}
++
+ static void
+ sdp_worker(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -1298,6 +1334,7 @@
+ 		reads = write ? 0 : reads + 1;
+ 		buf_t bp = sdq_take(write ? &sdq_wr : &sdq_rd);
+ 		lck_mtx_unlock(&sdq_lock);
++		sdp_early();
+ 		uint32_t bytes = buf_count(bp);
+ 		uint64_t from = mach_absolute_time();
+ 		sdp_transfer(bp);
