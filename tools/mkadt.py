@@ -114,6 +114,20 @@ def baseband_node():
         ('sweet-var-bluetoothd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-bluefix.dylib')),        # else it crashes when turned off
         ('sweet-var-mediaserverd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-camfix.dylib')),       # the camera's pictures: no scaler chip
         ('sweet-var-Camera', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-camapp.dylib')),             # no HEIC, no Live Photos: no video encoder
+        # 0419: these start only when the lock screen is there (it comes 10 s sooner). SpringBoard waits for something among
+        # healthd ... aggregated, wcd ... swcd and nsurlsessiond ... symptomsd (NOTES.md, 2026-12-31): do not add those
+        ('sweet-late', b''.join(cstr(n) for n in (
+            'fmflocatord findmydeviced homed corespeechd ScreenTimeAgent awdd PowerUIAgent syncdefaultsd touchsetupd '
+            'audioclocksyncd mobilerepaird followupd analyticsd com.apple.siri.embeddedspeech '
+            'WiFiCloudAssetsXPCService passd sharingd identityservicesd imagent nfcd seld seserviced routined '
+            'sweet-camd sweet-vided ptpd calaccessd misd misagent mobileassetd atc AppleCredentialManagerDaemon '
+            'ManagedSettingsAgent contextstored axassetsd storekitd watchlistd gamed nanotimekitcompaniond '
+            'CallHistorySyncHelper siriknowledged symptomsd-diag amsengagementd StatusKitAgent searchpartyd '
+            'SafariBookmarksSyncAgent transparencyd mediasetupd FamilyControlsAgent bookassetd fmfd suggestd '
+            'familycircled fitcored UsageTrackingAgent triald sociallayerd avatarsd appstored itunesstored backupd '
+            'cdpd wifianalyticsd IMDPersistenceAgent coreidvd'
+        ).split())),
+        ('sweet-late-rule', u32(70, 150, 10)),          # longest wait, s; ms between two; pictures until the lock screen
     ])
 
 
