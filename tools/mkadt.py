@@ -229,6 +229,8 @@ def sd_card_node():
         ('vdd-io', u32(0x626f646c, 2, 22, 2950000, 1800000)),           # pm660l_l2
         # 0416: the buses to the memory (aggre2 noc, system noc), kHz: at the lowest clock they let a third of the card's speed through
         ('bus-clocks', u32(0x72676761, 2, 200000, 0x316b6c63, 1, 200000)),
+        # 0417: during the start a missing page is read with this many KB around it, for this many seconds
+        ('early-reads', u32(256, 60)),
     ])
 
 
