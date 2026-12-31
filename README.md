@@ -6,7 +6,7 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 
 > Experimental bring-up, not a usable phone OS. Many things are missing or stubbed, and Apple's security model is mostly switched off. **Android stays installed**: the internal eMMC is only read, the iOS root lives on a microSD card, and the kernel is started from RAM with `fastboot boot` (nothing is flashed). No Apple software is included in this repository; you need your own IPSW.
 
-## Release v0.1.0
+## Release v0.2.0
 
 [`Releases/README.md`](Releases/README.md) says what works and what does not, how to make the iOS root file system on a microSD card, and how to start or flash the image and go back to Android. The images are on the [releases page](https://github.com/sanrobin/ios-lavender/releases): a normal one, and a debug one with start-up text, a log over USB and test commands.
 
@@ -15,25 +15,26 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Area | State |
 | --- | --- |
 | Boot | Stock Xiaomi ABL → `fastboot boot` of our loader (boot image v0) → XNU. Android and its partitions are untouched |
-| CPU | The four Kryo 260 Gold cores (MPIDR `0x100`–`0x103`), clocked at 1747 MHz within the device tree's voltage limits. The Silver cores lack the 16K granule, so XNU can't run on them: the loader runs them as helpers (frame copies, a watchdog) outside XNU |
-| Storage | SD host driver for the microSD slot (SDCC2, 50 MHz high speed, ADMA2, read/write); the iOS root is a journaled HFS+ partition on the card |
+| CPU | The four Kryo 260 Gold cores (MPIDR `0x100`–`0x103`), at up to 2150 MHz with Android's voltages, and 1747 MHz when the phone gets warm or the battery is low. The Silver cores lack the 16K granule, so XNU can't run on them: the loader runs them as helpers (frame copies, a watchdog) outside XNU |
+| Storage | SD host driver for the microSD slot (SDCC2, SDR104, ADMA2 with interrupts, read/write); the iOS root is a journaled HFS+ partition on the card |
 | GUI | Lock screen, home screen, Settings, Safari, Photos, Maps and other apps, drawn by the GPU |
 | Input | Touch and the power/volume keys |
-| Brightness | The Control Center slider sets the LCD backlight (PM660L WLED), and the backlight turns off with the display. Auto-brightness works (newer than v0.1.0). |
+| Brightness | The Control Center slider sets the LCD backlight (PM660L WLED), and the backlight turns off with the display. Auto-brightness works. |
 | Battery | Real level, voltage, current, temperature and charging state from the PM660 fuel gauge. A computer's USB port gives 500 mA, and iOS can use more than that |
 | USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands. On request it appears as an iPhone instead: a computer can pair with it and copy files (AFC); it cannot be activated, and backups fail so far |
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
-| GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation, Maps (with routes) and web pages draw with it, and compiled compute kernels run. It runs at 600 MHz under load and 200 MHz when idle. Not everything in Metal works: argument buffers, Metal Performance Shaders, some Core Image effects and multisampling are missing |
+| GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation, Maps (with routes), Photos, Messages, the screenshot editor and web pages draw with it, and compiled compute kernels run. It runs at 600 MHz under load and 200 MHz when idle. Not everything in Metal works: argument buffers, Metal Performance Shaders, some Core Image effects and multisampling are missing |
 | Clock | Set at start from the PM660's battery-backed clock (boot-arg `rtcoff`) |
 | Audio | Speaker with volume keys and system sounds, the main microphone, and the earpiece, also while recording; iOS switches between speaker and earpiece itself (ADSP, MAX98937 amplifier, PM660L codec). Headphone jack: plugging in is noticed, music plays on both sides, and a headset's button and microphone work |
 | Cellular | The phone's own modem runs under iOS's CommCenter: SIM, signal bars, incoming and outgoing calls with sound, incoming texts and mobile data. Outgoing texts are held back unless a file on the card allows them (iOS may send paid activation texts by itself). Calls also go through headphones, with their microphone; the cable's button hangs up |
 | GPS | Works through the phone's modem, with directions in Maps. With Wi-Fi on, Apple's Wi-Fi location service can win with a wrong place |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
 | Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed, WPA2 networks can be joined and are joined again after a restart; it uses the phone's own MAC address. Not yet: WPA3-only networks |
-| Bluetooth | Partly: on, off, searching and pairing work; sound is not tried yet (newer than v0.1.0) |
-| Flashlight | Control Center (with its brightness levels) and the lock screen button (newer than v0.1.0) |
-| Sensors | Auto-rotate in both directions, light, proximity (screen off at the ear; not yet tried in a real call), compass and step counter (both not yet tried by hand), through the ADSP (newer than v0.1.0) |
-| Not yet | Camera, fingerprint reader |
+| Bluetooth | Partly: on, off, searching and pairing work; sound is not tried yet |
+| Flashlight | Control Center (with its brightness levels) and the lock screen button |
+| Sensors | Auto-rotate in both directions, light, proximity (screen off at the ear; not yet tried in a real call), compass and step counter (both not yet tried by hand), through the ADSP |
+| Camera | Rear and front camera through the phone's own picture front end: photos (JPEG, 12 megapixels in good light), focus, zoom, Live Photos, and video with sound through the Venus encoder (H.264). Made for the test phone's sensors (S5KGM1, OV13855). Not yet: Portrait (depth sensor), HEIC |
+| Not yet | Fingerprint reader, AR (Measure crashes) |
 | Will not work | Siri's server side and the online content of Podcasts, Weather and Stocks: their servers want proof of a genuine Apple device, which this port does not fake |
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.
