@@ -1,5 +1,30 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## STATUS, 2026-12-31 (v0.2.0): about 70 % ported
+
+How it is counted: 31 features a user would notice, each worth the same: works = 1, partly = 0.5, not = 0. 17 work, 9 partly, 5 not: 21.5 of 31 = 69 %. It is a rough number: it says nothing about how much work the rest is. Count again when a line moves.
+
+- **Works (17):** start, microSD card, clock; CPU (the four big cores; the small ones cannot run XNU); screen and brightness; touch and buttons; battery and charging; USB network; Wi-Fi (WPA2); mobile data; calls; GPS; speaker, earpiece, microphone; wired headphones; flashlight; sensors: rotation, light, proximity; camera: photos, front and rear; video; Live Photos.
+- **Partly, still to do (9):**
+  - Texts: incoming work; outgoing are held back unless a file on the card allows them.
+  - GPU / Metal: missing: argument buffers, Metal Performance Shaders, multisampling, some Core Image effects; Photos: grey cells at the end of the grid; a shader our compiler does not know still ends the app.
+  - Bluetooth: pairing works; sound not tried.
+  - Compass and step counter: give values; not tried by hand.
+  - Wallpaper and widgets: no photo wallpaper (needs Metal Performance Shaders); some widgets crash or stay grey.
+  - Computer sync: pairing and file copy work; backups fail, no activation.
+  - Apps: most open; **Messages effects: "Happy New Year" plays its sound and Messages no longer crashes, whether the picture is drawn is not known (the user, 2026-12-31): look at it later**; Music with own songs not tried.
+  - Speed and stability: lock screen about 45 s after launchd starts; first opening of apps after a start is slow; longest run watched: one hour.
+  - Starting without a computer: v0.1.0-time image started from the boot partition without sound and USB; fixed since, not flashed again.
+- **Not yet (5):**
+  - Portrait: the depth sensor gives raw pictures, iOS does not get them yet: NEXT.
+  - Fingerprint reader: not started.
+  - AR: Measure crashes in ARKit.
+  - HEIC photos: the encoder makes H.264 only so far.
+  - Passcode and data protection: no Secure Enclave; not started.
+- **Smaller things open:** WPA3-only networks; Live Photo movies end early in good light; answering a call with the cable's button; the call screen's background in a real call; location with Wi-Fi on can be wrong.
+- **Not counted:** haptics (the test phone's motor is broken); Siri's answers, App Store and other Apple services that want proof of a genuine device (not worked around).
+- **On hold (the user):** everything since 2026-12-31 19:00; SIM tests (the plan has expired); headphones.
+
 ## Active lavender handoff, 2026-12-15
 
 - **Haptics: untested.** The test phone's vibration motor is broken (the user, 2026-12-17), so haptic/vibrator work cannot be verified on this unit. Do not treat a silent motor as a driver failure.
@@ -249,7 +274,7 @@
       - **RELEASE v0.2.0 (2026-12-31, the user's request):** kernel 0420 (CI 52912212173) + boot608.adt + the command line of payload608 without rtcoff, by `tools/mkrelease.py ... --no-clock [--debug]`. Scanned: no serial, address, Wi-Fi name or clock offset of the phone (the carrier names in the kernel are Qualcomm's list of modem settings, also in v0.1.0). Started from RAM: debug image: lock screen, home screen, Settings, Wi-Fi, camera, right time from the network; normal image: answers ping, takes no commands, its screen was not looked at by the agent. Neither was flashed. Releases/README.md has the new files, jobs and firmware; following it on a new card has not been tried.
         - New: tools/camera-tables.py makes the sensors' tables from Android's /vendor/lib; its result and the settings made from it are byte for byte those on the phone.
         - TRAP: with the display off, a screenshot over USB shows old text of the start and a dot, not black. That was taken for a hanging start twice on 2026-12-31 (18:42, 18:46; probably also the "slow start" of 17:05): press the power key first (`gpu key 0 150`).
-      - **HANDOFF 2026-12-31 19:00: EVERYTHING ON HOLD (user).** The phone runs the normal v0.2.0 image (volume down + power leads to fastboot; image 608 is the one for work). THE USER: Live Photos work. The user typed "Happy New Year" in Messages to see the effect; the result was not told, and the log of it is gone. NEXT, when the user says so: Portrait (depth sensor). SIM tests and headphones on hold.
+      - **HANDOFF 2026-12-31 19:00: EVERYTHING ON HOLD (user).** The phone runs the normal v0.2.0 image (volume down + power leads to fastboot; image 608 is the one for work). THE USER: Live Photos work. "Happy New Year" in Messages: its sound played, no crash; whether the effect was drawn is not known. To be looked at later (the user). Status and what is left: top of this file. NEXT, when the user says so: Portrait (depth sensor). SIM tests and headphones on hold.
       - **BATTERY (2026-12-30): 0-1 % after an evening of tests; the PC's USB port gives 500 mA, iOS uses that much itself.** Recovery with the light off gains about 350 mA (9 % an hour). READ the level before a series of tests (recovery: /sys/class/power_supply/battery/capacity), stop below 20 %, wait for the user's wall charger. Never switch CPU cores off in recovery: it restarts.
       - **CLEAN-UP AND SPEED, state 2026-12-30: CLEAN-UP DONE, everyday image 561 (sound and calls confirmed by the user); NOW FRAMES: CPU clock (0408-0410) and SweetMetal.** User's order: optimise everything, tests and stopgaps out first, then test all.
         - Found by reading: card 20 MB/s, polled (Linux: 80); touch polled every 10 ms; GPU waits by spinning and 1 ms naps; USB and radio threads woke 1000 times a second each, for ever; two busy waits of 2.5 s in the ADSP's start; GPU start 20 s and ADSP start 30 s after the kernel, whatever happened; frames shown by a 60 Hz software timer that knows nothing of the panel; text from the heap of a crashed SpringBoard/backboardd went into the log (private!); Apple's self-checks (MACH_ASSERT, XNUPOST) in the kernel.
