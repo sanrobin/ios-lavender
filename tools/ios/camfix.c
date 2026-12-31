@@ -31,6 +31,7 @@
 #define LOG "/private/var/sweet-mediaserverd.log"
 #include "hook.h"
 #include "scale.h"
+#include "turn.h"
 
 extern OSStatus VTPixelRotationSessionRotateSubImage(VTPixelRotationSessionRef, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect);
 
@@ -64,32 +65,6 @@ angle(VTPixelRotationSessionRef s)
 		CFRelease(v);
 	}
 	return a;
-}
-
-/* w x h points to t, in small squares: the next point of a line is dx bytes on in s, the next line dy */
-static void
-turn(uint8_t *t, size_t tstride, uint32_t w, uint32_t h, const uint8_t *s, ptrdiff_t dx, ptrdiff_t dy, uint32_t channels)
-{
-	enum { N = 32 };
-	for (uint32_t Y = 0; Y < h; Y += N) {
-		for (uint32_t X = 0; X < w; X += N) {
-			const uint32_t x1 = X + N < w ? X + N : w, y1 = Y + N < h ? Y + N : h;
-			for (uint32_t y = Y; y < y1; y++) {
-				const uint8_t *p = s + (ptrdiff_t)y * dy + (ptrdiff_t)X * dx;
-				if (channels == 1) {
-					uint8_t *o = t + y * tstride;
-					for (uint32_t x = X; x < x1; x++, p += dx) {
-						o[x] = *p;
-					}
-				} else {
-					uint16_t *o = (uint16_t *)(t + y * tstride);
-					for (uint32_t x = X; x < x1; x++, p += dx) {
-						o[x] = *(const uint16_t *)p;
-					}
-				}
-			}
-		}
-	}
 }
 
 static bool
@@ -137,6 +112,10 @@ plane(CVPixelBufferRef src, CGRect from, CVPixelBufferRef dst, CGRect to, int tu
 	const uint8_t *in = first;
 	size_t stride = (size_t)ss;
 
+	if (w == W && h == H && l == L && t == T && r == R && b == B) {         /* the viewfinder of a video: nothing to scale */
+		turn(d + Y * ds + X * channels, ds, w, h, first, side ? row : column, side ? column : row, channels);
+		return true;
+	}
 	if (side || !right || !down) {
 		stride = (w * channels + 63) & ~63ul;
 		if (room_size < stride * h) {

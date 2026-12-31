@@ -25,3 +25,6 @@ clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O3 -Wall -Wextra -fuse-ld=ll
 # in the Camera app: no HEIC, no Live Photos
 clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=lld -Wl,-adhoc_codesign -dynamiclib \
     -install_name /private/var/sweet-camapp.dylib -o "$1/camapp.dylib" "$D/camapp.c" -framework CoreFoundation
+# in Messages and its helper: previews of pictures as ASTC files
+clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=lld -Wl,-adhoc_codesign -dynamiclib \
+    -install_name /private/var/sweet-linear.dylib -o "$1/linear.dylib" "$D/linear.c" -framework CoreFoundation -framework CoreGraphics

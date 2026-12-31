@@ -105,7 +105,7 @@ def baseband_node():
     return node('baseband', [
         ('AAPL,phandle', u32(0x49504101)),
         ('sweet-clients', cstr('CommCenter')),          # may open SweetBaseband (kernel 0341) besides root
-        ('sweet-inserted', cstr('CommCenter') + cstr('locationd') + cstr('backboardd') + cstr('SpringBoard') + cstr('bluetoothd') + cstr('mediaserverd') + cstr('Camera')),      # get a variable from the kernel (0342): launchd drops DYLD_ ones
+        ('sweet-inserted', cstr('CommCenter') + cstr('locationd') + cstr('backboardd') + cstr('SpringBoard') + cstr('bluetoothd') + cstr('mediaserverd') + cstr('Camera') + cstr('MobileSMS') + cstr('IMTranscoderAgent')),      # get a variable from the kernel (0342): launchd drops DYLD_ ones
         ('sweet-inserted-variable', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-SweetBaseband.dylib')),
         ('sweet-var-locationd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-gpsmodel.dylib')),       # its own (0366)
         # the window server makes one picture of everything with the GPU: apps' own Metal layers (Maps) are not handed to the display alone
@@ -114,6 +114,8 @@ def baseband_node():
         ('sweet-var-bluetoothd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-bluefix.dylib')),        # else it crashes when turned off
         ('sweet-var-mediaserverd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-camfix.dylib')),       # the camera's pictures: no scaler chip
         ('sweet-var-Camera', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-camapp.dylib')),             # no HEIC, no Live Photos: no video encoder
+        ('sweet-var-MobileSMS', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-linear.dylib')),          # previews of pictures: no Metal device
+        ('sweet-var-IMTranscoderAgent', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-linear.dylib')),
         # 0419: these start only when the lock screen is there (it comes 10 s sooner). SpringBoard waits for something among
         # healthd ... aggregated, wcd ... swcd and nsurlsessiond ... symptomsd (NOTES.md, 2026-12-31): do not add those
         # not sweet-vided and sweet-camd: each needs one large piece of memory, which is there only at the start
