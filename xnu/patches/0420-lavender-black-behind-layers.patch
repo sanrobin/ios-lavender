@@ -1,0 +1,81 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0420: a frame without layers is black, not the messages of the start
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -234,6 +234,7 @@
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	bool          fHome;          /* 0420: the CPU's frame is on its way into the first buffer: show that when it is there */
+ 	/* topaz fade: cached copy of the last frame and a contiguous output frame */
+ 	IOBufferMemoryDescriptor *fFadeOrig;
+ 	/* kernel-drawn frames (console, fade) are double buffered like iOS's:
+@@ -707,6 +708,12 @@
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
++	IOLockUnlock(fb->fLock);
++	if (fb->fHome && fb->silverIdle()) {
++		fb->fHome = false;
++		sweet_flip_home();
++	}
++	IOLockLock(fb->fLock);
+ 	if (fb->fPowerOff) {
+ 		/*
+ 		 * topaz: fade in cached memory and flip whole frames to the MDP.
+@@ -1490,6 +1497,7 @@
+ 	}
+ 	bool by_gpu = fVig0 == NULL && nl == 1 && gpuPresent(rec);
+ 	if (by_gpu) {
++		fHome = false;
+ 		if (!fConsolePaused) {
+ 			int quiet = 0;
+ 			fConsolePaused = true;
+@@ -1507,7 +1515,6 @@
+ 		}
+ 		return true;
+ 	}
+-	sweet_flip_home();
+ 	IOLockLock(fLock);
+ 	fLastVA = NULL;
+ 	IOLockUnlock(fLock);
+@@ -1533,6 +1540,29 @@
+ 		}
+ 	}
+ 
++	/*
++	 * 0420: what no layer covers is black. The shadow frame still held the kernel's messages of the start, and a frame
++	 * without layers (iOS sends one when the display goes off, in a call with every "near" of the proximity sensor)
++	 * brought them to the screen.
++	 */
++	bool full = false;
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS && !full; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		if ((mask & (1u << layer)) && id != 0 && (int32_t)get32(b, 0) <= 0 && (int32_t)get32(b, 4) <= 0 &&
++		    (int32_t)get32(b, 8) >= (int32_t)fLogicalW && (int32_t)get32(b, 12) >= (int32_t)fLogicalH) {
++			SweetSurface *s = sweet_surface_copy(id);
++			full = s != NULL && s != fSurface && s->kernelAddress() != 0;
++			OSSafeReleaseNULL(s);
++		}
++	}
++	if (!full) {
++		volatile uint64_t *px = (volatile uint64_t *)dst;       /* not bzero: may be uncached */
++		for (size_t i = 0; i < (size_t)fRowBytes * fHeight / 8; i++) {
++			px[i] = 0;
++		}
++	}
++
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -1626,6 +1656,7 @@
+ 	} else if (fShadow != NULL) {
+ 		silverPost();
+ 	}
++	fHome = true;           /* 0420: not before the copy is done: the first buffer still has an older frame */
+ 	return false;
+ }
+ 
