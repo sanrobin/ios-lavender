@@ -1,0 +1,201 @@
+--- a/src/compiler/air/air_intrinsics.c	2026-12-31 10:17:48.211637640 +0000
++++ b/src/compiler/air/air_intrinsics.c	2026-12-31 10:17:48.214217274 +0000
+@@ -1702,6 +1702,9 @@
+       uint64_t bytes;
+       if (!air_const_uint(in->operands[3], &bytes))
+          return air_error(c, "intrinsic: memcpy of a run-time length");
++      int slots = air_slot_copy(c, dst, src, bytes);
++      if (slots)
++         return slots > 0;
+       /* in 4-byte pieces, which is what every memcpy in the corpus is a
+        * multiple of (they copy float vectors out of constant buffers)
+        */
+--- a/src/compiler/air/air_private.h	2026-12-31 10:17:48.211849377 +0000
++++ b/src/compiler/air/air_private.h	2026-12-31 10:17:48.214609692 +0000
+@@ -381,6 +381,8 @@
+ bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
+ bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr ptr, struct air_ptr *out);
+ struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
++/* a memcpy between two locals that hold pointers: 1 done, 0 not of that kind, -1 with an error */
++int air_slot_copy(struct air_ctx *c, const struct air_val *dst, const struct air_val *src, uint64_t bytes);
+ 
+ /* air.* and llvm.* calls; the result is set on the instruction by the callee */
+ bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
+--- a/src/compiler/air/air_to_nir.c	2026-12-31 10:17:48.211390866 +0000
++++ b/src/compiler/air/air_to_nir.c	2026-12-31 10:17:48.213958698 +0000
+@@ -411,6 +411,99 @@
+    return NULL;
+ }
+ 
++/* The type of what lies at byte OFF of T and is no struct or array itself, and
++ * where it starts; NULL for padding and past the end. */
++static const struct air_type *
++type_leaf(struct air_ctx *c, const struct air_type *t, uint64_t off, uint64_t *start)
++{
++   *start = 0;
++   for (unsigned depth = 0; t && depth < 32; depth++) {
++      uint64_t base = 0;
++      if (t->kind == AIR_TYPE_STRUCT) {
++         unsigned i = 0;
++         for (; i < t->num_members; i++) {
++            base = air_struct_member_offset(c->m, t, i);
++            if (off >= base && off < base + air_type_alloc_size(c->m, t->members[i]))
++               break;
++         }
++         if (i == t->num_members)
++            return NULL;
++         t = t->members[i];
++      } else if (t->kind == AIR_TYPE_ARRAY) {
++         uint64_t es = air_type_alloc_size(c->m, t->elem);
++         if (!es || off / es >= t->count)
++            return NULL;
++         base = off / es * es;
++         t = t->elem;
++      } else {
++         return t;
++      }
++      *start += base;
++      off -= base;
++   }
++   return NULL;
++}
++
++/* A memcpy between two slots (the array of textures that PhotosUICore's
++ * fragment_main puts into its context): value by value. Both sides must name
++ * whole values of one type at the same distances. */
++int
++air_slot_copy(struct air_ctx *c, const struct air_val *dst, const struct air_val *src, uint64_t bytes)
++{
++   unsigned ds, ss;
++   uint64_t dof, sof;
++   if (!slot_at_const(c, dst, &ds, &dof) || !slot_at_const(c, src, &ss, &sof))
++      return 0;
++   for (uint64_t at = 0; at < bytes;) {
++      uint64_t start;
++      const struct air_type *t = type_leaf(c, c->slots[ss].type, sof + at, &start);
++      uint64_t size = t ? air_type_alloc_size(c->m, t) : 0;
++      if (!t || start != sof + at || size == 0 || at + size > bytes) {
++         air_error(c, "intrinsic: memcpy of part of a value in a local that holds a pointer");
++         return -1;
++      }
++      struct air_val **from = slot_cell(c, ss, sof + at, t);
++      struct air_val *v = from ? *from : NULL;
++      struct air_val **to = slot_cell(c, ds, dof + at, t);
++      if (!v || !to) {
++         air_error(c, "intrinsic: memcpy between locals that hold pointers: byte %u %s", (unsigned)at,
++                   v ? "is something else at the destination" : "was not written");
++         return -1;
++      }
++      *to = v;
++      at += size;
++   }
++   return 1;
++}
++
++static struct air_val *air_val_ptr_select(struct air_ctx *c, nir_def *cond,
++                                          struct air_val *a, struct air_val *b);
++
++/* A pointer loaded from a slot at an offset known only at run time: the choice
++ * of all it can be, which are the pointers to WANT's pointee in there (a 3D
++ * texture is not a candidate where a 2D one is asked for). Past the end is
++ * undefined in the source; the last one is taken. */
++static struct air_val *
++slot_choose(struct air_ctx *c, unsigned s, nir_def *offset, const struct air_type *want)
++{
++   if (!want || want->kind != AIR_TYPE_POINTER)
++      return NULL;
++   struct air_val *res = NULL;
++   uint64_t size = air_type_alloc_size(c->m, c->slots[s].type);
++   unsigned found = 0;
++   for (uint64_t at = size; at-- > 0;) {
++      uint64_t start;
++      const struct air_type *t = type_leaf(c, c->slots[s].type, at, &start);
++      if (!t || start != at || t->kind != AIR_TYPE_POINTER || t->addrspace != want->addrspace ||
++          t->elem != want->elem)
++         continue;
++      struct air_val **cell = slot_cell(c, s, at, t);
++      if (!cell || !*cell || (*cell)->kind != AIR_VAL_PTR || ++found > 16)
++         return NULL;
++      res = res ? air_val_ptr_select(c, nir_ieq_imm(&c->b, offset, at), *cell, res) : *cell;
++   }
++   return res;
++}
+ 
+ /* -- values ------------------------------------------------------------- */
+ 
+@@ -3061,6 +3154,31 @@
+    return true;
+ }
+ 
++/* The textures of an `array<texture2d<...>, N>` argument, one binding after the
++ * other, in the shape of the argument's type T. */
++static struct air_val *
++texture_tree(struct air_ctx *c, const struct air_type *t, struct air_ptr *next, unsigned *left)
++{
++   if (t && t->kind == AIR_TYPE_POINTER && *left) {
++      struct air_val *v = air_val_ptr(c, *next);
++      next->binding++;
++      --*left;
++      return v;
++   }
++   if (!t || (t->kind != AIR_TYPE_ARRAY && t->kind != AIR_TYPE_STRUCT))
++      return NULL;
++   uint64_t n = t->kind == AIR_TYPE_ARRAY ? t->count : t->num_members;
++   if (n > *left)
++      return NULL;
++   struct air_val *agg = air_val_agg(c, n);
++   for (unsigned i = 0; agg && i < n; i++) {
++      agg->elems[i] = texture_tree(c, t->kind == AIR_TYPE_ARRAY ? t->elem : t->members[i], next, left);
++      if (!agg->elems[i])
++         return NULL;
++   }
++   return agg;
++}
++
+ static bool
+ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
+ {
+@@ -3199,6 +3317,28 @@
+          .binding = index,
+          .is_image = write,
+       };
++      /* an array of textures: the argument points to a local that holds them */
++      uint64_t many = 1;
++      int loc = md_key(node, "air.location_index");
++      if (loc >= 0 && md_int(node, loc + 2, &many) && many > 1 && t->kind == AIR_TYPE_POINTER &&
++          t->elem && (t->elem->kind == AIR_TYPE_ARRAY || t->elem->kind == AIR_TYPE_STRUCT)) {
++         unsigned left = many > 128 ? 0 : (unsigned)many;
++         struct air_ptr next = p;
++         struct air_val *tree = texture_tree(c, t->elem, &next, &left);
++         if (!tree || left)
++            return air_error(c, "interface: an array of %u textures in an argument of another shape", (unsigned)many);
++         if (md_key_global(c->m, node, "air.location_index") >= 0)
++            return air_error(c, "interface: an array of textures whose air.location_index is computed");
++         for (unsigned i = 0; i < many; i++) {
++            if (!add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + i, 0,
++                              sample || read, write, param, node))
++               return false;
++         }
++         struct air_ptr sp = { .class = AIR_PTR_SLOT, .binding = new_slot(c, t->elem, NULL), .pointee = t->elem };
++         c->slots[sp.binding].val = tree;
++         c->params[param] = air_val_ptr(c, sp);
++         return true;
++      }
+       struct air_resource *r = add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
+                                             sample || read, write, param, node);
+       c->params[param] = air_val_ptr(c, p);
+@@ -4896,6 +5036,14 @@
+             return air_error(c, "instruction: a load from a member of a local that "
+                                 "holds a pointer and has not been written");
+       }
++      if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT && p->ptr.offset &&
++          p->ptr.binding < c->num_slots) {
++         struct air_val *v = slot_choose(c, p->ptr.binding, p->ptr.offset, in->base.type);
++         if (v) {
++            air_set(c, &in->base, v);
++            return true;
++         }
++      }
+       if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT)
+          return air_error(c, "instruction: a load at an offset into a local that holds "
+                              "a pointer which does not name one of its members, so "

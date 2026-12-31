@@ -395,6 +395,26 @@ widen_output(nir_builder *b, nir_intrinsic_instr *in, void *data)
 }
 
 /*
+ * The fragment side of the same for a flat half (alpha in Photos' fragment_main): ldlv has only a 32-bit type here, and
+ * into a half register it would keep a part of the bits. Read whole, then made smaller.
+ */
+static bool
+widen_flat_input(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+	(void)data;
+	if (in->intrinsic != nir_intrinsic_load_input || in->def.bit_size != 16) {
+		return false;
+	}
+	b->cursor = nir_after_instr(&in->instr);
+	const nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_dest_type(in));
+	in->def.bit_size = 32;
+	nir_intrinsic_set_dest_type(in, t | 32);
+	nir_def *v = t == nir_type_int || t == nir_type_uint ? nir_u2u16(b, &in->def) : nir_f2f16(b, &in->def);
+	nir_def_rewrite_uses_after(&in->def, v, v->parent_instr);
+	return true;
+}
+
+/*
  * QuartzCore's uber shader samples with bias(lod_bias), and lod_bias is NaN when the pipeline has none
  * (fc_has_lod_bias 0): a constant NaN bias means no bias. What the a5xx does with a NaN there is not known.
  */
@@ -854,6 +874,8 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	}
 	if (stage == MESA_SHADER_VERTEX) {
 		NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_output, nir_metadata_control_flow, NULL);
+	} else if (stage == MESA_SHADER_FRAGMENT) {
+		NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_flat_input, nir_metadata_control_flow, NULL);
 	}
 	ir3_finalize_nir(compiler, &nopts, nir);
 	bool ubos = false;

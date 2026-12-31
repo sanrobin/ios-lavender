@@ -64,6 +64,7 @@ if [ ! -f "$SRC/.air-$HAKIOS" ]; then
 	cp -r "$HK/air" "$SRC/src/compiler/air"
 	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-clip-distance.patch"
 	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-phi-constants.patch"
+	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-texture-arrays.patch"
 	touch "$SRC/.air-$HAKIOS"
 fi
 [ -x venv/bin/python3 ] || { python3 -m venv venv; venv/bin/pip -q install meson mako pyyaml packaging; }

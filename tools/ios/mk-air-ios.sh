@@ -40,6 +40,7 @@ if [ ! -f "$SRC/.air-$HAKIOS" ]; then
 	cp -r "$HK/air" "$SRC/src/compiler/air"
 	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-clip-distance.patch"
 	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-phi-constants.patch"
+	patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$D/air-texture-arrays.patch"
 	cp -r "$HK/hakios-drm" "$SRC/src/hakios-drm"
 	touch "$SRC/.air-$HAKIOS"
 fi

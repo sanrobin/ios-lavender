@@ -2368,6 +2368,11 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 	warm = owner->cb.draws == before ? warm : 0;    /* a draw of another kind came between */
 }
 - (void)setFragmentTexture:(id)t atIndex:(uint64_t)i { keep(owner, t); [self turned:t]; bind_slot(ftexs, SWC_TEXS, t, i); }
+- (void)setFragmentTexture:(id)t atTextureIndex:(uint64_t)i samplerState:(id)s atSamplerIndex:(uint64_t)k
+{
+	[self setFragmentTexture:t atIndex:i];
+	[self setFragmentSamplerState:s atIndex:k];
+}
 - (void)setVertexTexture:(id)t atIndex:(uint64_t)i { keep(owner, t); [self turned:t]; bind_slot(vtexs, SWC_TEXS, t, i); }
 - (void)setFragmentSamplerState:(id)s atIndex:(uint64_t)i { keep(owner, s); bind_slot(fsamps, SWC_SAMPS, s, i); }
 - (void)setVertexSamplerState:(id)s atIndex:(uint64_t)i { keep(owner, s); bind_slot(vsamps, SWC_SAMPS, s, i); }
@@ -3130,7 +3135,8 @@ stencil_face(id s, uint32_t *mask)
  * One plane of a surface with several: the camera's and films' pictures, brightness (R8Unorm) and colours (RG8Unorm) apart.
  * The kernel's answer has the whole surface; where the planes are IOSurface knows. Read in place, if the rows fit the GPU.
  * Now and then one of the camera's buffers has memory in many pieces, out of the GPU's reach: that one is read from a copy (see
- * refresh). Left out, the viewfinder was black each time it came round: twice a second.
+ * refresh). Left out, the viewfinder was black each time it came round: twice a second. So are planes whose rows are no
+ * multiple of 64 bytes (the small pictures in Photos).
  */
 - (id)planeCopy:(void *)surface format:(uint32_t)f size:(uint32_t)cpp width:(uint32_t)w height:(uint32_t)h rows:(uint32_t)row at:(uint64_t)at
 {
@@ -3150,14 +3156,15 @@ stencil_face(id s, uint32_t *mask)
 		return v;
 	}
 	x = make([SweetMetalTexture class]);
-	if (sg_buffer_new(&dev, &x->b, (uint64_t)row * h) != 0) {
+	const uint32_t pitch = (row + 63) & ~63u;
+	if (sg_buffer_new(&dev, &x->b, (uint64_t)pitch * h) != 0) {
 		say("SweetMetal: no memory for the copy of a plane");
 		[x release];
 		return (id)0;
 	}
 	x->width = w;
 	x->height = h;
-	x->pitch = row;
+	x->pitch = pitch;
 	x->from = row;
 	x->at = at;
 	x->format = f;
@@ -3185,7 +3192,9 @@ stencil_face(id s, uint32_t *mask)
 	struct sg_surface info = { 0 };
 	int r = -1;
 	SweetMetalTexture *x = make([SweetMetalTexture class]);
-	if (plane < IOSurfaceGetPlaneCount(surface) && cpp && w && h && w <= 16384 && h <= 16384 && w * cpp <= row && !(row & 63) && !(at & 63)) {
+	const BOOL fits = plane < IOSurfaceGetPlaneCount(surface) && cpp && w && h && w <= 16384 && h <= 16384 && w * cpp <= row;
+	const BOOL copied = fits && ((row | at) & 63) && !((row | at) & 7);
+	if (fits && !((row | at) & 63)) {
 		os_unfair_lock_lock(&surf_lock);
 		r = sg_surface_gpu(&dev, IOSurfaceGetID(surface), &x->b, &info);
 		if (r == 0) {
@@ -3194,7 +3203,7 @@ stencil_face(id s, uint32_t *mask)
 		}
 		os_unfair_lock_unlock(&surf_lock);
 	}
-	if (r && r != -1 && row <= 65536 && at + row * h <= IOSurfaceGetAllocSize(surface)) {
+	if (r && (r != -1 || copied) && row <= 65536 && at + row * h <= IOSurfaceGetAllocSize(surface)) {
 		[x release];
 		return [self planeCopy:surface format:f size:cpp width:(uint32_t)w height:(uint32_t)h rows:(uint32_t)row at:at];
 	}
