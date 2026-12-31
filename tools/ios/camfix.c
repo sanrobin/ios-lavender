@@ -3,7 +3,7 @@
  *
  * The camera's pictures are turned, cut and scaled for the screen by VideoToolbox's rotation session, which needs Apple's scaler
  * chip; there is none, and it has no other way for a part of a picture (zoom). That function's start becomes a jump to the one here,
- * for 8-bit 4:2:0 pictures in two planes. Whole pictures VideoToolbox turns itself.
+ * for 8-bit 4:2:0 pictures in two planes, whole ones too (VideoToolbox's function for those ends there).
  *
  * The node for the small pictures of the filters wants a Metal filter object and uses it unchecked. This service has no Metal
  * device (with one, its portrait and depth parts abort: they know Apple's GPUs only), so the node's preparation is left out.
@@ -162,7 +162,16 @@ rotate_sub(VTPixelRotationSessionRef s, CVPixelBufferRef src, CGRect from, CVPix
 	static uint32_t count;
 	bool done = false;
 
-	if (s == NULL || src == NULL || dst == NULL || !two_planes(src) || CVPixelBufferGetPixelFormatType(src) != CVPixelBufferGetPixelFormatType(dst)) {
+	if (s == NULL || src == NULL || dst == NULL) {
+		return NO_WAY;
+	}
+	const OSType f = CVPixelBufferGetPixelFormatType(src), g = CVPixelBufferGetPixelFormatType(dst);
+	if (!two_planes(src) || f != g) {
+		static uint32_t strange;
+		if (strange++ < 20) {
+			note("not done: %zux%zu of kind %08x -> %zux%zu of kind %08x\n", CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src), f,
+			    CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), g);
+		}
 		return NO_WAY;
 	}
 	const int turned = angle(s);
@@ -387,6 +396,39 @@ unsteady(void)
 	}
 }
 
+/*
+ * For a video the turned picture on the screen is wanted in ten bits, packed ('p420', the iPhone X's screen). The camera gives eight
+ * bits and the scaling here makes no others: every such picture was dropped and the screen stood still. Other kinds are left out.
+ */
+static void (*wish)(id, SEL, CFArrayRef);
+
+static void
+eight_bits(id self, SEL s, CFArrayRef kinds)
+{
+	const int32_t mine[] = { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange };
+	CFMutableArrayRef a = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+	bool ten = false;
+	for (CFIndex i = 0; kinds != NULL && i < CFArrayGetCount(kinds); i++) {
+		const CFNumberRef n = CFArrayGetValueAtIndex(kinds, i);
+		int32_t v = 0;
+		(void)CFNumberGetValue(n, kCFNumberSInt32Type, &v);
+		if (v == 'p420' || v == 'pf20' || v == 'x420' || v == 'xf20') {
+			ten = true;
+		} else {
+			CFArrayAppendValue(a, n);
+		}
+	}
+	for (uint32_t i = 0; ten && i < 2; i++) {
+		const CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &mine[i]);
+		if (!CFArrayContainsValue(a, CFRangeMake(0, CFArrayGetCount(a)), n)) {
+			CFArrayAppendValue(a, n);
+		}
+		CFRelease(n);
+	}
+	wish(self, s, ten ? a : kinds);
+	CFRelease(a);
+}
+
 /* the classes are there when CMCapture is; asked again until then */
 static void
 filters(void *times)
@@ -403,6 +445,13 @@ filters(void *times)
 	}
 	trace();
 	unsteady();
+	const Class turner = objc_getClass("BWPixelTransferNode");
+	const Method k = turner != NULL ? class_getInstanceMethod(turner, sel_registerName("setPreferredOutputPixelFormats:")) : NULL;
+	if (k != NULL) {
+		wish = (void (*)(id, SEL, CFArrayRef))method_getImplementation(k);
+		method_setImplementation(k, (IMP)eight_bits);
+	}
+	note("ten bits for the screen are %s\n", k != NULL ? "left out" : "not as expected");
 	const Class gnr = objc_getClass("BWGNRNode");
 	const Method reduce = gnr != NULL ? class_getInstanceMethod(gnr, sel_registerName("renderSampleBuffer:forInput:")) : NULL;
 	if (reduce != NULL) {
