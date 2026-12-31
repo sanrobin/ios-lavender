@@ -1130,6 +1130,12 @@ static const struct texfmt { uint8_t mtl, tfmt, swiz[4], cpp, srgb; } texfmts[] 
 	{ 250, TFMT5_16_UNORM, SW(X, ZERO, ZERO, ONE), 2, 0 },          /* Depth16Unorm */
 	{ 252, TFMT5_32_FLOAT, SW(X, ZERO, ZERO, ONE), 4, 0 },          /* Depth32Float */
 	{ 4, TFMT5_32_FLOAT, SW(X, ZERO, ZERO, ONE), 4, 0 },            /* 260 & 255, Depth32Float_Stencil8: the depth plane (texfmt_of) */
+	/* compressed (0 bytes a pixel: see swc_block_format): pairs of ASTC_wxh_sRGB, ASTC_wxh_LDR */
+#define ASTC(n, t) { 186 + (n), t, SW(X, Y, Z, W), 0, 1 }, { 204 + (n), t, SW(X, Y, Z, W), 0, 0 }
+	ASTC(0, TFMT5_ASTC_4x4), ASTC(1, TFMT5_ASTC_5x4), ASTC(2, TFMT5_ASTC_5x5), ASTC(3, TFMT5_ASTC_6x5), ASTC(4, TFMT5_ASTC_6x6),
+	ASTC(6, TFMT5_ASTC_8x5), ASTC(7, TFMT5_ASTC_8x6), ASTC(8, TFMT5_ASTC_8x8), ASTC(9, TFMT5_ASTC_10x5), ASTC(10, TFMT5_ASTC_10x6),
+	ASTC(11, TFMT5_ASTC_10x8), ASTC(12, TFMT5_ASTC_10x10), ASTC(13, TFMT5_ASTC_12x10), ASTC(14, TFMT5_ASTC_12x12),
+#undef ASTC
 #undef SW
 };
 
@@ -1157,6 +1163,20 @@ swc_texture_format(uint32_t mtl)
 {
 	const struct texfmt *f = texfmt_of(mtl);
 	return f ? f->cpp : 0;
+}
+
+uint32_t
+swc_block_format(uint32_t mtl, uint32_t *w, uint32_t *h)
+{
+	static const uint8_t sides[15][2] = { { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 0, 0 }, { 8, 5 }, { 8, 6 }, { 8, 8 },
+		{ 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 } };
+	const uint32_t n = mtl >= 204 ? mtl - 204 : mtl - 186;
+	if (mtl < 186 || n >= 15 || !sides[n][0]) {
+		return 0;
+	}
+	*w = sides[n][0];
+	*h = sides[n][1];
+	return 16;
 }
 
 /* Mesa fd5_texture.c fd5_sampler_state_create (MIT) */
@@ -1999,7 +2019,7 @@ swc_emit_compute(const struct swc_shader *s, uint64_t code, const struct swc_dis
 		}
 		const struct swc_texture *t = &b->tex[i];
 		const struct texfmt *f = texfmt_of(t->format);
-		if (!t->gpu || !f || f->srgb || t->format >= 250) {
+		if (!t->gpu || !f || !f->cpp || f->srgb || t->format >= 250) {
 			snprintf(err, errlen, "writes texture %u: %s", i, t->gpu ? "its format is not served" : "none bound");
 			return 0;
 		}

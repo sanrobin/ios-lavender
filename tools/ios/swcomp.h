@@ -113,6 +113,8 @@ struct swc_bindings {                   /* what one stage has bound */
 };
 /* bytes a pixel of a MTLPixelFormat the shaders can sample; 0 if not served */
 uint32_t swc_texture_format(uint32_t mtl);
+/* 16 if MTL is a compressed format (ASTC, not HDR), with the pixels a block of 16 bytes covers; else 0 */
+uint32_t swc_block_format(uint32_t mtl, uint32_t *w, uint32_t *h);
 /* 0 if the descriptor asks for something not served */
 int swc_sampler_state(const struct swc_sampler_desc *d, struct swc_sampler *s);
 /* the texture slot to bind the render target to: the shader reads it ([[color(0)]]); -1 if not */

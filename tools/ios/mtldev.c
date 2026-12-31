@@ -1238,6 +1238,56 @@ metal_textures(struct sg_device *d, id dev)
 		check_pixels(d, dev, t, vs, fs[0], 1);
 	}
 
+	/*
+	 * compressed, 100x60 of ASTC 4x4: every block one colour of its own (a void-extent block). Once handed over in rows, once laid out
+	 * in memory as the driver says and taken from there; that layout must give the rows back, too.
+	 */
+	{
+		static uint16_t blocks[15 * 25][8], back[15 * 25][8];
+		static uint8_t laid[16384] __attribute__((aligned(16384)));
+		for (int i = 0; i < 15 * 25; i++) {
+			const uint16_t c[8] = { 0xfdfc, 0xffff, 0xffff, 0xffff, (uint16_t)(i % 25 * 10 * 257), (uint16_t)(i / 25 * 17 * 257), 0x8080, 0xffff };
+			for (int k = 0; k < 8; k++) {
+				blocks[i][k] = c[k];
+			}
+		}
+		for (int i = 0; i < 65536; i++) {
+			const int x = (2 * (i & 255) + 1) * 100 / 512 / 4, y = (2 * (i >> 8) + 1) * 60 / 512 / 4;
+			expect[i] = 0xff000080u | (uint32_t)(x * 10) << 16 | (uint32_t)(y * 17) << 8;
+		}
+		id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, int))objc_msgSend)(objc_getClass("MTLTextureDescriptor"),
+		    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 204, 100, 60, 0);
+		const MTLRegion all = { 0, 0, 0, 100, 60, 1 };
+		id t1 = ((id (*)(id, SEL, id))objc_msgSend)(dev, SEL_("newTextureWithDescriptor:"), td);
+		((void (*)(id, SEL, MTLRegion, uint64_t, const void *, uint64_t))objc_msgSend)(t1,
+		    SEL_("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), all, 0, blocks, 25 * 16);
+		id lay = ((id (*)(id, SEL, id, int))objc_msgSend)(dev, SEL_("newTextureLayoutWithDescriptor:isHeapOrBufferBacked:"), td, 0);
+		const uint64_t size = lay ? ((uint64_t (*)(id, SEL))objc_msgSend)(lay, SEL_("size")) : 0;
+		id t2 = 0;
+		int bad = -1;
+		if (size && size <= sizeof(laid)) {
+			((void (*)(id, SEL, const void *, uint64_t, uint64_t, uint64_t, void *, uint64_t, uint64_t, MTLRegion))objc_msgSend)(lay,
+			    SEL_("copyFromLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:toTextureMemory:textureSlice:textureLevel:textureRegion:"),
+			    blocks, 0, 25 * 16, 0, laid, 0, 0, all);
+			((void (*)(id, SEL, const void *, uint64_t, uint64_t, MTLRegion, void *, uint64_t, uint64_t, uint64_t))objc_msgSend)(lay,
+			    SEL_("copyFromTextureMemory:textureSlice:textureLevel:textureRegion:toLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:"),
+			    laid, 0, 0, all, back, 0, 25 * 16, 0);
+			bad = 0;
+			for (int i = 0; i < 15 * 25 * 8; i++) {
+				bad += ((const uint16_t *)blocks)[i] != ((const uint16_t *)back)[i];
+			}
+			t2 = ((id (*)(id, SEL, void *, uint64_t, id, id))objc_msgSend)(dev, SEL_("newTextureWithBytesNoCopy:length:descriptor:deallocator:"),
+			    laid, sizeof(laid), td, 0);
+		}
+		snprintf(t, sizeof(t), "mtldev: texture layout, ASTC 4x4: %llu bytes, %d wrong: %s", (unsigned long long)size, bad, bad ? "FAIL" : "PASS");
+		sg_log(d, t);
+		quad(v, 0, 0, 1, 1);
+		with.tex = t1;
+		check_pixels(d, dev, "texture, ASTC 4x4", vs, fs[0], 1);
+		with.tex = t2;
+		check_pixels(d, dev, "texture, ASTC 4x4 laid out", vs, fs[0], 1);
+	}
+
 	/* mipmaps: every level its own colour, picked by how many texels a pixel covers; 48x40 has rows padded to 64 bytes */
 	{
 		static uint32_t one[48 * 40];

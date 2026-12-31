@@ -15,6 +15,7 @@
 #include <objc/runtime.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include "linear.h"     /* the wallpaper's blurred copies: behind the call screen it was black */
 
 #define OP_TORCH_ON     0x605   /* SetTorchManualLevel: channel, level */
 #define OP_TORCH_OFF    0x602   /* DisableTorch: channel */
@@ -123,6 +124,7 @@ put(Class c, const char *name, void *f)
 __attribute__((constructor)) static void
 sweet_flashlight(void)
 {
+	(void)linear_pictures();
 	(void)dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_LAZY);
 	Class c = objc_getClass("AVFlashlight");
 	if (c == Nil) {

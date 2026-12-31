@@ -772,6 +772,7 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	SweetMetalTexture *parent;      /* a view: its pixels are the parent's */
 	SweetMetalTexture *flat;        /* a turned texture of a surface: the surface as it lies in memory (see turn_out) */
 	uint32_t turn;                  /* the descriptor's rotation, quarters: 1 or 3; else 0 */
+	uint32_t bw, bh;                /* a compressed format: the pixels of a block, cpp its bytes, pitch a row of blocks; else 0 */
 }
 @end
 
@@ -833,6 +834,28 @@ level_at(uint32_t pitch, uint32_t height, uint32_t l)
 	return at;
 }
 extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
+
+/* a texture's size in what lies in its memory: pixels, or blocks of a compressed format */
+static uint64_t
+across(const SweetMetalTexture *t)
+{
+	return t->bw ? (t->width + t->bw - 1) / t->bw : t->width;
+}
+static uint64_t
+down(const SweetMetalTexture *t)
+{
+	return t->bw ? (t->height + t->bh - 1) / t->bh : t->height;
+}
+static void
+in_blocks(const SweetMetalTexture *t, MTLOrigin *o, MTLSize *n)
+{
+	if (t->bw) {
+		n->width = (o->x % t->bw + n->width + t->bw - 1) / t->bw;
+		n->height = (o->y % t->bh + n->height + t->bh - 1) / t->bh;
+		o->x /= t->bw;
+		o->y /= t->bh;
+	}
+}
 
 @implementation SweetMetalTexture
 - (void)dealloc
@@ -901,8 +924,11 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 }
 - (id)newTextureViewWithPixelFormat:(uint64_t)f
 {
-	uint32_t c = swc_texture_format((uint32_t)f);
-	if (c != cpp) {
+	uint32_t c = swc_texture_format((uint32_t)f), w = 0, h = 0;
+	if (bw) {
+		c = swc_block_format((uint32_t)f, &w, &h);
+	}
+	if (c != cpp || w != bw || h != bh) {
 		char t[120];
 		snprintf(t, sizeof(t), "SweetMetal: view of format %u as %llu: refused", format, (unsigned long long)f);
 		say(t);
@@ -923,6 +949,8 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 	v->rows = rows;
 	v->soff = soff;
 	v->spitch = spitch;
+	v->bw = bw;
+	v->bh = bh;
 	v->format = (uint32_t)f;
 	v->parent = [(parent ? parent : self) retain];
 	return v;
@@ -958,6 +986,7 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 }
 - (void)getBytes:(void *)out bytesPerRow:(uint64_t)bpr fromRegion:(MTLRegion)r mipmapLevel:(uint64_t)l
 {
+	const uint64_t width = across(self), height = down(self);
 	if (l && l < levels) {
 		id v = [self sweetLevel:l];
 		[v getBytes:out bytesPerRow:bpr fromRegion:r mipmapLevel:0];
@@ -967,6 +996,7 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 	if (!b.cpu && sg_buffer_map(&dev, &b)) {
 		return;
 	}
+	in_blocks(self, &r.origin, &r.size);
 	sg_buffer_read(&dev, &b);
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
 		const volatile unsigned char *src = (const volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * cpp;
@@ -1003,6 +1033,7 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(uint64_t)l withBytes:(const void *)in bytesPerRow:(uint64_t)bpr
 {
+	const uint64_t width = across(self), height = down(self);
 	if (l && l < levels) {
 		id v = [self sweetLevel:l];
 		[v replaceRegion:r mipmapLevel:0 withBytes:in bytesPerRow:bpr];
@@ -1012,12 +1043,60 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 		return;
 	}
 	(parent ? parent : self)->dirty = 1;
+	in_blocks(self, &r.origin, &r.size);
 	for (uint64_t y = 0; y < r.size.height && r.origin.y + y < height; y++) {
 		volatile unsigned char *dst = (volatile unsigned char *)b.cpu + base + (r.origin.y + y) * pitch + r.origin.x * cpp;
 		const unsigned char *src = (const unsigned char *)in + y * bpr;
 		for (uint64_t i = 0; i < r.size.width * cpp && r.origin.x * cpp + i < (uint64_t)width * cpp; i++) {
 			dst[i] = src[i];
 		}
+	}
+}
+@end
+
+/* MTLTextureLayout: rows of blocks one after the other, as our textures have them */
+@interface SweetMetalLayout : SweetObject {
+@public
+	struct { uint32_t cpp, bw, bh, cols, rows, pitch; } t;
+}
+- (uint64_t)size;
+@end
+@implementation SweetMetalLayout
+- (uint64_t)size { return (uint64_t)t.pitch * t.rows; }
+- (uint64_t)alignment { return 16384; }
+- (void)initializeTextureMemory:(void *)p { memset(p, 0, (uint64_t)t.pitch * t.rows); }
+- (void)finalizeTextureMemory:(void *)p { (void)p; }
+/* kept in the files: one with another mark is made anew. Change it with the layout */
+- (NSRange)watermark { return (NSRange){ 0x4c65657477530001ull, 0x524f5753ull }; }
+/* the pictures come whole or in strips: both sides are rows of blocks */
+- (void)rows:(MTLRegion)r linear:(unsigned char *)a row:(uint64_t)bpr memory:(unsigned char *)m into:(BOOL)into
+{
+	const uint64_t x = r.origin.x / t.bw, y = r.origin.y / t.bh;
+	if (x >= t.cols || y >= t.rows) {
+		return;
+	}
+	uint64_t w = (r.size.width + t.bw - 1) / t.bw, h = (r.size.height + t.bh - 1) / t.bh;
+	w = w < t.cols - x ? w : t.cols - x;
+	h = h < t.rows - y ? h : t.rows - y;
+	for (uint64_t i = 0; i < h; i++) {
+		unsigned char *q = m + (y + i) * t.pitch + x * t.cpp, *p = a + i * bpr;
+		memcpy(into ? q : p, into ? p : q, w * t.cpp);
+	}
+}
+- (void)copyFromLinearBytes:(const void *)a linearOffset:(uint64_t)o linearBytesPerRow:(uint64_t)bpr linearBytesPerImage:(uint64_t)bpi
+    toTextureMemory:(void *)m textureSlice:(uint64_t)s textureLevel:(uint64_t)l textureRegion:(MTLRegion)r
+{
+	(void)bpi;
+	if (!s && !l) {
+		[self rows:r linear:(unsigned char *)a + o row:bpr memory:m into:1];
+	}
+}
+- (void)copyFromTextureMemory:(const void *)m textureSlice:(uint64_t)s textureLevel:(uint64_t)l textureRegion:(MTLRegion)r
+    toLinearBytes:(void *)a linearOffset:(uint64_t)o linearBytesPerRow:(uint64_t)bpr linearBytesPerImage:(uint64_t)bpi
+{
+	(void)bpi;
+	if (!s && !l) {
+		[self rows:r linear:(unsigned char *)a + o row:bpr memory:(unsigned char *)m into:0];
 	}
 }
 @end
@@ -1867,7 +1946,7 @@ ours(id t)
 		d = b = [b sweetLevel:dl];
 		dl = 0;
 	}
-	if (!ours(s) || !ours(d) || a->cpp != b->cpp || !in_texture(a, so, n, ss, sl) || !in_texture(b, dof, n, ds, dl)) {
+	if (!ours(s) || !ours(d) || a->cpp != b->cpp || a->bw != b->bw || a->bh != b->bh || !in_texture(a, so, n, ss, sl) || !in_texture(b, dof, n, ds, dl)) {
 		[self refuse:"texture to texture"];
 		return;
 	}
@@ -1875,6 +1954,9 @@ ours(id t)
 	keep(owner, d);
 	uint32_t ha = how_of(a), hb = how_of(b);
 	wrote(b);
+	MTLSize m = n;
+	in_blocks(a, &so, &n);
+	in_blocks(b, &dof, &m);
 	for (uint64_t z = 0; z < n.depth; z++) {
 		[self from:&a->b at:texture_at(a, so, z + ss) row:a->pitch how:ha to:&b->b at:texture_at(b, dof, z + ds) row:b->pitch how:hb
 		    width:n.width * a->cpp height:n.height];
@@ -1914,6 +1996,7 @@ ours(id t)
 	keep(owner, d);
 	uint32_t hb = how_of(b);
 	wrote(b);
+	in_blocks(b, &o, &n);
 	for (uint64_t z = 0; z < n.depth; z++) {
 		[self from:&a->b at:so + z * bpi row:bpr how:0 to:&b->b at:texture_at(b, o, z + ds) row:b->pitch how:hb
 		    width:n.width * b->cpp height:n.height];
@@ -1943,6 +2026,7 @@ ours(id t)
 	keep(owner, s);
 	keep(owner, d);
 	uint32_t ha = how_of(a);
+	in_blocks(a, &o, &n);
 	for (uint64_t z = 0; z < n.depth; z++) {
 		[self from:&a->b at:texture_at(a, o, z + ss) row:a->pitch how:ha to:&b->b at:dof + z * bpi row:bpr how:0
 		    width:n.width * a->cpp height:n.height];
@@ -2843,8 +2927,69 @@ stencil_face(id s, uint32_t *mask)
 	return b;
 }
 
+/* compressed: iOS keeps wallpapers, blurred ones and pictures of apps so (ASTC). One level: more were not seen */
+- (id)blockTextureWithDescriptor:(id)d
+{
+	const uint64_t w = MSG(uint64_t)(d, S("width")), h = MSG(uint64_t)(d, S("height")), ty = MSG(uint64_t)(d, S("textureType"));
+	const uint32_t f = (uint32_t)MSG(uint64_t)(d, S("pixelFormat"));
+	SweetMetalTexture *t = make([SweetMetalTexture class]);
+	t->cpp = swc_block_format(f, &t->bw, &t->bh);
+	t->width = (uint32_t)w;
+	t->height = (uint32_t)h;
+	t->format = f;
+	t->type = 2;
+	t->pitch = ((uint32_t)across(t) * 16 + 63) & ~63u;
+	/* and a few rows more, as for levels: the unit reads ahead */
+	if (ty != 2 || !w || !h || w > 8192 || h > 8192 || sg_buffer_new(&dev, &t->b, (down(t) + 8) * t->pitch) != 0) {
+		char m[120];
+		snprintf(m, sizeof(m), "SweetMetal: compressed texture %llux%llu type %llu format %u: refused", (unsigned long long)w,
+		    (unsigned long long)h, (unsigned long long)ty, f);
+		say(m);
+		t->b.handle = 0;
+		[t release];
+		return (id)0;
+	}
+	return t;
+}
+/* private: how a texture lies in memory, for programs that lay out compressed ones ahead (ImageIO's .atx files) */
+- (id)newTextureLayoutWithDescriptor:(id)d isHeapOrBufferBacked:(BOOL)backed
+{
+	uint32_t bw, bh;
+	const uint32_t f = (uint32_t)MSG(uint64_t)(d, S("pixelFormat"));
+	(void)backed;
+	if (!swc_block_format(f, &bw, &bh) || MSG(uint64_t)(d, S("mipmapLevelCount")) > 1 || MSG(uint64_t)(d, S("textureType")) != 2) {
+		return (id)0;           /* CoreAnimation then hands the picture over row by row */
+	}
+	SweetMetalLayout *l = make([SweetMetalLayout class]);
+	l->t.cpp = 16;
+	l->t.bw = bw;
+	l->t.bh = bh;
+	l->t.cols = ((uint32_t)MSG(uint64_t)(d, S("width")) + bw - 1) / bw;
+	l->t.rows = ((uint32_t)MSG(uint64_t)(d, S("height")) + bh - 1) / bh;
+	l->t.pitch = (l->t.cols * 16 + 63) & ~63u;
+	return l;
+}
+/* private: a texture of memory laid out as above; a copy, the memory goes back at once */
+- (id)newTextureWithBytesNoCopy:(void *)p length:(uint64_t)len descriptor:(id)d deallocator:(void (^)(void *, uint64_t))gone
+{
+	SweetMetalLayout *l = p ? [self newTextureLayoutWithDescriptor:d isHeapOrBufferBacked:0] : (id)0;
+	id t = l && [l size] <= len ? [self blockTextureWithDescriptor:d] : (id)0;
+	if (t) {
+		const MTLRegion all = { { 0, 0, 0 }, { MSG(uint64_t)(d, S("width")), MSG(uint64_t)(d, S("height")), 1 } };
+		[t replaceRegion:all mipmapLevel:0 withBytes:p bytesPerRow:l->t.pitch];
+		if (gone) {
+			gone(p, len);
+		}
+	}
+	[l release];
+	return t;
+}
 - (id)newTextureWithDescriptor:(id)d
 {
+	uint32_t bw, bh;
+	if (swc_block_format((uint32_t)MSG(uint64_t)(d, S("pixelFormat")), &bw, &bh)) {
+		return [self blockTextureWithDescriptor:d];
+	}
 	uint64_t w = MSG(uint64_t)(d, S("width")), h = MSG(uint64_t)(d, S("height"));
 	uint64_t f = MSG(uint64_t)(d, S("pixelFormat"));
 	uint64_t ty = MSG(uint64_t)(d, S("textureType"));
