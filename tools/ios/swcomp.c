@@ -414,6 +414,23 @@ widen_flat_input(nir_builder *b, nir_intrinsic_instr *in, void *data)
 	return true;
 }
 
+/* [[point_coord]] (SpriteKit's particles): the varying the VPC fills with the place inside a point (see vpsrepl) */
+static bool
+point_coord_input(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+	nir_variable **v = data;
+	if (in->intrinsic != nir_intrinsic_load_point_coord) {
+		return false;
+	}
+	if (!*v) {
+		*v = nir_create_variable_with_location(b->shader, nir_var_shader_in, VARYING_SLOT_PNTC, glsl_vec2_type());
+		(*v)->data.interpolation = INTERP_MODE_SMOOTH;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	nir_def_replace(&in->def, nir_load_var(b, *v));
+	return true;
+}
+
 /*
  * QuartzCore's uber shader samples with bias(lod_bias), and lod_bias is NaN when the pipeline has none
  * (fc_has_lod_bias 0): a constant NaN bias means no bias. What the a5xx does with a NaN there is not known.
@@ -831,6 +848,10 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	gl_shader_stage stage = nir->info.stage;
 	NIR_PASS(_, nir, nir_lower_system_values);
 	NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+	if (stage == MESA_SHADER_FRAGMENT) {
+		nir_variable *place = NULL;
+		NIR_PASS(_, nir, nir_shader_intrinsics_pass, point_coord_input, nir_metadata_control_flow, &place);
+	}
 	NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, ir3_glsl_type_size,
 	    nir_lower_io_use_interpolated_input_intrinsics);
 	struct swc_shader slots;
@@ -1489,6 +1510,10 @@ program_emit(struct ring *ring, struct stage *s)
 	}
 	OUT_PKT4(ring, REG_A5XX_PC_PRIM_VTX_CNTL, 1);
 	OUT_RING(ring, COND(s[VS].v->writes_psize, A5XX_PC_PRIM_VTX_CNTL_PSIZE));
+	/* points: as large as [[point_size]] says, one pixel without it */
+	OUT_PKT4(ring, REG_A5XX_GRAS_SU_POINT_MINMAX, 2);
+	OUT_RING(ring, A5XX_GRAS_SU_POINT_MINMAX_MIN(1.0f) | A5XX_GRAS_SU_POINT_MINMAX_MAX(s[VS].v->writes_psize ? 4092.0f : 1.0f));
+	OUT_RING(ring, A5XX_GRAS_SU_POINT_SIZE(1.0f));
 	OUT_PKT4(ring, REG_A5XX_SP_PRIMITIVE_CNTL, 1);
 	OUT_RING(ring, A5XX_SP_PRIMITIVE_CNTL_VSOUT(l.cnt));
 	OUT_PKT4(ring, REG_A5XX_VPC_CNTL_0, 1);
@@ -1559,6 +1584,15 @@ program_emit(struct ring *ring, struct stage *s)
 					set_interp_mode(vinterp, loc, 1);
 					loc++;
 				}
+			}
+		}
+		if (s[FS].v->inputs[j].slot == VARYING_SLOT_PNTC) {     /* x: 1 = S, y: 2 = T, from the upper left as Metal's */
+			uint32_t loc = inloc;
+			if (compmask & 1) {
+				set_interp_mode(vpsrepl, loc++, 1);
+			}
+			if (compmask & 2) {
+				set_interp_mode(vpsrepl, loc, 2);
 			}
 		}
 	}

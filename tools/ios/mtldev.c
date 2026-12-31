@@ -618,6 +618,8 @@ static struct {
 	uint64_t tex2i;
 	const float *texmat;            /* vertex buffer 3: scale xy, offset xy */
 	id render;                      /* first, in the same command buffer: this texture cleared to red */
+	const float *points;            /* three points instead of the quad: x, y, z, size in vertex buffer 1, */
+	const uint8_t *tints;           /* their colours in 0 */
 } with;
 
 /* green quad over x -1..0, y -1..1 before the matrix, over blue, with two of our functions; pixels in pix; the status, 0: refused */
@@ -706,7 +708,13 @@ compiled_draw(struct sg_device *d, id dev, id vf, id ff, const float *matrix)
 	if (with.samp) {
 		set(enc, SEL_("setFragmentSamplerState:atIndex:"), with.samp, with.sampi);
 	}
-	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
+	if (with.points) {
+		void (*bytes)(id, SEL, const void *, uint64_t, uint64_t) = (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+		bytes(enc, SEL_("setVertexBytes:length:atIndex:"), with.tints, 12, 0);
+		bytes(enc, SEL_("setVertexBytes:length:atIndex:"), with.points, 48, 1);
+	}
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, SEL_("drawPrimitives:vertexStart:vertexCount:"),
+	    with.points ? 0 : 4, 0, with.points ? 3 : 4);
 	((void (*)(id, SEL))objc_msgSend)(enc, SEL_("endEncoding"));
 	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("commit"));
 	((void (*)(id, SEL))objc_msgSend)(cb, SEL_("waitUntilCompleted"));
@@ -825,6 +833,46 @@ check_pixels(struct sg_device *d, id dev, const char *what, id vf, id ff, int to
 		snprintf(t, sizeof(t), "mtldev:   first at %d,%d: %08x, wanted %08x", first & 255, first >> 8, pix[first], expect[first]);
 		sg_log(d, t);
 	}
+}
+
+/* SpriteKit's particles: points of three sizes with a picture of 2x2 texels on each ([[point_size]], [[point_coord]]) */
+static void
+metal_points(struct sg_device *d, id dev)
+{
+	static const struct { int x, y, size; uint8_t tint[4]; } p[3] = {
+		{ 64, 64, 32, { 255, 255, 255, 255 } }, { 192, 96, 64, { 255, 0, 255, 255 } }, { 128, 200, 8, { 0, 255, 255, 255 } } };
+	static const uint32_t four[4] = { 0xffff0000u, 0xff00ff00u, 0xffffff00u, 0xffffffffu };
+	float place[12];
+	uint8_t tints[12];
+	id lib = library(dev, "/System/Library/Frameworks/SpriteKit.framework/default.metallib");
+	id vs = function(lib, "PointSprite_VertexFunc"), fs = function(lib, "PointSprite_FragFunc");
+	if (!vs || !fs) {
+		sg_log(d, "mtldev: points: no functions: FAIL");
+		return;
+	}
+	for (int i = 0; i < 65536; i++) {
+		expect[i] = 0xff0000ffu;
+	}
+	for (int k = 0; k < 3; k++) {
+		place[4 * k] = (float)p[k].x / 128 - 1;
+		place[4 * k + 1] = 1 - (float)p[k].y / 128;
+		place[4 * k + 2] = 0;
+		place[4 * k + 3] = (float)p[k].size;
+		__builtin_memcpy(tints + 4 * k, p[k].tint, 4);
+		const uint32_t mask = 0xff000000u | (uint32_t)p[k].tint[0] << 16 | (uint32_t)p[k].tint[1] << 8 | p[k].tint[2];
+		for (int y = -p[k].size / 2; y < p[k].size / 2; y++) {
+			for (int x = -p[k].size / 2; x < p[k].size / 2; x++) {  /* the shader takes 1 - y: the picture's last row is on top */
+				expect[(p[k].y + y) * 256 + p[k].x + x] = four[(y < 0 ? 2 : 0) + (x >= 0)] & mask;
+			}
+		}
+	}
+	__builtin_memset(&with, 0, sizeof(with));
+	with.tex = texture_of(dev, 80, 2, 2, four, 8);
+	with.samp = sampler_of(dev, 0, 0, 1);
+	with.points = place;
+	with.tints = tints;
+	check_pixels(d, dev, "points", vs, fs, 1);
+	__builtin_memset(&with, 0, sizeof(with));
 }
 
 /* who says how long the rows of a surface are: the framework's own rule, and the AGXAccelerator entry of kernel 0310 */
@@ -3176,6 +3224,7 @@ main(int argc, char **argv)
 			metal_blit(&d, dev);
 			metal_compiled(&d, dev);
 			metal_textures(&d, dev);
+			metal_points(&d, dev);
 			metal_draws(&d, dev);
 			metal_kernels(&d, dev);
 		}

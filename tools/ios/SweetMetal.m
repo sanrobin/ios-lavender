@@ -2672,7 +2672,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 - (void)draw:(uint64_t)type count:(uint64_t)count instances:(uint64_t)n indices:(const struct sg_buffer *)ib
     length:(uint64_t)len at:(uint64_t)o wide:(int)wide bases:(const struct swc_draw *)dr
 {
-	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : type == 1 ? SG_LINES : type == 2 ? SG_LINESTRIP : 0, size = wide ? 4 : 2;
+	uint32_t prim = type == 3 ? SG_TRIANGLES : type == 4 ? SG_TRISTRIP : type == 1 ? SG_LINES : type == 2 ? SG_LINESTRIP : type == 0 ? SG_POINTS : 0, size = wide ? 4 : 2;
 	if (count == 0 || n == 0 || ras.sw == 0 || ras.sh == 0 || (ras.mask == 0 && !ztex)) {
 		return;                 /* nothing to draw */
 	}
