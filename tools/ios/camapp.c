@@ -1,8 +1,8 @@
 /*
  * sweet-camapp.dylib, in the Camera app (device tree: /baseband "sweet-inserted" and "sweet-var-Camera").
  *
- * An iPhone X has a video encoder. Until this phone's own is driven, HEIC photos and Live Photos cannot be made: the first fail,
- * the second block the shutter. AVFoundation answers the app's questions about the model from a table; two answers become "no".
+ * An iPhone X writes HEIC photos with its HEVC encoder. This phone's is not driven for that and they fail: photos are JPEG.
+ * AVFoundation answers the app's questions about the model from a table; one answer becomes "no". Live Photos: camfix.c.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -31,5 +31,5 @@ sweet_camapp(void)
 	const void *f = l != NULL ? dlsym(l, "AVGestaltGetBoolAnswer") : NULL;
 	with_default = l != NULL ? (bool (*)(CFStringRef, bool))dlsym(l, "AVGestaltGetBoolAnswerWithDefault") : NULL;
 	const kern_return_t e = f != NULL && with_default != NULL ? hook(f, (const void *)answer) : -1;
-	fprintf(stderr, "sweet-camapp: no HEIC and Live Photos: %d\n", e);
+	fprintf(stderr, "sweet-camapp: no HEIC: %d\n", e);
 }

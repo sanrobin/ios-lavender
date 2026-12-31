@@ -229,6 +229,8 @@ unfiltered(id self, SEL s, CMSampleBufferRef b, id input)
 	}
 }
 
+static struct { uint32_t n; double first, last; } given;         /* a Live Photo's pictures, for its trace */
+
 /* with "1" in /private/var/sweet-camfix-trace on the card: a photo's way through CMCapture's nodes, errors and dropped pictures */
 static void (*emit_sample)(id, SEL, CMSampleBufferRef), (*emit_error)(id, SEL, id), (*emit_dropped)(id, SEL, id);
 
@@ -261,6 +263,11 @@ traced_sample(id self, SEL s, CMSampleBufferRef b)
 	if (b != NULL && CMGetAttachment(b, CFSTR("BWStillImageCaptureSettings"), NULL) != NULL) {
 		step(self, "photo", b);
 	}
+	const id from = ASK(self, "node");
+	if (from != NULL && strcmp(object_getClassName(from), "BWIrisStagingNode") == 0 && b != NULL && CMSampleBufferGetImageBuffer(b) != NULL) {
+		given.last = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(b));
+		given.first = given.n++ == 0 ? given.last : given.first;
+	}
 	emit_sample(self, s, b);
 }
 
@@ -286,35 +293,243 @@ traced_dropped(id self, SEL s, id d)
 	emit_dropped(self, s, d);
 }
 
-/*
- * with "2" there: CMCapture's own messages too. They are switched by words in its data (places of build 20H392) and go through
- * fig_log_emit(stream, level, kind, pack, size, more).
- */
-static char *(*compose)(const void *, size_t, char *, size_t);
+/* with "3": what goes on inside the node that keeps a Live Photo's last seconds */
+static void (*iris_render)(id, SEL, CMSampleBufferRef, id), (*iris_close)(id, SEL), (*iris_error)(id, SEL, int, id), (*iris_suspend)(id, SEL, CMTime);
+static int (*iris_open)(id, SEL, id), (*iris_enqueue)(id, SEL, id);
+static CMSampleBufferRef (*iris_jpeg)(id, SEL, CMSampleBufferRef);
 
-static void
-emitted(uint64_t a, uint32_t b, uint32_t c, const void *pack, size_t size, uint64_t d)
+static const void *
+inside(id o, const char *name)
 {
-	char t[1200] = "";
-	(void)a; (void)b; (void)c; (void)d;
-	if (compose != NULL) {
-		(void)compose(pack, size, t, sizeof(t));
-	}
-	note("%s\n", t);
+	const Ivar v = class_getInstanceVariable(object_getClass(o), name);
+	return v != NULL ? (const char *)(const void *)o + ivar_getOffset(v) : NULL;
+}
+
+static double
+seconds_in(id o, const char *name)
+{
+	const CMTime *t = inside(o, name);
+	return t != NULL && (t->flags & 1) && t->timescale != 0 ? (double)t->value / t->timescale : -1;
 }
 
 static void
-messages(void)
+iris_state(id o, const char *what)
 {
-	static const uint16_t words[] = { 0x210 };        /* BWIrisStagingNode */
-	const uintptr_t slide = (uintptr_t)VTPixelRotationSessionRotateSubImage - 0x194ee453c;
-	const void *emit = dlsym(RTLD_DEFAULT, "fig_log_emit");
-	compose = (char *(*)(const void *, size_t, char *, size_t))dlsym(RTLD_DEFAULT, "os_log_pack_compose");
-	for (uint32_t i = 0; i < sizeof(words) / 2; i++) {
-		*(volatile uint32_t *)(slide + 0x1dd5ea000 + words[i]) = 1;
+	char q[200] = "";
+	const id *queues = inside(o, "_stagingQueues");
+	const CFIndex n = queues != NULL && *queues != NULL ? CFArrayGetCount((CFArrayRef)*queues) : 0;
+	for (CFIndex i = 0; i < n && i < 12; i++) {
+		const id a = (id)CFArrayGetValueAtIndex((CFArrayRef)*queues, i);
+		const bool counts = class_respondsToSelector(object_getClass(a), sel_registerName("count"));
+		snprintf(q + strlen(q), sizeof(q) - strlen(q), " %ld", counts ? (long)ASK(a, "count") : -1l);
 	}
-	emit = emit != NULL ? emit : (const void *)(slide + 0x191633e40);
-	note("CMCapture's messages: %d, %s\n", hook(emit, (const void *)emitted), compose != NULL ? "in words" : "no words");
+#define FLAG(n) (inside(o, n) != NULL ? *(const bool *)inside(o, n) : 9)
+#define LIST(n) (inside(o, n) != NULL && *(const id *)inside(o, n) != NULL ? (long)ASK(*(const id *)inside(o, n), "count") : -1l)
+	note("iris %s: queues%s, valve %d draining %d, suspended %d/%d, ready %d, asked %ld soon %ld, jpeg %d q %.2f r %.2f, trim %d vitality %d; "
+	    "ready to give %.3f, buffering %.2f, begin %.3f end %.3f, last picture %.3f\n", what, q, FLAG("_valveOpen"), FLAG("_valveDraining"),
+	    FLAG("_stagingSuspended"), FLAG("_flushAndSuspendPending"), FLAG("_readyToReceiveRequests"), LIST("_irisRequestsInFlight"),
+	    LIST("_irisRequestsSoonToBeEmitted"), FLAG("_doingJPEGCompression"), (double)*(const float *)inside(o, "_intermediateJPEGCompressionQuality"),
+	    (double)*(const float *)inside(o, "_intermediateJPEGCompressionRate"), *(const int *)inside(o, "_trimMethod"), FLAG("_vitalityScoringEnabled"),
+	    seconds_in(o, "_readyToEmitPTS"), seconds_in(o, "_bufferingTime"), seconds_in(o, "_beginIrisMovieCaptureTime"),
+	    seconds_in(o, "_endIrisMovieCaptureTime"), seconds_in(o, "_lastReceivedVideoTime"));
+}
+
+static void
+traced_render(id self, SEL s, CMSampleBufferRef b, id input)
+{
+	static uint32_t n, seen[16];
+	const uint32_t i = (uint32_t)(uintptr_t)ASK(input, "index") & 15;
+	iris_render(self, s, b, input);
+	if (seen[i]++ < 2 || n++ % 150 == 0) {
+		char t[40];
+		snprintf(t, sizeof(t), "in %u no. %u", i, seen[i]);
+		iris_state(self, t);
+	}
+}
+
+static double
+time_of(id o, const char *name)
+{
+	const Method m = o != NULL ? class_getInstanceMethod(object_getClass(o), sel_registerName(name)) : NULL;
+	return m != NULL ? CMTimeGetSeconds(((CMTime (*)(id, SEL))objc_msgSend)(o, sel_registerName(name))) : -2;
+}
+
+static int
+traced_open(id self, SEL s, id request)
+{
+	const id *queues = inside(self, "_stagingQueues");
+	for (long i = 0; queues != NULL && *queues != NULL && i < CFArrayGetCount((CFArrayRef)*queues) && i < 2; i++) {
+		const id q = (id)CFArrayGetValueAtIndex((CFArrayRef)*queues, i);
+		const id first = ASK(q, "firstObject"), last = ASK(q, "lastObject");
+		note("iris queue %ld: %.3f to %.3f\n", i, first != NULL ? CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp((CMSampleBufferRef)first)) : -1,
+		    last != NULL ? CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp((CMSampleBufferRef)last)) : -1);
+	}
+	note("iris photo: host time %.3f, time %.3f, now %.3f\n", time_of(request, "stillImageCaptureHostTime"), time_of(request, "stillImageCaptureTime"),
+	    (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
+	const int e = iris_open(self, s, request);
+	char t[40];
+	snprintf(t, sizeof(t), "OPENED %d", e);
+	iris_state(self, t);
+	return e;
+}
+
+static int
+traced_enqueue(id self, SEL s, id request)
+{
+	const int e = iris_enqueue(self, s, request);
+	char t[40];
+	snprintf(t, sizeof(t), "ASKED %d", e);
+	iris_state(self, t);
+	return e;
+}
+
+static void
+traced_close(id self, SEL s)
+{
+	iris_close(self, s);
+	iris_state(self, "CLOSED");
+	note("iris: %u pictures given, %.3f to %.3f\n", given.n, given.first, given.last);
+	given.n = 0;
+}
+
+static void
+traced_end(id self, SEL s, CMTime t)
+{
+	iris_suspend(self, s, t);
+	iris_state(self, "END SET");
+}
+
+static CMSampleBufferRef
+traced_jpeg(id self, SEL s, CMSampleBufferRef b)
+{
+	static uint32_t n;
+	const CMSampleBufferRef j = iris_jpeg(self, s, b);
+	if (n++ < 5 || n % 100 == 0) {
+		note("iris jpeg %u: %s, %zu bytes\n", n, j != NULL ? "made" : "NONE", j != NULL ? CMSampleBufferGetTotalSampleSize(j) : 0);
+	}
+	return j;
+}
+
+static int (*trim_status)(id, SEL, CMTime);
+static CMTime (*trim_begin)(id, SEL, CMTime, CMTime);
+
+static int
+traced_status(id self, SEL s, CMTime t)
+{
+	static uint32_t n;
+	static int before = -1;
+	const int e = trim_status(self, s, t);
+	if (e != before || n++ % 30 == 0) {
+		note("trimmer: picture %.3f: %d\n", CMTimeGetSeconds(t), e);
+	}
+	before = e;
+	return e;
+}
+
+static CMTime
+traced_begin(id self, SEL s, CMTime still, CMTime least)
+{
+	const CMTime t = trim_begin(self, s, still, least);
+	note("trimmer: photo %.3f, earliest %.3f: from %.3f, active %d\n", CMTimeGetSeconds(still), CMTimeGetSeconds(least), CMTimeGetSeconds(t),
+	    *(const bool *)inside(self, "_haveCaptureMotionDelta"));
+	return t;
+}
+
+static void
+traced_message(id self, SEL s, int e, id text)
+{
+	static uint32_t n;
+	char c[300] = "";
+	if (text != NULL && n++ < 60) {
+		(void)CFStringGetCString((CFStringRef)text, c, sizeof(c), kCFStringEncodingUTF8);
+		note("limited error %d: %s\n", e, c);
+	}
+	iris_error(self, s, e, text);
+}
+
+/* a graph that cannot be built: which step says no, and why */
+static bool (*graph_add)(id, SEL, id, id *), (*graph_connect)(id, SEL, id, id, id), (*graph_resolve)(id, SEL, id *), (*graph_commit)(id, SEL, long long, id *);
+
+static void
+refused(const char *what, id who, const id *why)
+{
+	char c[400] = "";
+	if (why != NULL && *why != NULL) {
+		const CFStringRef t = CFCopyDescription((CFTypeRef)*why);
+		(void)CFStringGetCString(t, c, sizeof(c), kCFStringEncodingUTF8);
+		CFRelease(t);
+	}
+	note("graph: %s %s REFUSED: %s\n", what, who != NULL ? object_getClassName(who) : "", c);
+}
+
+static bool
+traced_add(id self, SEL s, id node, id *why)
+{
+	const bool ok = graph_add(self, s, node, why);
+	if (!ok) {
+		refused("node", node, why);
+	}
+	return ok;
+}
+
+static bool
+traced_connect(id self, SEL s, id from, id to, id stage)
+{
+	const bool ok = graph_connect(self, s, from, to, stage);
+	if (!ok) {
+		refused("a connection from", from != NULL ? ASK(from, "node") : NULL, NULL);
+		refused("... to", to != NULL ? ASK(to, "node") : NULL, NULL);
+	}
+	return ok;
+}
+
+static bool
+traced_resolve(id self, SEL s, id *why)
+{
+	const bool ok = graph_resolve(self, s, why);
+	if (!ok) {
+		refused("formats", NULL, why);
+	}
+	return ok;
+}
+
+static bool
+traced_commit(id self, SEL s, long long number, id *why)
+{
+	const bool ok = graph_commit(self, s, number, why);
+	if (!ok) {
+		refused("all", NULL, why);
+	}
+	return ok;
+}
+
+static void
+iris(void)
+{
+	const struct { const char *in, *name; IMP new; void *old; } t[] = {
+		{ "BWIrisStagingNode", "renderSampleBuffer:forInput:", (IMP)traced_render, &iris_render },
+		{ "BWIrisStagingNode", "openValveWithIrisRequest:", (IMP)traced_open, &iris_open },
+		{ "BWIrisStagingNode", "enqueueIrisRequest:", (IMP)traced_enqueue, &iris_enqueue },
+		{ "BWIrisStagingNode", "closeValve", (IMP)traced_close, &iris_close },
+		{ "BWIrisStagingNode", "setEndIrisMovieCaptureTime:", (IMP)traced_end, &iris_suspend },
+		{ "BWIntermediateJPEGCompressor", "newJPEGSampleBufferFromUncompressedSampleBuffer:", (IMP)traced_jpeg, &iris_jpeg },
+		{ "FigIrisAutoTrimmer", "emissionStatusForHostPTS:", (IMP)traced_status, &trim_status },
+		{ "FigIrisAutoTrimmer", "beginTrimmingForStillImageHostPTS:minimumPTS:", (IMP)traced_begin, &trim_begin },
+		{ "BWGraph", "addNode:error:", (IMP)traced_add, &graph_add },
+		{ "BWGraph", "connectOutput:toInput:pipelineStage:", (IMP)traced_connect, &graph_connect },
+		{ "BWGraph", "_resolveFormats:", (IMP)traced_resolve, &graph_resolve },
+		{ "BWGraph", "commitConfigurationWithID:error:", (IMP)traced_commit, &graph_commit },
+		{ "BWLimitedGMErrorLogger", "logErrorNumber:errorString:", (IMP)traced_message, &iris_error },
+	};
+	for (uint32_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		const Class c = objc_getClass(t[i].in);
+		const Method m = c != NULL ? class_getInstanceMethod(c, sel_registerName(t[i].name)) : NULL;
+		if (m != NULL) {
+			*(IMP *)t[i].old = method_getImplementation(m);
+			method_setImplementation(m, t[i].new);
+		}
+		note("%s %s\n", t[i].name, m != NULL ? "is traced" : "is not there");
+	}
 }
 
 static void
@@ -327,11 +542,11 @@ trace(void)
 		(void)read(f, &on, 1);
 		close(f);
 	}
-	if (c == NULL || (on != '1' && on != '2')) {
+	if (c == NULL || (on != '1' && on != '3')) {
 		return;
 	}
-	if (on == '2') {
-		messages();
+	if (on == '3') {
+		iris();
 	}
 	const struct { const char *name; IMP new; void *old; } t[] = {
 		{ "emitSampleBuffer:", (IMP)traced_sample, &emit_sample }, { "emitNodeError:", (IMP)traced_error, &emit_error },
@@ -408,6 +623,116 @@ eight_bits(id self, SEL s, CFArrayRef kinds)
 	CFRelease(a);
 }
 
+/*
+ * A Live Photo's last 1.5 seconds wait in BWIrisStagingNode, as JPEGs made by a part of Apple's chip: here every one failed, nothing
+ * was kept and no movie came (-16958). Created with no quality and no rate the node keeps the pictures as they are. The pipeline's
+ * builder always chooses JPEG and notes that for the nodes behind (one that makes pictures of the JPEGs again); it has no setting,
+ * so the instruction that notes it writes 0 here, if the code around it is the known one (build 20H392).
+ */
+typedef id (*staging_init)(id, SEL, unsigned long, unsigned long, unsigned long, int, bool, bool, bool, bool, float, bool, int, bool, bool,
+    float, float, int, id, id, id);
+static staging_init staging;
+
+static id
+plain_staging(id self, SEL s, unsigned long video, unsigned long audio, unsigned long metadata, int trim, bool vitality, bool device_over, bool over,
+    bool depth, float overscan, bool adjuster, int preloading, bool reconstruction, bool relighting, float quality, float rate, int lossy,
+    id folder, id cameras, id delegate)
+{
+	note("Live Photo: %lu video, %lu sound, %lu other; JPEG quality %.2f, rate %.2f: none; trimming %d\n", video, audio, metadata,
+	    (double)quality, (double)rate, trim);
+	return staging(self, s, video, audio, metadata, trim, vitality, device_over, over, depth, overscan, adjuster, preloading, reconstruction,
+	    relighting, 0, 0, lossy, folder, cameras, delegate);
+}
+
+/*
+ * In good light a photo comes 1.2 s after its moment (the sensor changes its mode, 12 million points are developed), when the node has
+ * thrown the seconds before it away: it keeps 1.5 s and three pictures' time. Here three are LATE more, and as many buffers. The
+ * movie has 20 pictures a second at most, so that this takes no more memory than the usual 30 without it.
+ */
+#define PER_SECOND 20
+#define LATE       26
+static void (*real_buffering)(id, SEL, CMTime), (*real_duration)(id, SEL, CMTime);
+static CMTime (*real_movie_duration)(id, SEL);
+
+static void
+reserve(id self)
+{
+	const id in = ASK(ASK(self, "inputs"), "firstObject");
+	const int n = in != NULL ? (int)(intptr_t)ASK(in, "retainedBufferCount") : 0;
+	if (n > 0) {
+		((void (*)(id, SEL, int))objc_msgSend)(in, sel_registerName("setRetainedBufferCount:"), n + LATE);
+		note("Live Photo: %d buffers and %d\n", n, LATE);
+	}
+}
+
+static void
+buffering(id self, SEL s, CMTime t)
+{
+	real_buffering(self, s, t);
+	reserve(self);
+}
+
+static void
+duration(id self, SEL s, CMTime t)
+{
+	real_duration(self, s, t);
+	reserve(self);
+}
+
+static CMTime
+movie_duration(id self, SEL s)
+{
+	const CMTime t = real_movie_duration(self, s), least = CMTimeMake(1, PER_SECOND);
+	return (t.flags & kCMTimeFlags_Valid) != 0 && CMTimeCompare(t, least) < 0 ? least : t;
+}
+
+static kern_return_t
+instruction(uint32_t *at, uint32_t new)
+{
+	const vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t e = vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (e == 0) {
+		*at = new;
+		e = vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+		sys_icache_invalidate(at, 4);
+	}
+	return e;
+}
+
+static void *
+replace(const char *in, const char *name, IMP new)
+{
+	const Class c = objc_getClass(in);
+	const Method m = c != NULL ? class_getInstanceMethod(c, sel_registerName(name)) : NULL;
+	return m != NULL ? (void *)method_setImplementation(m, new) : NULL;
+}
+
+static void
+live_photo(void)
+{
+	const Class c = objc_getClass("BWIrisStagingNode");
+	const Method m = c != NULL ? class_getInstanceMethod(c, sel_registerName("initWithNumberOfVideoInputs:numberOfAudioInputs:"
+	    "numberOfMetadataInputs:autoTrimMethod:vitalityScoringEnabled:captureDeviceHasOverCaptureEnabled:overCaptureEnabled:depthEnabled:"
+	    "videoStabilizationOverscanOverride:sequenceAdjusterEnabled:visMotionMetadataPreloadingMode:frameReconstructionEnabled:"
+	    "subjectRelightingEnabled:intermediateJPEGCompressionQuality:intermediateJPEGCompressionRate:maxLossyCompressionLevel:"
+	    "temporaryMovieDirectoryURL:cameraInfoByPortType:irisRequestDelegate:")) : NULL;
+	static const uint32_t known[] = { 0xbd4f8100, 0x1e2703e1, 0x1e201c29, 0x1a9fd7e8, 0x1e202128, 0x1a9fd7e9, 0x2a090108, 0xb9006a68 };
+	uint32_t *at = m != NULL ? (uint32_t *)((uintptr_t)method_getImplementation(m) - 0x1a20658e0 + 0x1a202a374) : NULL;
+	kern_return_t e = at != NULL && memcmp(at, known, sizeof(known)) == 0 ? 0 : -1;
+	e = e != 0 ? e : instruction(at + sizeof(known) / 4 - 1, 0xb9006a7f);                   /* str wzr, [x19, #0x68] */
+	if (e == 0) {
+		staging = (staging_init)method_setImplementation(m, (IMP)plain_staging);
+		at += (0x1a1ef4fa8 - 0x1a202a374) / 4;                          /* mov w1, #3: how many pictures' time more */
+		if (at[0] == 0x52800061 && at[-1] == 0x9102c3e0 && instruction(at, 0x52800001 | (3 + LATE) << 5) == 0) {
+			real_movie_duration = (CMTime (*)(id, SEL))replace("FigCaptureIrisSinkConfiguration", "irisMovieVideoFrameDuration", (IMP)movie_duration);
+			real_buffering = (void (*)(id, SEL, CMTime))replace("BWIrisStagingNode", "setBufferingTime:", (IMP)buffering);
+			real_duration = (void (*)(id, SEL, CMTime))replace("BWIrisStagingNode", "setTargetFrameDuration:", (IMP)duration);
+			note("Live Photo keeps %d pictures more\n", LATE);
+		}
+	}
+	note("Live Photo's waiting pictures: %s\n", e == 0 ? "plain" : "not as expected");
+}
+
 /* the classes are there when CMCapture is; asked again until then */
 static void
 filters(void *times)
@@ -424,6 +749,7 @@ filters(void *times)
 	}
 	trace();
 	unsteady();
+	live_photo();
 	const Class turner = objc_getClass("BWPixelTransferNode");
 	const Method k = turner != NULL ? class_getInstanceMethod(turner, sel_registerName("setPreferredOutputPixelFormats:")) : NULL;
 	if (k != NULL) {

@@ -500,7 +500,7 @@ receiver_on(const struct mode *m, uint32_t ping, uint32_t pong)
 /* ---- iOS's buffers ---- */
 
 #define POOLS 32
-#define FREE  64
+#define FREE  128                                       /* a Live Photo keeps about 70 of the preview's */
 static struct pool { uint32_t id, n, given, w, h, fmt, planes; IOSurfaceRef free[FREE]; } pools[POOLS];
 static uint32_t npools;
 static int want = -1;                                   /* the channel of the camera that is to run, or -1 */
