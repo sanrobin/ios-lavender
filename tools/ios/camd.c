@@ -1037,10 +1037,10 @@ whole(double l, double pulse)
 }
 
 static void
-expose(const struct mode *m)
+expose(const struct mode *m, bool measured)
 {
-	static double e = 400;                          /* lines at gain 1 */
-	const double mean = means[1] * digital, aim_ = 200, most_lines = m->frame - conf.spare;
+	static double e = 400;                          /* lines at gain 1; the last answer stays for the next start */
+	const double aim_ = 200, mean = measured ? means[1] * digital : aim_, most_lines = m->frame - conf.spare;
 	const double pulse = conf.mains != 0 && m->speed != 0 ? m->speed / (2.0 * conf.mains) : 1;
 	const double top = whole(most_lines, pulse), longest = conf.framereg != 0 ? whole(SLOWER * most_lines, pulse) : top;
 	const double k = aim_ / (mean < 2 ? 2 : mean), one = conf.one;
@@ -1050,7 +1050,7 @@ expose(const struct mode *m)
 	}
 	const double sensor = longest * conf.most / one, most = sensor * DIGITAL;
 	e = e < 4 ? 4 : e > most ? most : e;
-	settled |= e >= most;
+	settled |= e >= most && !fresh;                 /* the first pictures may be black for another reason */
 	double l = whole(e < top ? e : top, pulse), g = e / l;
 	if (g > 4) {
 		l = whole(e / 4 < longest ? e / 4 : longest, pulse);
@@ -1253,6 +1253,9 @@ refocus(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, uint32_t nu
 		focus.last = v;
 		focus.quiet = still ? focus.quiet + 1 : 0;
 		focus.moved = other ? focus.moved + 1 : 0;
+		if (!pointed && focus.rest == 0 && !settled) {
+			return;
+		}
 		if (!pointed && focus.rest != 0 && (focus.moved <= 8 || focus.quiet <= 5 || (aim != 2 && aim != 3))) {
 			return;
 		}
@@ -1325,6 +1328,7 @@ refocus(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, uint32_t nu
 		break;
 	}
 	focus.state = 0;
+	settled = false;                                /* nothing was measured meanwhile */
 	focus.rest = focus.last = focus.most;
 	focus.quiet = focus.moved = 0;
 	light = focus.light;
@@ -1622,7 +1626,11 @@ run(const struct mode *m)
 	places(m, PLACES);
 	receiver_on(m, memory_pa, memory_pa + size);
 	const struct reg first = conf.init[0], go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 };
-	bool ok = i2c(&first, 1) && usleep(10000) == 0 && i2c(conf.init + 1, conf.ninit - 1) && i2c(m->r, m->n) && i2c(&go, 1);
+	bool ok = i2c(&first, 1) && usleep(10000) == 0 && i2c(conf.init + 1, conf.ninit - 1) && i2c(m->r, m->n);
+	if (ok) {                                       /* with the last exposure: the sensor's own is black, and the answer to that was white */
+		expose(m, false);
+		ok = i2c(&go, 1);
+	}
 	say("sensor of channel %u started: %s", (uint32_t)(now - sensors), ok ? "yes" : "no");
 	for (uint32_t i = 0; ok && i < conf.nlens; i++) {
 		if (strncmp(command("iw %x %x 1 1 %x %x", conf.lensbus, conf.lens, conf.lensinit[i].reg, conf.lensinit[i].val), "ok", 2) != 0) {
@@ -1668,7 +1676,10 @@ run(const struct mode *m)
 			refocus(raw, m->w, m->h, stride, number);
 			if (number % 3 == 2 && focus.state == 0) {
 				measure(raw, m->w, m->h, stride);
-				expose(m);
+				expose(m, true);
+				if (fresh) {
+					say("  picture %u: brightness %.0f: %u lines, gain %x x %.1f", number, means[1], lines, gain, digital);
+				}
 				fresh = number < 12;
 			}
 		}
